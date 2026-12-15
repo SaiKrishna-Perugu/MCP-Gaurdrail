@@ -1,0 +1,39 @@
+output "vpc_id" {
+  description = "VPC ID hosting mcp-guardrail."
+  value       = aws_vpc.main.id
+}
+
+output "gateway_alb_dns_name" {
+  description = "DNS name of the Gateway Application Load Balancer."
+  value       = aws_lb.gateway.dns_name
+}
+
+output "ecs_cluster_name" {
+  description = "ECS Fargate cluster name."
+  value       = aws_ecs_cluster.main.name
+}
+
+output "cloud_map_namespace" {
+  description = "Private DNS namespace for internal Cloud Map service discovery."
+  value       = aws_service_discovery_private_dns_namespace.internal.name
+}
+
+output "rds_endpoint" {
+  description = "RDS PostgreSQL 16 endpoint (south isolated subnets only)."
+  value       = aws_db_instance.postgres.endpoint
+}
+
+output "secret_arns" {
+  description = "Secrets Manager ARNs to populate out-of-band after provisioning."
+  value = {
+    jwt_secret             = aws_secretsmanager_secret.jwt_secret.arn
+    agent_jwt_token        = aws_secretsmanager_secret.agent_jwt_token.arn
+    db_password            = aws_secretsmanager_secret.db_password.arn
+    database_url           = aws_secretsmanager_secret.database_url.arn
+    logs_service_token     = aws_secretsmanager_secret.logs_service_token.arn
+    github_service_token   = aws_secretsmanager_secret.github_service_token.arn
+    runbooks_service_token = aws_secretsmanager_secret.runbooks_service_token.arn
+    anthropic_api_key      = aws_secretsmanager_secret.anthropic_api_key.arn
+    gemini_api_key         = aws_secretsmanager_secret.gemini_api_key.arn
+  }
+}

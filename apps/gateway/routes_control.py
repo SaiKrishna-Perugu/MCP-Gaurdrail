@@ -1,0 +1,384 @@
+"""Control Plane REST API routes for incidents, HITL approvals, audit chain, and metrics."""
+
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Body, Header, Query, Request, Response
+from pydantic import BaseModel
+
+from apps.gateway.auth import JWTAuthenticator, extract_bearer_token
+from apps.gateway.metrics import GatewayMetrics
+from apps.gateway.policy import PolicyEngine
+from apps.shared.contracts import (
+    ApprovalDTO,
+    ErrorCode,
+    GuardrailError,
+    IncidentDTO,
+    Principal,
+    ToolCallAuditRecord,
+)
+from apps.shared.db.models import Approval, AuditEvent, Incident
+from apps.shared.db.repositories import ApprovalRepo, AuditRepo, IncidentRepo
+
+
+class CreateIncidentRequest(BaseModel):
+    """Request body for creating a tracked incident."""
+
+    service: str
+    severity: str
+    title: str
+    description: str
+    incident_id: str | None = None
+
+
+class ApprovalDecisionRequest(BaseModel):
+    """Optional rationale body when approving or rejecting an HITL request."""
+
+    reason: str | None = None
+
+
+class AuditVerifyResponse(BaseModel):
+    """Cryptographic audit chain verification result."""
+
+    valid: bool
+    checked_count: int
+    broken_seq: int | None = None
+    tenant_id: str
+
+
+def _to_incident_dto(inc: Incident) -> IncidentDTO:
+    return IncidentDTO(
+        id=inc.id,
+        tenant_id=inc.tenant_id,
+        service=inc.service,
+        severity=inc.severity,
+        title=inc.title,
+        description=inc.description,
+        status=inc.status,
+        created_by=inc.created_by,
+        triage_report=inc.triage_report,
+        created_at=inc.created_at,
+        updated_at=inc.updated_at,
+    )
+
+
+def _to_approval_dto(apr: Approval) -> ApprovalDTO:
+    return ApprovalDTO(
+        id=apr.id,
+        tenant_id=apr.tenant_id,
+        incident_id=apr.incident_id,
+        requested_by=apr.requested_by,
+        tool_name=apr.tool_name,
+        tool_schema_hash=apr.tool_schema_hash,
+        args_hash=apr.args_hash,
+        args_redacted=apr.args_redacted,
+        risk_level=apr.risk_level,
+        status=apr.status,
+        approved_by=apr.approved_by,
+        reason=apr.reason,
+        expires_at=apr.expires_at,
+        consumed_at=apr.consumed_at,
+        created_at=apr.created_at,
+        updated_at=apr.updated_at,
+    )
+
+
+def _to_audit_dto(ev: AuditEvent) -> ToolCallAuditRecord:
+    return ToolCallAuditRecord(
+        id=ev.id,
+        seq=ev.seq,
+        tenant_id=ev.tenant_id,
+        event_type=ev.event_type,
+        actor_sub=ev.actor_sub,
+        tool_name=ev.tool_name,
+        args_hash=ev.args_hash,
+        decision=ev.decision,
+        policy_rule_id=ev.policy_rule_id,
+        correlation_id=ev.correlation_id,
+        payload_redacted=ev.payload_redacted,
+        prev_hash=ev.prev_hash,
+        event_hash=ev.event_hash,
+        created_at=ev.created_at,
+    )
+
+
+def build_control_router(
+    *,
+    authenticator: JWTAuthenticator,
+    policy: PolicyEngine,
+    metrics: GatewayMetrics,
+    utc_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> APIRouter:
+    """Build the FastAPI APIRouter for Control Plane, health, and Prometheus metrics."""
+    router = APIRouter()
+
+    def _authenticate(authorization: str | None) -> Principal:
+        token = extract_bearer_token(authorization)
+        return authenticator.verify_token(token)
+
+    def _require_permission(principal: Principal, permission: str) -> None:
+        if not policy.has_control_plane_permission(principal, permission):
+            raise GuardrailError(
+                ErrorCode.FORBIDDEN,
+                f"Caller lacks control-plane permission '{permission}'",
+                status_code=403,
+            )
+
+    def _correlation(x_correlation_id: str | None) -> str:
+        return (
+            x_correlation_id.strip()
+            if x_correlation_id and x_correlation_id.strip()
+            else (f"cid_{uuid.uuid4().hex[:16]}")
+        )
+
+    @router.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok", "service": "mcp-guardrail-gateway"}
+
+    @router.get("/metrics")
+    async def prometheus_metrics() -> Response:
+        payload, content_type = metrics.render_prometheus()
+        return Response(content=payload, media_type=content_type)
+
+    @router.post("/v1/incidents", status_code=201, response_model=IncidentDTO)
+    async def create_incident(
+        body: CreateIncidentRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+    ) -> IncidentDTO:
+        principal = _authenticate(authorization)
+        _require_permission(principal, "incidents:create")
+        session_factory = request.app.state.session_factory
+        cid = _correlation(x_correlation_id)
+
+        async with session_factory() as session:
+            incident = await IncidentRepo(session).create(
+                tenant_id=principal.tenant_id,
+                service=body.service,
+                severity=body.severity,
+                title=body.title,
+                description=body.description,
+                created_by=principal.sub,
+                incident_id=body.incident_id,
+            )
+            await AuditRepo(session).append_event(
+                tenant_id=principal.tenant_id,
+                event_type="incident_created",
+                actor_sub=principal.sub,
+                correlation_id=cid,
+                decision="allowed",
+                payload={
+                    "incident_id": incident.id,
+                    "service": body.service,
+                    "severity": body.severity,
+                },
+                now=utc_clock(),
+            )
+            await session.commit()
+            return _to_incident_dto(incident)
+
+    @router.get("/v1/incidents", response_model=list[IncidentDTO])
+    async def list_incidents(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        authorization: str | None = Header(default=None),
+    ) -> list[IncidentDTO]:
+        principal = _authenticate(authorization)
+        _require_permission(principal, "incidents:read")
+        session_factory = request.app.state.session_factory
+        async with session_factory() as session:
+            items = await IncidentRepo(session).list_by_tenant(principal.tenant_id, limit=limit)
+            return [_to_incident_dto(item) for item in items]
+
+    @router.get("/v1/incidents/{incident_id}", response_model=IncidentDTO)
+    async def get_incident(
+        incident_id: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> IncidentDTO:
+        principal = _authenticate(authorization)
+        _require_permission(principal, "incidents:read")
+        session_factory = request.app.state.session_factory
+        async with session_factory() as session:
+            item = await IncidentRepo(session).get(incident_id, principal.tenant_id)
+            if item is None:
+                raise GuardrailError(
+                    ErrorCode.NOT_FOUND,
+                    f"Incident '{incident_id}' not found",
+                    status_code=404,
+                )
+            return _to_incident_dto(item)
+
+    @router.get("/v1/approvals", response_model=list[ApprovalDTO])
+    async def list_approvals(
+        request: Request,
+        status: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        authorization: str | None = Header(default=None),
+    ) -> list[ApprovalDTO]:
+        principal = _authenticate(authorization)
+        _require_permission(principal, "approvals:read")
+        session_factory = request.app.state.session_factory
+        async with session_factory() as session:
+            items = await ApprovalRepo(session).list_approvals(
+                principal.tenant_id, status=status, limit=limit
+            )
+            return [_to_approval_dto(item) for item in items]
+
+    @router.get("/v1/approvals/{approval_id}", response_model=ApprovalDTO)
+    async def get_approval(
+        approval_id: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> ApprovalDTO:
+        principal = _authenticate(authorization)
+        _require_permission(principal, "approvals:read")
+        session_factory = request.app.state.session_factory
+        async with session_factory() as session:
+            item = await ApprovalRepo(session).get_approval(approval_id, principal.tenant_id)
+            if item is None:
+                raise GuardrailError(
+                    ErrorCode.APPROVAL_NOT_FOUND,
+                    f"Approval '{approval_id}' not found",
+                    status_code=404,
+                )
+            return _to_approval_dto(item)
+
+    @router.post("/v1/approvals/{approval_id}/approve", response_model=ApprovalDTO)
+    async def approve_request(
+        approval_id: str,
+        request: Request,
+        body: Annotated[ApprovalDecisionRequest | None, Body()] = None,
+        authorization: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+    ) -> ApprovalDTO:
+        principal = _authenticate(authorization)
+        if not policy.can_approve(principal):
+            raise GuardrailError(
+                ErrorCode.FORBIDDEN,
+                "Caller lacks control-plane permission 'approvals:approve'",
+                status_code=403,
+            )
+        session_factory = request.app.state.session_factory
+        cid = _correlation(x_correlation_id)
+        reason = body.reason if body is not None else None
+        now = utc_clock()
+
+        async with session_factory() as session:
+            approval = await ApprovalRepo(session).approve(
+                approval_id=approval_id,
+                tenant_id=principal.tenant_id,
+                approver_sub=principal.sub,
+                reason=reason,
+                now=now,
+            )
+            metrics.hitl_approvals_total.labels(
+                status="approved",
+                risk_level=approval.risk_level,
+            ).inc()
+            await AuditRepo(session).append_event(
+                tenant_id=principal.tenant_id,
+                event_type="approval_approved",
+                actor_sub=principal.sub,
+                correlation_id=cid,
+                tool_name=approval.tool_name,
+                args_hash=approval.args_hash,
+                decision="approved",
+                payload={"approval_id": approval.id, "reason": reason},
+                now=now,
+            )
+            await session.commit()
+            return _to_approval_dto(approval)
+
+    @router.post("/v1/approvals/{approval_id}/reject", response_model=ApprovalDTO)
+    async def reject_request(
+        approval_id: str,
+        request: Request,
+        body: Annotated[ApprovalDecisionRequest | None, Body()] = None,
+        authorization: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+    ) -> ApprovalDTO:
+        principal = _authenticate(authorization)
+        if not policy.can_reject(principal):
+            raise GuardrailError(
+                ErrorCode.FORBIDDEN,
+                "Caller lacks control-plane permission 'approvals:reject'",
+                status_code=403,
+            )
+        session_factory = request.app.state.session_factory
+        cid = _correlation(x_correlation_id)
+        reason = body.reason if body is not None else None
+        now = utc_clock()
+
+        async with session_factory() as session:
+            approval = await ApprovalRepo(session).reject(
+                approval_id=approval_id,
+                tenant_id=principal.tenant_id,
+                approver_sub=principal.sub,
+                reason=reason,
+                now=now,
+            )
+            metrics.hitl_approvals_total.labels(
+                status="rejected",
+                risk_level=approval.risk_level,
+            ).inc()
+            await AuditRepo(session).append_event(
+                tenant_id=principal.tenant_id,
+                event_type="approval_rejected",
+                actor_sub=principal.sub,
+                correlation_id=cid,
+                tool_name=approval.tool_name,
+                args_hash=approval.args_hash,
+                decision="rejected",
+                payload={"approval_id": approval.id, "reason": reason},
+                now=now,
+            )
+            await session.commit()
+            return _to_approval_dto(approval)
+
+    @router.get("/v1/audit/events", response_model=list[ToolCallAuditRecord])
+    async def list_audit_events(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+        authorization: str | None = Header(default=None),
+    ) -> list[ToolCallAuditRecord]:
+        principal = _authenticate(authorization)
+        if not policy.can_read_audit(principal):
+            raise GuardrailError(
+                ErrorCode.FORBIDDEN,
+                "Caller lacks control-plane permission 'audit:read'",
+                status_code=403,
+            )
+        session_factory = request.app.state.session_factory
+        async with session_factory() as session:
+            events = await AuditRepo(session).list_events(principal.tenant_id, limit=limit)
+            return [_to_audit_dto(ev) for ev in events]
+
+    @router.post("/v1/audit/verify", response_model=AuditVerifyResponse)
+    async def verify_audit_chain(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> AuditVerifyResponse:
+        principal = _authenticate(authorization)
+        if not policy.can_verify_audit(principal):
+            raise GuardrailError(
+                ErrorCode.FORBIDDEN,
+                "Caller lacks control-plane permission 'audit:verify'",
+                status_code=403,
+            )
+        session_factory = request.app.state.session_factory
+        async with session_factory() as session:
+            valid, checked_count, broken_seq = await AuditRepo(session).verify_chain(
+                principal.tenant_id
+            )
+            return AuditVerifyResponse(
+                valid=valid,
+                checked_count=checked_count,
+                broken_seq=broken_seq,
+                tenant_id=principal.tenant_id,
+            )
+
+    return router

@@ -1,0 +1,80 @@
+resource "aws_kms_key" "data" {
+  description             = "CMK for ${local.name_prefix} RDS and Secrets Manager encryption"
+  deletion_window_in_days = 30
+  enable_key_rotation     = true
+
+  tags = {
+    Name = "${local.name_prefix}-data-kms"
+  }
+}
+
+resource "aws_kms_alias" "data" {
+  name          = "alias/${local.name_prefix}-data"
+  target_key_id = aws_kms_key.data.key_id
+}
+
+# Secret containers only — secret values MUST be populated out-of-band via AWS CLI,
+# CI/CD OIDC deploy, or AWS Console. Never commit plaintext secrets into HCL.
+
+resource "aws_secretsmanager_secret" "jwt_secret" {
+  name                    = "${local.name_prefix}/jwt-secret"
+  description             = "HS256 signing secret for Gateway JWT authentication"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "agent_jwt_token" {
+  name                    = "${local.name_prefix}/agent-jwt-token"
+  description             = "Scoped triage_agent JWT credential for agent_worker (cannot mint admin tokens)"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "db_password" {
+  name                    = "${local.name_prefix}/rds-master-password"
+  description             = "PostgreSQL database password for mcp-guardrail"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "database_url" {
+  name                    = "${local.name_prefix}/database-url"
+  description             = "Async SQLAlchemy DATABASE_URL (postgresql+asyncpg://...) for gateway, migrate, and runbooks"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "logs_service_token" {
+  name                    = "${local.name_prefix}/south/logs-service-token"
+  description             = "South-network service token shared strictly between Gateway and logs-server"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "github_service_token" {
+  name                    = "${local.name_prefix}/south/github-service-token"
+  description             = "South-network service token shared strictly between Gateway and github-server"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "runbooks_service_token" {
+  name                    = "${local.name_prefix}/south/runbooks-service-token"
+  description             = "South-network service token shared strictly between Gateway and runbooks-server"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "anthropic_api_key" {
+  name                    = "${local.name_prefix}/llm/anthropic-api-key"
+  description             = "Anthropic API key for agent_worker primary LLM provider"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "gemini_api_key" {
+  name                    = "${local.name_prefix}/llm/gemini-api-key"
+  description             = "Gemini API key for agent_worker fallback LLM provider"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}

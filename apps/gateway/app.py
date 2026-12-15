@@ -1,0 +1,360 @@
+"""FastAPI application factory wiring north-facing /mcp Streamable HTTP and Control Plane."""
+
+import os
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from apps.gateway.auth import (
+    JWTAuthenticator,
+    RequestContext,
+    extract_bearer_token,
+    request_context_var,
+)
+from apps.gateway.downstream.client import DownstreamClientManager
+from apps.gateway.downstream.registry import DownstreamServerConfig
+from apps.gateway.mcp_proxy import create_mcp_server
+from apps.gateway.metrics import GatewayMetrics
+from apps.gateway.policy import PolicyEngine
+from apps.gateway.rate_limit import RateLimiter
+from apps.gateway.routes_control import build_control_router
+from apps.mcp_servers.auth_middleware import resolve_service_token
+from apps.shared.config import GatewaySettings, get_settings
+from apps.shared.contracts import ErrorCode, GuardrailError
+from apps.shared.db.engine import (
+    create_async_db_engine,
+    create_session_factory,
+    init_db_schema,
+)
+from apps.shared.telemetry import correlation_id_var
+
+
+def _default_downstream_configs(settings: GatewaySettings) -> list[DownstreamServerConfig]:
+    return [
+        DownstreamServerConfig(
+            name="logs",
+            url=settings.MCP_LOGS_URL,
+            service_token=resolve_service_token(
+                explicit_token=None,
+                env_var="MCP_LOGS_SERVICE_TOKEN",
+                settings_token=settings.MCP_LOGS_SERVICE_TOKEN,
+                environment=settings.ENVIRONMENT,
+            ),
+            timeout_seconds=settings.DOWNSTREAM_TIMEOUT_SECONDS,
+        ),
+        DownstreamServerConfig(
+            name="github",
+            url=settings.MCP_GITHUB_URL,
+            service_token=resolve_service_token(
+                explicit_token=None,
+                env_var="MCP_GITHUB_SERVICE_TOKEN",
+                settings_token=settings.MCP_GITHUB_SERVICE_TOKEN,
+                environment=settings.ENVIRONMENT,
+            ),
+            timeout_seconds=settings.DOWNSTREAM_TIMEOUT_SECONDS,
+        ),
+        DownstreamServerConfig(
+            name="runbooks",
+            url=settings.MCP_RUNBOOKS_URL,
+            service_token=resolve_service_token(
+                explicit_token=None,
+                env_var="MCP_RUNBOOKS_SERVICE_TOKEN",
+                settings_token=settings.MCP_RUNBOOKS_SERVICE_TOKEN,
+                environment=settings.ENVIRONMENT,
+            ),
+            timeout_seconds=settings.DOWNSTREAM_TIMEOUT_SECONDS,
+        ),
+    ]
+
+
+async def _send_json_error(
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    *,
+    code: ErrorCode,
+    message: str,
+    status_code: int,
+    details: dict[str, Any] | None = None,
+) -> None:
+    response = JSONResponse(
+        {
+            "error": {
+                "code": code.value,
+                "message": message,
+                "details": details or {},
+            }
+        },
+        status_code=status_code,
+    )
+    await response(scope, receive, send)
+
+
+class _McpGuardMiddleware:
+    """ASGI middleware intercepting /mcp to enforce size limits, JWT auth, and RequestContext."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        authenticator: JWTAuthenticator,
+        session_manager: StreamableHTTPSessionManager,
+        max_request_bytes: int,
+    ) -> None:
+        self.app = app
+        self._authenticator = authenticator
+        self._session_manager = session_manager
+        self._max_request_bytes = max_request_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        if path != "/mcp" and not path.startswith("/mcp/"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+
+        raw_len = headers.get("content-length")
+        if raw_len is not None:
+            try:
+                content_length = int(raw_len)
+            except ValueError:
+                await _send_json_error(
+                    scope,
+                    receive,
+                    send,
+                    code=ErrorCode.VALIDATION_ERROR,
+                    message="Invalid Content-Length header",
+                    status_code=400,
+                )
+                return
+            if content_length > self._max_request_bytes:
+                await _send_json_error(
+                    scope,
+                    receive,
+                    send,
+                    code=ErrorCode.PAYLOAD_TOO_LARGE,
+                    message=f"Request exceeds MAX_REQUEST_BYTES ({self._max_request_bytes})",
+                    status_code=413,
+                )
+                return
+
+        try:
+            token = extract_bearer_token(headers.get("authorization"))
+            principal = self._authenticator.verify_token(token)
+        except GuardrailError as exc:
+            await _send_json_error(
+                scope,
+                receive,
+                send,
+                code=exc.code,
+                message=exc.message,
+                status_code=exc.status_code,
+                details=exc.details,
+            )
+            return
+
+        body_chunks: list[bytes] = []
+        total_bytes = 0
+        if str(scope.get("method", "GET")).upper() in ("POST", "PUT", "PATCH"):
+            while True:
+                message = await receive()
+                msg_type = message.get("type")
+                if msg_type == "http.disconnect":
+                    return
+                chunk = message.get("body", b"")
+                if isinstance(chunk, bytes) and chunk:
+                    total_bytes += len(chunk)
+                    if total_bytes > self._max_request_bytes:
+                        await _send_json_error(
+                            scope,
+                            receive,
+                            send,
+                            code=ErrorCode.PAYLOAD_TOO_LARGE,
+                            message=(
+                                f"Request body exceeds MAX_REQUEST_BYTES "
+                                f"({self._max_request_bytes})"
+                            ),
+                            status_code=413,
+                        )
+                        return
+                    body_chunks.append(chunk)
+                if not message.get("more_body", False):
+                    break
+
+        full_body = b"".join(body_chunks)
+        body_sent = False
+
+        async def replay_receive() -> Message:
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return await receive()
+
+        cid_header = headers.get("x-correlation-id")
+        correlation_id = (
+            cid_header.strip()
+            if cid_header and cid_header.strip()
+            else f"cid_{uuid.uuid4().hex[:16]}"
+        )
+        ctx = RequestContext(
+            principal=principal,
+            correlation_id=correlation_id,
+            idempotency_key=headers.get("idempotency-key"),
+            approval_id=headers.get("x-approval-id"),
+            incident_id=headers.get("x-incident-id"),
+            jti=principal.jti,
+        )
+
+        ctx_token = request_context_var.set(ctx)
+        cid_token = correlation_id_var.set(correlation_id)
+        try:
+            await self._session_manager.handle_request(scope, replay_receive, send)
+        finally:
+            correlation_id_var.reset(cid_token)
+            request_context_var.reset(ctx_token)
+
+
+def create_gateway_app(
+    *,
+    settings: GatewaySettings | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    downstream_configs: list[DownstreamServerConfig] | None = None,
+    policy: PolicyEngine | None = None,
+    rate_limiter: RateLimiter | None = None,
+    metrics: GatewayMetrics | None = None,
+    utc_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    monotonic_clock: Callable[[], float] = time.monotonic,
+) -> FastAPI:
+    """Create the FastAPI MCP Policy Gateway + Control Plane application."""
+    cfg = settings if settings is not None else get_settings()
+    jwt_secret = cfg.require_jwt_secret()
+
+    authenticator = JWTAuthenticator(
+        secret=jwt_secret,
+        algorithm=cfg.JWT_ALGORITHM,
+        issuer=cfg.JWT_ISSUER,
+        audience=cfg.JWT_AUDIENCE,
+    )
+    active_policy = policy if policy is not None else PolicyEngine.from_yaml_file(cfg.POLICY_PATH)
+    active_metrics = metrics if metrics is not None else GatewayMetrics()
+    active_rate_limiter = (
+        rate_limiter
+        if rate_limiter is not None
+        else RateLimiter(limit=active_policy.defaults.rate_limit_rpm, clock=monotonic_clock)
+    )
+
+    owned_engine: AsyncEngine | None = None
+    if session_factory is None:
+        owned_engine = create_async_db_engine(cfg.DATABASE_URL)
+        active_session_factory = create_session_factory(owned_engine)
+    else:
+        active_session_factory = session_factory
+
+    configs = (
+        downstream_configs if downstream_configs is not None else _default_downstream_configs(cfg)
+    )
+    downstream = DownstreamClientManager(
+        configs,
+        metrics=active_metrics,
+        clock=monotonic_clock,
+    )
+
+    mcp_server = create_mcp_server(
+        downstream=downstream,
+        policy=active_policy,
+        session_factory=active_session_factory,
+        rate_limiter=active_rate_limiter,
+        metrics=active_metrics,
+        utc_clock=utc_clock,
+        monotonic_clock=monotonic_clock,
+    )
+    session_manager = StreamableHTTPSessionManager(
+        app=mcp_server,
+        stateless=True,
+        json_response=True,
+        max_request_body_size=cfg.MAX_REQUEST_BYTES,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if owned_engine is not None and owned_engine.dialect.name == "sqlite":
+            await init_db_schema(owned_engine)
+        await downstream.discover_tools()
+        async with session_manager.run():
+            try:
+                yield
+            finally:
+                if owned_engine is not None:
+                    await owned_engine.dispose()
+
+    app = FastAPI(
+        title="MCP Guardrail Gateway",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.session_factory = active_session_factory
+    app.state.downstream = downstream
+    app.state.policy = active_policy
+    app.state.metrics = active_metrics
+    app.state.authenticator = authenticator
+    app.state.rate_limiter = active_rate_limiter
+
+    @app.exception_handler(GuardrailError)
+    async def guardrail_error_handler(_request: Request, exc: GuardrailError) -> JSONResponse:
+        return JSONResponse(
+            {
+                "error": {
+                    "code": exc.code.value,
+                    "message": exc.message,
+                    "details": exc.details,
+                }
+            },
+            status_code=exc.status_code,
+        )
+
+    app.add_middleware(
+        _McpGuardMiddleware,
+        authenticator=authenticator,
+        session_manager=session_manager,
+        max_request_bytes=cfg.MAX_REQUEST_BYTES,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.CORS_ALLOWED_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    control_router = build_control_router(
+        authenticator=authenticator,
+        policy=active_policy,
+        metrics=active_metrics,
+        utc_clock=utc_clock,
+    )
+    app.include_router(control_router)
+    return app
+
+
+if __name__ == "__main__":
+    host = os.getenv("GATEWAY_HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run(create_gateway_app(), host=host, port=port)

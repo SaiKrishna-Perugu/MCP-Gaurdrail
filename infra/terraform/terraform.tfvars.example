@@ -1,0 +1,25 @@
+# Copy to terraform.tfvars and set environment-specific values.
+# Secrets themselves are NEVER stored here; populate AWS Secrets Manager ARNs
+# via CI/CD or `aws secretsmanager put-secret-value` after `terraform apply`.
+
+project_name = "mcp-guardrail"
+environment  = "prod"
+aws_region   = "us-east-1"
+
+container_image = "123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-guardrail:v0.1.0"
+
+alb_internal        = true
+acm_certificate_arn = ""
+
+db_instance_class        = "db.t4g.medium"
+db_allocated_storage     = 50
+db_max_allocated_storage = 200
+db_backup_retention_days = 14
+db_deletion_protection   = true
+db_multi_az              = true
+
+gateway_desired_count = 2
+worker_desired_count  = 1
+
+llm_primary_provider  = "anthropic"
+llm_fallback_provider = "gemini"

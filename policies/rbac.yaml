@@ -1,0 +1,250 @@
+version: 1
+default_effect: deny
+
+defaults:
+  approval_ttl_seconds: 900
+  idempotency_ttl_seconds: 86400
+  rate_limit_rpm: 60
+  max_tool_calls_per_incident: 20
+  max_cost_microusd_per_incident: 500000
+
+roles:
+  viewer:
+    description: Read-only observability, GitHub inspection, and runbook lookup access.
+    control_plane_permissions:
+      - incidents:read
+      - approvals:read
+      - audit:read
+    rules:
+      - rule_id: viewer-allow-logs-read
+        effect: allow
+        tools:
+          - logs__query_logs
+          - logs__get_trace
+          - logs__list_services
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+      - rule_id: viewer-allow-github-read
+        effect: allow
+        tools:
+          - github__get_pr
+          - github__get_pr_diff
+          - github__list_recent_commits
+          - github__list_pr_comments
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+      - rule_id: viewer-allow-runbooks-read
+        effect: allow
+        tools:
+          - runbooks__search_runbooks
+          - runbooks__get_runbook
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+
+  triage_agent:
+    description: Autonomous SRE triage agent with bounded reads and HITL-gated medium-risk writes.
+    control_plane_permissions:
+      - incidents:read
+      - incidents:create
+      - approvals:request
+      - approvals:read
+    rules:
+      - rule_id: triage-deny-merge-pr
+        effect: deny
+        tools:
+          - github__merge_pr
+        reason: Triage agents are never permitted to merge pull requests.
+      - rule_id: triage-deny-update-branch-protection
+        effect: deny
+        tools:
+          - github__update_branch_protection
+        reason: Triage agents are never permitted to modify branch protection rules.
+      - rule_id: triage-allow-logs-query
+        effect: allow
+        tools:
+          - logs__query_logs
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+        arg_constraints:
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+      - rule_id: triage-allow-logs-trace-and-services
+        effect: allow
+        tools:
+          - logs__get_trace
+          - logs__list_services
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+      - rule_id: triage-allow-github-read
+        effect: allow
+        tools:
+          - github__get_pr
+          - github__get_pr_diff
+          - github__list_recent_commits
+          - github__list_pr_comments
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+        arg_constraints:
+          repo:
+            type: string
+            pattern: "^acme/(payments|checkout|auth)-[a-z0-9-]+$"
+      - rule_id: triage-allow-runbooks-search
+        effect: allow
+        tools:
+          - runbooks__search_runbooks
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+        arg_constraints:
+          top_k:
+            type: integer
+            minimum: 1
+            maximum: 10
+      - rule_id: triage-allow-runbooks-get
+        effect: allow
+        tools:
+          - runbooks__get_runbook
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+      - rule_id: triage-allow-github-write-hitl
+        effect: allow
+        tools:
+          - github__post_pr_comment
+          - github__create_issue
+        risk_level: medium
+        requires_hitl: true
+        require_idempotency_key: true
+        arg_constraints:
+          repo:
+            type: string
+            pattern: "^acme/(payments|checkout|auth)-[a-z0-9-]+$"
+
+  responder:
+    description: On-call responder agent allowed to propose PR merges behind HITL and idempotency.
+    control_plane_permissions:
+      - incidents:read
+      - incidents:create
+      - incidents:update
+      - approvals:request
+      - approvals:read
+    rules:
+      - rule_id: responder-deny-update-branch-protection
+        effect: deny
+        tools:
+          - github__update_branch_protection
+        reason: Modifying branch protection rules is prohibited via the MCP gateway.
+      - rule_id: responder-allow-logs-query
+        effect: allow
+        tools:
+          - logs__query_logs
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+        arg_constraints:
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+      - rule_id: responder-allow-logs-trace-and-services
+        effect: allow
+        tools:
+          - logs__get_trace
+          - logs__list_services
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+      - rule_id: responder-allow-github-read
+        effect: allow
+        tools:
+          - github__get_pr
+          - github__get_pr_diff
+          - github__list_recent_commits
+          - github__list_pr_comments
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+        arg_constraints:
+          repo:
+            type: string
+            pattern: "^acme/(payments|checkout|auth)-[a-z0-9-]+$"
+      - rule_id: responder-allow-runbooks-search
+        effect: allow
+        tools:
+          - runbooks__search_runbooks
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+        arg_constraints:
+          top_k:
+            type: integer
+            minimum: 1
+            maximum: 10
+      - rule_id: responder-allow-runbooks-get
+        effect: allow
+        tools:
+          - runbooks__get_runbook
+        risk_level: low
+        requires_hitl: false
+        require_idempotency_key: false
+      - rule_id: responder-allow-github-write-hitl
+        effect: allow
+        tools:
+          - github__post_pr_comment
+          - github__create_issue
+        risk_level: medium
+        requires_hitl: true
+        require_idempotency_key: true
+        arg_constraints:
+          repo:
+            type: string
+            pattern: "^acme/(payments|checkout|auth)-[a-z0-9-]+$"
+      - rule_id: responder-allow-github-merge-hitl
+        effect: allow
+        tools:
+          - github__merge_pr
+        risk_level: high
+        requires_hitl: true
+        require_idempotency_key: true
+        arg_constraints:
+          repo:
+            type: string
+            pattern: "^acme/(payments|checkout|auth)-[a-z0-9-]+$"
+
+  approver:
+    description: Human or authorized reviewer who can approve or reject HITL requests (never self-approve).
+    control_plane_permissions:
+      - incidents:read
+      - approvals:read
+      - approvals:approve
+      - approvals:reject
+      - audit:read
+    constraints:
+      forbid_self_approval: true
+    rules: []
+
+  admin:
+    description: Full control-plane administration and cryptographic audit verification permissions.
+    control_plane_permissions:
+      - incidents:read
+      - incidents:create
+      - incidents:update
+      - approvals:read
+      - approvals:request
+      - approvals:approve
+      - approvals:reject
+      - audit:read
+      - audit:verify
+      - policy:read
+      - policy:reload
+    constraints:
+      forbid_self_approval: true
+    rules: []

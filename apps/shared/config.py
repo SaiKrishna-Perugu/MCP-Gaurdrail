@@ -1,0 +1,67 @@
+"""Runtime configuration for the MCP Guardrail gateway and workers."""
+
+from functools import lru_cache
+
+from pydantic import AliasChoices, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class GatewaySettings(BaseSettings):
+    """Environment-backed settings for mcp-guardrail."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    ENVIRONMENT: str = "development"
+    LOG_LEVEL: str = "INFO"
+    OTEL_SERVICE_NAME: str = "mcp-guardrail"
+
+    DATABASE_URL: str = "sqlite+aiosqlite:///./mcp_guardrail.db"
+
+    JWT_SECRET: str | None = None
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ISSUER: str = "mcp-guardrail"
+    JWT_AUDIENCE: str = "mcp-guardrail-gateway"
+
+    POLICY_PATH: str = "policies/rbac.yaml"
+
+    MCP_LOGS_URL: str = "http://localhost:8101/mcp"
+    MCP_GITHUB_URL: str = "http://localhost:8102/mcp"
+    MCP_RUNBOOKS_URL: str = "http://localhost:8103/mcp"
+    MCP_LOGS_SERVICE_TOKEN: str | None = None
+    MCP_GITHUB_SERVICE_TOKEN: str | None = None
+    MCP_RUNBOOKS_SERVICE_TOKEN: str | None = None
+
+    LLM_PRIMARY_PROVIDER: str = "anthropic"
+    LLM_FALLBACK_PROVIDER: str = "gemini"
+    ANTHROPIC_API_KEY: str | None = None
+    ANTHROPIC_MODEL: str = "claude-3-5-sonnet-latest"
+    GEMINI_API_KEY: str | None = None
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_USE_VERTEXAI: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("GEMINI_USE_VERTEXAI", "GOOGLE_GENAI_USE_VERTEXAI"),
+    )
+    VERTEX_PROJECT: str | None = None
+    VERTEX_LOCATION: str = "us-central1"
+
+    MAX_REQUEST_BYTES: int = 262144
+    DOWNSTREAM_TIMEOUT_SECONDS: float = 15.0
+    CORS_ALLOWED_ORIGINS: list[str] = Field(
+        default_factory=lambda: ["http://localhost:3000", "http://localhost:5173"]
+    )
+
+    def require_jwt_secret(self) -> str:
+        """Return configured JWT secret or raise if missing."""
+        if not self.JWT_SECRET:
+            raise ValueError("JWT_SECRET must be configured via environment or test fixture")
+        return self.JWT_SECRET
+
+
+@lru_cache
+def get_settings() -> GatewaySettings:
+    """Return cached GatewaySettings instance."""
+    return GatewaySettings()

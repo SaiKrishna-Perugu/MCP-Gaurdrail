@@ -1,0 +1,162 @@
+"""Service-token ASGI authentication middleware and Starlette builder for MCP tool servers."""
+
+import hmac
+import os
+import secrets
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.datastructures import Headers
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from apps.shared.telemetry import get_logger
+
+logger = get_logger(__name__)
+
+SERVICE_TOKEN_HEADER = "X-Gateway-Service-Token"  # noqa: S105
+
+DEFAULT_ALLOWED_HOSTS: list[str] = [
+    "localhost:*",
+    "localhost",
+    "127.0.0.1:*",
+    "127.0.0.1",
+    "testserver:*",
+    "testserver",
+    "logs-server:*",
+    "logs-server",
+    "github-server:*",
+    "github-server",
+    "runbooks-server:*",
+    "runbooks-server",
+]
+
+
+def default_transport_security_settings() -> TransportSecuritySettings:
+    """Return DNS-rebinding TransportSecuritySettings shared by all south-facing MCP servers."""
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(DEFAULT_ALLOWED_HOSTS),
+    )
+
+
+def resolve_service_token(
+    explicit_token: str | None,
+    env_var: str,
+    settings_token: str | None,
+    environment: str = "development",
+) -> str:
+    """Resolve a non-empty service token from explicit arg, env var, settings, or dev ephemeral."""
+    if explicit_token is not None:
+        if not explicit_token:
+            raise ValueError("service_token must not be empty")
+        return explicit_token
+
+    token = os.getenv(env_var) or settings_token
+    if token:
+        return token
+
+    if environment.lower() == "production":
+        raise ValueError(f"{env_var} must be configured in production")
+
+    logger.warning("ephemeral_service_token_generated", env_var=env_var)
+    return secrets.token_urlsafe(32)
+
+
+def _is_mcp_path(path: str) -> bool:
+    return path == "/mcp" or path.startswith("/mcp/")
+
+
+class ServiceTokenAuthMiddleware:
+    """ASGI middleware requiring X-Gateway-Service-Token on /mcp and all /mcp/* subpaths."""
+
+    def __init__(self, app: ASGIApp, service_token: str) -> None:
+        if not service_token:
+            raise ValueError("service_token must not be empty")
+        self.app = app
+        self._service_token = service_token
+
+    def _is_authorized(self, scope: Scope) -> bool:
+        headers = Headers(scope=scope)
+        provided_token = headers.get(SERVICE_TOKEN_HEADER.lower())
+        if not provided_token:
+            return False
+        return hmac.compare_digest(provided_token, self._service_token)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope["type"]
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        if not _is_mcp_path(path):
+            await self.app(scope, receive, send)
+            return
+
+        if not self._is_authorized(scope):
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 4401})
+                return
+            response = JSONResponse(
+                {"error": "unauthorized", "detail": "Invalid or missing service token"},
+                status_code=401,
+            )
+            await response(scope, receive, send)
+            return
+
+        # Normalize exact /mcp to /mcp/ so Starlette Mount dispatches without a 307 redirect.
+        if path == "/mcp":
+            forwarded_scope: Scope = {
+                **scope,
+                "path": "/mcp/",
+                "raw_path": b"/mcp/",
+            }
+            await self.app(forwarded_scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+def build_tool_server_app(
+    mcp: FastMCP,
+    service_token: str,
+    service_name: str,
+    startup_hook: Callable[[], Awaitable[None]] | None = None,
+    shutdown_hook: Callable[[], Awaitable[None]] | None = None,
+) -> Starlette:
+    """Wrap a FastMCP server in a Starlette app with /healthz and /mcp service-token auth."""
+    if not service_token:
+        raise ValueError("service_token must not be empty")
+
+    async def healthz(_request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok", "service": service_name}, status_code=200)
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        async with mcp.session_manager.run():
+            if startup_hook is not None:
+                await startup_hook()
+            try:
+                yield
+            finally:
+                if shutdown_hook is not None:
+                    await shutdown_hook()
+
+    mcp_asgi_app = mcp.streamable_http_app()
+    return Starlette(
+        routes=[
+            Route("/healthz", endpoint=healthz, methods=["GET"]),
+            Mount("/mcp", app=mcp_asgi_app),
+        ],
+        middleware=[
+            Middleware(ServiceTokenAuthMiddleware, service_token=service_token),
+        ],
+        lifespan=lifespan,
+    )

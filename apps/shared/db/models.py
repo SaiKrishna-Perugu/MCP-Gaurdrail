@@ -1,0 +1,185 @@
+"""SQLAlchemy 2.0 ORM models for mcp-guardrail."""
+
+from datetime import UTC, datetime
+from typing import Any
+
+import sqlalchemy as sa
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from apps.shared.db.types import EmbeddingVector, JSONBType, TSVectorType, UTCDateTime
+
+
+def utc_now() -> datetime:
+    """Return current timezone-aware UTC datetime."""
+    return datetime.now(UTC)
+
+
+class Base(DeclarativeBase):
+    """Declarative base for all mcp-guardrail ORM models."""
+
+
+class Incident(Base):
+    """Incident lifecycle record."""
+
+    __tablename__ = "incidents"
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    service: Mapped[str] = mapped_column(sa.String(128), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    title: Mapped[str] = mapped_column(sa.String(256), nullable=False)
+    description: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="open", index=True)
+    created_by: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    triage_report: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class Approval(Base):
+    """Single-use, argument-fingerprinted HITL approval record."""
+
+    __tablename__ = "approvals"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "approved_by IS NULL OR approved_by <> requested_by",
+            name="ck_approvals_no_self_approve",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    incident_id: Mapped[str | None] = mapped_column(
+        sa.String(64), sa.ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    requested_by: Mapped[str] = mapped_column(sa.String(128), nullable=False, index=True)
+    tool_name: Mapped[str] = mapped_column(sa.String(128), nullable=False, index=True)
+    tool_schema_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    args_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    args_redacted: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False)
+    risk_level: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        sa.String(32), nullable=False, default="pending", index=True
+    )
+    approved_by: Mapped[str | None] = mapped_column(sa.String(128), nullable=True)
+    reason: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, index=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class IdempotencyLedger(Base):
+    """Idempotency claim, replay, and argument-conflict ledger."""
+
+    __tablename__ = "idempotency_ledger"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "tenant_id",
+            "idempotency_key",
+            name="uq_idempotency_tenant_key",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    tool_name: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    args_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="in_progress")
+    response_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    error_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class AuditChainHead(Base):
+    """Per-tenant head pointer serializing hash-chained audit appends."""
+
+    __tablename__ = "audit_chain_heads"
+
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    last_seq: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    last_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class AuditEvent(Base):
+    """Append-only, cryptographically hash-chained audit event."""
+
+    __tablename__ = "audit_events"
+    __table_args__ = (sa.UniqueConstraint("tenant_id", "seq", name="uq_audit_events_tenant_seq"),)
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    seq: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    actor_sub: Mapped[str] = mapped_column(sa.String(128), nullable=False, index=True)
+    tool_name: Mapped[str | None] = mapped_column(sa.String(128), nullable=True, index=True)
+    args_hash: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
+    decision: Mapped[str | None] = mapped_column(sa.String(32), nullable=True)
+    policy_rule_id: Mapped[str | None] = mapped_column(sa.String(128), nullable=True)
+    correlation_id: Mapped[str] = mapped_column(sa.String(128), nullable=False, index=True)
+    payload_redacted: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False)
+    prev_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    event_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, index=True
+    )
+
+
+class RunbookChunk(Base):
+    """Indexed runbook knowledge chunk with vector embedding and full-text column."""
+
+    __tablename__ = "runbook_chunks"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "tenant_id", "doc_id", "chunk_index", name="uq_runbook_chunks_tenant_doc_idx"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    doc_id: Mapped[str] = mapped_column(sa.String(128), nullable=False, index=True)
+    chunk_index: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    service: Mapped[str] = mapped_column(sa.String(128), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(sa.String(256), nullable=False)
+    content: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    content_tsv: Mapped[str | None] = mapped_column(TSVectorType, nullable=True)
+    embedding: Mapped[list[float]] = mapped_column(EmbeddingVector(384), nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class BudgetUsage(Base):
+    """Per-incident tool call and LLM token/cost budget tracking."""
+
+    __tablename__ = "budget_usage"
+    __table_args__ = (
+        sa.UniqueConstraint("tenant_id", "incident_id", name="uq_budget_usage_tenant_incident"),
+    )
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    incident_id: Mapped[str] = mapped_column(
+        sa.String(64), sa.ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    tool_calls_count: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    llm_input_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    llm_output_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    cost_microusd: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )

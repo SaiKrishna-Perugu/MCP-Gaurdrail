@@ -1,0 +1,268 @@
+networks:
+  north_net:
+    driver: bridge
+  south_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    networks:
+      - south_net
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mcp_guardrail}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-mcp_guardrail}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-mcp_guardrail} -d ${POSTGRES_DB:-mcp_guardrail}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    networks:
+      - south_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mcp_guardrail}:${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  logs-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks:
+      - south_net
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MCP_SERVER_HOST: "0.0.0.0"
+      PORT: "8001"
+      MCP_LOGS_SERVICE_TOKEN: ${MCP_LOGS_SERVICE_TOKEN:-${LOGS_SERVICE_TOKEN:-local-dev-logs-service-token-change-me}}
+    command:
+      [
+        "uvicorn",
+        "apps.mcp_servers.logs_server.server:create_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8001",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  github-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks:
+      - south_net
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MCP_SERVER_HOST: "0.0.0.0"
+      PORT: "8002"
+      MCP_GITHUB_SERVICE_TOKEN: ${MCP_GITHUB_SERVICE_TOKEN:-${GITHUB_SERVICE_TOKEN:-local-dev-github-service-token-change-me}}
+    command:
+      [
+        "uvicorn",
+        "apps.mcp_servers.github_server.server:create_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8002",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/healthz', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  runbooks-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks:
+      - south_net
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MCP_SERVER_HOST: "0.0.0.0"
+      PORT: "8003"
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mcp_guardrail}:${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
+      MCP_RUNBOOKS_SERVICE_TOKEN: ${MCP_RUNBOOKS_SERVICE_TOKEN:-${RUNBOOKS_SERVICE_TOKEN:-local-dev-runbooks-service-token-change-me}}
+    command:
+      [
+        "uvicorn",
+        "apps.mcp_servers.runbooks_server.server:create_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8003",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    networks:
+      - north_net
+      - south_net
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      logs-server:
+        condition: service_healthy
+      github-server:
+        condition: service_healthy
+      runbooks-server:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-mcp-guardrail}
+      GATEWAY_HOST: "0.0.0.0"
+      PORT: "8000"
+      POLICY_PATH: ${POLICY_PATH:-policies/rbac.yaml}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mcp_guardrail}:${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
+      JWT_SECRET: ${JWT_SECRET:-local-dev-jwt-secret-change-me-at-least-32-bytes}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_ISSUER: ${JWT_ISSUER:-mcp-guardrail}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-mcp-guardrail-gateway}
+      MCP_LOGS_URL: http://logs-server:8001/mcp
+      MCP_GITHUB_URL: http://github-server:8002/mcp
+      MCP_RUNBOOKS_URL: http://runbooks-server:8003/mcp
+      MCP_LOGS_SERVICE_TOKEN: ${MCP_LOGS_SERVICE_TOKEN:-${LOGS_SERVICE_TOKEN:-local-dev-logs-service-token-change-me}}
+      MCP_GITHUB_SERVICE_TOKEN: ${MCP_GITHUB_SERVICE_TOKEN:-${GITHUB_SERVICE_TOKEN:-local-dev-github-service-token-change-me}}
+      MCP_RUNBOOKS_SERVICE_TOKEN: ${MCP_RUNBOOKS_SERVICE_TOKEN:-${RUNBOOKS_SERVICE_TOKEN:-local-dev-runbooks-service-token-change-me}}
+      MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-262144}
+      DOWNSTREAM_TIMEOUT_SECONDS: ${DOWNSTREAM_TIMEOUT_SECONDS:-15.0}
+    command:
+      [
+        "uvicorn",
+        "apps.gateway.app:create_gateway_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  agent-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks:
+      - north_net
+    depends_on:
+      gateway:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      GATEWAY_URL: http://gateway:8000
+      JWT_SECRET: ${JWT_SECRET:-local-dev-jwt-secret-change-me-at-least-32-bytes}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_ISSUER: ${JWT_ISSUER:-mcp-guardrail}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-mcp-guardrail-gateway}
+      LLM_PRIMARY_PROVIDER: ${LLM_PRIMARY_PROVIDER:-anthropic}
+      LLM_FALLBACK_PROVIDER: ${LLM_FALLBACK_PROVIDER:-gemini}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-local-dev-placeholder-anthropic-key}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-3-5-sonnet-latest}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-local-dev-placeholder-gemini-key}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+    command:
+      [
+        "python",
+        "-c",
+        "import signal, time; signal.pause() if hasattr(signal, 'pause') else time.sleep(31536000)",
+      ]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    networks:
+      - north_net
+    depends_on:
+      gateway:
+        condition: service_healthy
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"

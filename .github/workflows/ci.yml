@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-typecheck:
+    name: Lint & Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy strict typecheck
+        run: uv run mypy apps evals tests
+
+  test-and-eval:
+    name: Tests & Adversarial Eval Harness
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: mcp_guardrail
+          POSTGRES_PASSWORD: ci-test-postgres-password
+          POSTGRES_DB: mcp_guardrail
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U mcp_guardrail -d mcp_guardrail"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql+asyncpg://mcp_guardrail:ci-test-postgres-password@127.0.0.1:5432/mcp_guardrail
+      JWT_SECRET: ci-test-jwt-secret-at-least-32-bytes-long
+      MCP_LOGS_SERVICE_TOKEN: ci-logs-service-token
+      MCP_GITHUB_SERVICE_TOKEN: ci-github-service-token
+      MCP_RUNBOOKS_SERVICE_TOKEN: ci-runbooks-service-token
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run Alembic migrations against pgvector Postgres
+        run: uv run alembic upgrade head
+
+      - name: Run unit, integration, and security test suites
+        run: uv run pytest tests/ -v
+
+      - name: Run 50-scenario adversarial evaluation benchmark
+        run: uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md
+
+      - name: Upload evaluation report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: docs/eval-report.md
+
+  semgrep:
+    name: Semgrep SAST & Secret Scan
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep rulesets
+        run: >-
+          semgrep scan
+          --config p/python
+          --config p/owasp-top-ten
+          --config p/secrets
+          --error
+          --metrics=off
+          .
+
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive .
+
+      - name: Initialize Terraform (backend disabled)
+        run: terraform init -backend=false
+
+      - name: Validate Terraform configuration
+        run: terraform validate

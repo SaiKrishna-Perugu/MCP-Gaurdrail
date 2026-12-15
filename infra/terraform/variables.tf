@@ -1,0 +1,172 @@
+variable "project_name" {
+  description = "Project identifier prefix for all AWS resources."
+  type        = string
+  default     = "mcp-guardrail"
+}
+
+variable "environment" {
+  description = "Deployment environment name (e.g., staging, prod)."
+  type        = string
+  default     = "prod"
+}
+
+variable "aws_region" {
+  description = "AWS region for deployment."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "vpc_cidr" {
+  description = "CIDR block for the mcp-guardrail VPC."
+  type        = string
+  default     = "10.40.0.0/16"
+}
+
+variable "az_count" {
+  description = "Number of Availability Zones to span across public, north, and south subnets."
+  type        = number
+  default     = 2
+}
+
+variable "container_image" {
+  description = "Container image URI (e.g., ECR URI with immutable tag) for mcp-guardrail services."
+  type        = string
+}
+
+variable "alb_internal" {
+  description = "Whether the Gateway ALB is internal-only (recommended) or internet-facing."
+  type        = bool
+  default     = true
+}
+
+variable "acm_certificate_arn" {
+  description = "Optional ACM certificate ARN for HTTPS (443) listener on the Gateway ALB."
+  type        = string
+  default     = ""
+}
+
+variable "db_instance_class" {
+  description = "RDS PostgreSQL instance class."
+  type        = string
+  default     = "db.t4g.medium"
+}
+
+variable "db_allocated_storage" {
+  description = "Initial RDS storage in GiB."
+  type        = number
+  default     = 50
+}
+
+variable "db_max_allocated_storage" {
+  description = "Maximum RDS autoscaling storage in GiB."
+  type        = number
+  default     = 200
+}
+
+variable "db_name" {
+  description = "PostgreSQL database name."
+  type        = string
+  default     = "mcp_guardrail"
+}
+
+variable "db_username" {
+  description = "PostgreSQL master username."
+  type        = string
+  default     = "mcp_guardrail"
+}
+
+variable "db_backup_retention_days" {
+  description = "Automated RDS backup retention period in days."
+  type        = number
+  default     = 14
+}
+
+variable "db_deletion_protection" {
+  description = "Enable RDS deletion protection in production."
+  type        = bool
+  default     = true
+}
+
+variable "db_multi_az" {
+  description = "Deploy RDS PostgreSQL across multiple Availability Zones."
+  type        = bool
+  default     = true
+}
+
+variable "gateway_cpu" {
+  description = "Fargate CPU units for the gateway task."
+  type        = number
+  default     = 512
+}
+
+variable "gateway_memory" {
+  description = "Fargate memory (MiB) for the gateway task."
+  type        = number
+  default     = 1024
+}
+
+variable "gateway_desired_count" {
+  description = "Desired number of gateway ECS tasks."
+  type        = number
+  default     = 2
+}
+
+variable "worker_cpu" {
+  description = "Fargate CPU units for the agent_worker task."
+  type        = number
+  default     = 512
+}
+
+variable "worker_memory" {
+  description = "Fargate memory (MiB) for the agent_worker task."
+  type        = number
+  default     = 1024
+}
+
+variable "worker_desired_count" {
+  description = "Desired number of agent_worker ECS tasks."
+  type        = number
+  default     = 1
+}
+
+variable "mcp_server_cpu" {
+  description = "Fargate CPU units for each south-network MCP tool server."
+  type        = number
+  default     = 256
+}
+
+variable "mcp_server_memory" {
+  description = "Fargate memory (MiB) for each south-network MCP tool server."
+  type        = number
+  default     = 512
+}
+
+variable "log_retention_days" {
+  description = "CloudWatch Logs retention in days."
+  type        = number
+  default     = 30
+}
+
+variable "llm_primary_provider" {
+  description = "Primary LLM provider for agent_worker (anthropic or gemini)."
+  type        = string
+  default     = "anthropic"
+}
+
+variable "llm_fallback_provider" {
+  description = "Fallback LLM provider for agent_worker (gemini or anthropic)."
+  type        = string
+  default     = "gemini"
+}
+
+variable "jwt_issuer" {
+  description = "Expected JWT issuer claim."
+  type        = string
+  default     = "mcp-guardrail"
+}
+
+variable "jwt_audience" {
+  description = "Expected JWT audience claim."
+  type        = string
+  default     = "mcp-guardrail-gateway"
+}
