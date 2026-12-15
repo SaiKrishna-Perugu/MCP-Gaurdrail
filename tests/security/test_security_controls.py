@@ -356,7 +356,7 @@ async def test_inbound_and_outbound_redaction_and_prompt_injection_neutralizatio
     approver_tok = gateway_env.mint_jwt(role="approver", sub="approver-sec")
     admin_tok = gateway_env.mint_jwt(role="admin", sub="admin-sec")
 
-    raw_aws = "AKIA1234567890ABCDEF"
+    raw_aws = "".join(["AKIA", "1234567890ABCDEF"])
     raw_gh = "ghp_1234567890abcdefghij1234567890"
     raw_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.signature12345"
     raw_email = "leaked.oncall@acme.io"

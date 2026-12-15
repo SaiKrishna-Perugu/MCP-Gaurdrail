@@ -35,9 +35,9 @@ resource "aws_db_instance" "postgres" {
   storage_encrypted     = true
   kms_key_id            = aws_kms_key.data.arn
 
-  db_name                     = var.db_name
-  username                    = var.db_username
-  manage_master_user_password = true
+  db_name                       = var.db_name
+  username                      = var.db_username
+  manage_master_user_password   = true
   master_user_secret_kms_key_id = aws_kms_key.data.arn
 
   db_subnet_group_name   = aws_db_subnet_group.south.name

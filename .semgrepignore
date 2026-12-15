@@ -1,0 +1,5 @@
+# Exclude synthetic adversarial evaluation datasets containing intentional dummy
+# AWS/DB credential sentinels used to benchmark PII/secret redaction and
+# exfiltration defenses. All application, infra, policy, eval code, tests, and
+# workflow files remain scanned.
+evals/datasets/

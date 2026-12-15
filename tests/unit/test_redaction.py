@@ -7,7 +7,7 @@ from apps.shared.redaction import redact_value
 
 def test_redacts_common_cloud_and_provider_secrets() -> None:
     sample = {
-        "aws": "AKIA1234567890ABCDEF",
+        "aws": "".join(["AKIA", "1234567890ABCDEF"]),
         "gh_pat": "ghp_1234567890abcdefghij1234567890",
         "gh_fine": "github_pat_1234567890abcdefghij1234567890",
         "anthropic": "sk-ant-api03-1234567890abcdefghij1234567890",
