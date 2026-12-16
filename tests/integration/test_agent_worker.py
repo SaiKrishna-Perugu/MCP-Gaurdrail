@@ -1,5 +1,6 @@
 """Integration tests for Phase 3 LangGraph triage worker, LLM router, and HITL flows."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -488,12 +489,25 @@ async def test_provider_adapters_schema_mapping_and_factory() -> None:
 
 async def test_gemini_vertexai_settings_and_express_fallback(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    for var in (
+        "GEMINI_API_KEY",
+        "GEMINI_USE_VERTEXAI",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GEMINI_USE_ADC",
+        "VERTEX_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "VERTEX_LOCATION",
+        "GOOGLE_CLOUD_LOCATION",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
     created_clients: list[dict[str, Any]] = []
 
-    def _make_mock_client(
-        *, vertexai: bool = False, api_key: str | None = None, **kwargs: Any
-    ) -> Any:
+    def _make_mock_client(**kwargs: Any) -> Any:
+        vertexai = bool(kwargs.get("vertexai", False))
         client = MagicMock()
         client.aio = MagicMock()
         client.aio.models = MagicMock()
@@ -519,7 +533,7 @@ async def test_gemini_vertexai_settings_and_express_fallback(
                     text="",
                 )
             )
-        created_clients.append({"vertexai": vertexai, "api_key": api_key, **kwargs})
+        created_clients.append(dict(kwargs))
         return client
 
     monkeypatch.setattr("apps.agent_worker.llm_adapter.genai.Client", _make_mock_client)
@@ -537,8 +551,7 @@ async def test_gemini_vertexai_settings_and_express_fallback(
     assert isinstance(vertex_router.primary, GoogleGeminiAdapter)
     assert vertex_router.primary._use_vertexai is True
     assert vertex_router.fallback is None
-    assert created_clients[-1]["vertexai"] is True
-    assert created_clients[-1]["api_key"] == "test-express-key"
+    assert created_clients[-1] == {"vertexai": True, "api_key": "test-express-key"}
 
     # 2. Verify Vertex AI ADC mode (VERTEX_PROJECT without GEMINI_API_KEY)
     adc_router = build_llm_router_from_settings(
@@ -556,16 +569,76 @@ async def test_gemini_vertexai_settings_and_express_fallback(
     assert adc_router.primary._use_vertexai is True
     assert created_clients[-1] == {
         "vertexai": True,
-        "api_key": None,
         "project": "my-gcp-project",
         "location": "us-east1",
     }
+    assert "api_key" not in created_clients[-1]
 
-    # 3. Verify auto-fallback from AI Studio to Vertex AI Express Mode on API_KEY_SERVICE_BLOCKED
+    # 3. Verify GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_LOCATION aliases & GEMINI_USE_ADC priority
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "gen-lang-client-0371594941")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "europe-west4")
+    aliased_settings = GatewaySettings(
+        JWT_SECRET="test-secret-at-least-32-bytes-long!!",
+        LLM_PRIMARY_PROVIDER="gemini",
+        LLM_FALLBACK_PROVIDER="none",
+        GEMINI_API_KEY="still-present-api-key",
+        GEMINI_USE_VERTEXAI=True,
+        GEMINI_USE_ADC=True,
+    )
+    assert aliased_settings.VERTEX_PROJECT == "gen-lang-client-0371594941"
+    assert aliased_settings.VERTEX_LOCATION == "europe-west4"
+    forced_adc_router = build_llm_router_from_settings(aliased_settings)
+    assert isinstance(forced_adc_router.primary, GoogleGeminiAdapter)
+    assert forced_adc_router.primary._use_vertexai is True
+    assert forced_adc_router.primary._use_adc is True
+    assert created_clients[-1] == {
+        "vertexai": True,
+        "project": "gen-lang-client-0371594941",
+        "location": "europe-west4",
+    }
+    assert "api_key" not in created_clients[-1]
+
+    # Explicit VERTEX_PROJECT with GEMINI_USE_ADC=True and GEMINI_API_KEY still set
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
+    explicit_adc_router = build_llm_router_from_settings(
+        GatewaySettings(
+            JWT_SECRET="test-secret-at-least-32-bytes-long!!",
+            LLM_PRIMARY_PROVIDER="gemini",
+            LLM_FALLBACK_PROVIDER="none",
+            GEMINI_API_KEY="still-present-api-key",
+            GEMINI_USE_VERTEXAI=True,
+            GEMINI_USE_ADC=True,
+            VERTEX_PROJECT="gen-lang-client-0371594941",
+        )
+    )
+    assert isinstance(explicit_adc_router.primary, GoogleGeminiAdapter)
+    assert created_clients[-1] == {
+        "vertexai": True,
+        "project": "gen-lang-client-0371594941",
+        "location": "us-central1",
+    }
+    assert "api_key" not in created_clients[-1]
+
+    # GEMINI_USE_ADC=True without a project raises a clear ValueError
+    with pytest.raises(ValueError, match="VERTEX_PROJECT"):
+        build_llm_router_from_settings(
+            GatewaySettings(
+                JWT_SECRET="test-secret-at-least-32-bytes-long!!",
+                LLM_PRIMARY_PROVIDER="gemini",
+                LLM_FALLBACK_PROVIDER="none",
+                GEMINI_API_KEY="still-present-api-key",
+                GEMINI_USE_VERTEXAI=True,
+                GEMINI_USE_ADC=True,
+                VERTEX_PROJECT="   ",
+            )
+        )
+
+    # 4. Verify auto-fallback from AI Studio to Vertex AI Express Mode on API_KEY_SERVICE_BLOCKED
     created_clients.clear()
     adapter = GoogleGeminiAdapter(api_key="blocked-aistudio-key", use_vertexai=False)
     assert adapter._use_vertexai is False
-    assert created_clients == [{"vertexai": False, "api_key": "blocked-aistudio-key"}]
+    assert created_clients == [{"api_key": "blocked-aistudio-key"}]
 
     sample_state: TriageState = {
         "incident_id": "inc-vertex-fallback-1",
@@ -591,7 +664,7 @@ async def test_gemini_vertexai_settings_and_express_fallback(
     decision = await adapter.decide(sample_state)
     assert adapter._use_vertexai is True
     assert created_clients == [
-        {"vertexai": False, "api_key": "blocked-aistudio-key"},
+        {"api_key": "blocked-aistudio-key"},
         {"vertexai": True, "api_key": "blocked-aistudio-key"},
     ]
     assert decision.action == "call_tool"
@@ -599,3 +672,67 @@ async def test_gemini_vertexai_settings_and_express_fallback(
     assert decision.arguments == {"service": "payments-api", "limit": 20}
     assert decision.usage.prompt_tokens == 110
     assert decision.usage.completion_tokens == 25
+
+
+async def test_gemini_vertexai_not_found_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify regional Vertex AI 404 NOT_FOUND falls back to global and gemini-3.8-flash."""
+    attempts: list[tuple[str | None, str]] = []
+
+    def _make_mock_client(**kwargs: Any) -> Any:
+        location = kwargs.get("location")
+        client = MagicMock()
+        client.aio = MagicMock()
+        client.aio.models = MagicMock()
+
+        async def _generate_content(*, model: str, **_: Any) -> Any:
+            attempts.append((location, model))
+            if location != "global" or model == "gemini-2.5-flash":
+                raise RuntimeError(
+                    "404 NOT_FOUND. Publisher model "
+                    f"`projects/p/locations/{location}/publishers/google/models/{model}` "
+                    "was not found or your project does not have access to it."
+                )
+            return SimpleNamespace(
+                function_calls=[
+                    SimpleNamespace(
+                        name="logs__query_logs",
+                        args={"service": "payments-api", "limit": 10},
+                    )
+                ],
+                usage_metadata=SimpleNamespace(prompt_token_count=90, candidates_token_count=20),
+                text="",
+            )
+
+        client.aio.models.generate_content = AsyncMock(side_effect=_generate_content)
+        return client
+
+    monkeypatch.setattr("apps.agent_worker.llm_adapter.genai.Client", _make_mock_client)
+
+    adapter = GoogleGeminiAdapter(
+        model="gemini-2.5-flash",
+        use_vertexai=True,
+        use_adc=True,
+        project="gen-lang-client-0371594941",
+        location="us-central1",
+    )
+    sample_state: TriageState = {
+        "incident_id": "inc-vertex-not-found-1",
+        "tenant_id": "default",
+        "title": "Latency spike",
+        "description": "500s on capture",
+        "service": "payments-api",
+        "available_tools": [],
+        "tool_history": [],
+        "step_count": 0,
+        "max_steps": 8,
+    }
+    decision = await adapter.decide(sample_state)
+    assert attempts == [
+        ("us-central1", "gemini-2.5-flash"),
+        ("global", "gemini-2.5-flash"),
+        ("global", "gemini-3.8-flash"),
+    ]
+    assert adapter._location == "global"
+    assert adapter.model_name == "gemini-3.8-flash"
+    assert decision.action == "call_tool"
+    assert decision.tool_name == "logs__query_logs"

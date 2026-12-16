@@ -328,10 +328,16 @@ class AnthropicClaudeAdapter:
         )
 
 
+def _is_vertexai_model_not_found(exc: Exception) -> bool:
+    msg = str(exc)
+    return "NOT_FOUND" in msg and ("Publisher model" in msg or "was not found" in msg)
+
+
 class GoogleGeminiAdapter:
     """Real Google Gemini GenAI SDK adapter converting MCP schemas to FunctionDeclarations."""
 
     provider_name = "gemini"
+    _DEFAULT_VERTEX_FALLBACK_MODEL = "gemini-3.8-flash"
 
     def __init__(
         self,
@@ -339,24 +345,89 @@ class GoogleGeminiAdapter:
         model: str = "gemini-2.5-flash",
         *,
         use_vertexai: bool = False,
+        use_adc: bool = False,
         project: str | None = None,
         location: str = "us-central1",
         client: genai.Client | None = None,
     ) -> None:
+        normalized_api_key = (api_key or "").strip() or None
+        normalized_project = (project or "").strip() or None
         self.model_name = model
-        self._api_key = api_key
+        self._api_key = normalized_api_key
         self._use_vertexai = use_vertexai
-        self._project = project
+        self._use_adc = use_adc
+        self._project = normalized_project
         self._location = location
         self._custom_client = client is not None
         if client is not None:
             self._client = client
-        elif use_vertexai and api_key:
-            self._client = genai.Client(vertexai=True, api_key=api_key)
-        elif use_vertexai and project:
-            self._client = genai.Client(vertexai=True, project=project, location=location)
+        elif use_vertexai and use_adc:
+            if not normalized_project:
+                raise ValueError(
+                    "VERTEX_PROJECT (or GOOGLE_CLOUD_PROJECT) must be configured "
+                    "when GEMINI_USE_ADC=true"
+                )
+            self._client = genai.Client(
+                vertexai=True,
+                project=normalized_project,
+                location=location,
+            )
+        elif use_vertexai and normalized_api_key:
+            self._client = genai.Client(vertexai=True, api_key=normalized_api_key)
+        elif use_vertexai and normalized_project:
+            self._client = genai.Client(
+                vertexai=True,
+                project=normalized_project,
+                location=location,
+            )
         else:
-            self._client = genai.Client(api_key=api_key)
+            self._client = genai.Client(api_key=normalized_api_key)
+
+    async def _generate_with_fallback(
+        self,
+        contents: str,
+        config: gtypes.GenerateContentConfig,
+    ) -> Any:
+        try:
+            return await self._client.aio.models.generate_content(
+                model=self.model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            if self._custom_client:
+                raise
+            if not self._use_vertexai and self._api_key and "API_KEY_SERVICE_BLOCKED" in str(exc):
+                logger.warning("gemini_switching_to_vertexai_express", model=self.model_name)
+                self._use_vertexai = True
+                self._client = genai.Client(vertexai=True, api_key=self._api_key)
+                return await self._generate_with_fallback(contents, config)
+
+            if self._use_vertexai and _is_vertexai_model_not_found(exc):
+                if self._project and self._location != "global":
+                    logger.warning(
+                        "gemini_switching_to_global_location",
+                        previous_location=self._location,
+                        model=self.model_name,
+                    )
+                    self._location = "global"
+                    self._client = genai.Client(
+                        vertexai=True,
+                        project=self._project,
+                        location="global",
+                    )
+                    return await self._generate_with_fallback(contents, config)
+
+                if self.model_name != self._DEFAULT_VERTEX_FALLBACK_MODEL:
+                    logger.warning(
+                        "gemini_switching_vertexai_model",
+                        previous_model=self.model_name,
+                        fallback_model=self._DEFAULT_VERTEX_FALLBACK_MODEL,
+                        location=self._location,
+                    )
+                    self.model_name = self._DEFAULT_VERTEX_FALLBACK_MODEL
+                    return await self._generate_with_fallback(contents, config)
+            raise
 
     async def decide(self, state: TriageState) -> LLMDecision:
         """Invoke Google Gemini generate_content with MCP FunctionDeclarations."""
@@ -384,29 +455,7 @@ class GoogleGeminiAdapter:
             tools=[gtypes.Tool(function_declarations=declarations)],
             temperature=0.0,
         )
-        try:
-            response = await self._client.aio.models.generate_content(
-                model=self.model_name,
-                contents=_build_user_prompt(state),
-                config=config,
-            )
-        except Exception as exc:
-            if (
-                not self._use_vertexai
-                and self._api_key
-                and not self._custom_client
-                and "API_KEY_SERVICE_BLOCKED" in str(exc)
-            ):
-                logger.warning("gemini_switching_to_vertexai_express", model=self.model_name)
-                self._use_vertexai = True
-                self._client = genai.Client(vertexai=True, api_key=self._api_key)
-                response = await self._client.aio.models.generate_content(
-                    model=self.model_name,
-                    contents=_build_user_prompt(state),
-                    config=config,
-                )
-            else:
-                raise
+        response = await self._generate_with_fallback(_build_user_prompt(state), config)
 
         usage_meta = response.usage_metadata
         prompt_tokens = int(getattr(usage_meta, "prompt_token_count", 0) or 0)
@@ -1066,7 +1115,9 @@ class ResilientLLMRouter:
 
 
 def _has_gemini_credentials(cfg: GatewaySettings) -> bool:
-    return bool(cfg.GEMINI_API_KEY or (cfg.GEMINI_USE_VERTEXAI and cfg.VERTEX_PROJECT))
+    return bool((cfg.GEMINI_API_KEY or "").strip()) or (
+        cfg.GEMINI_USE_VERTEXAI and bool((cfg.VERTEX_PROJECT or "").strip())
+    )
 
 
 def _build_gemini_adapter(cfg: GatewaySettings) -> GoogleGeminiAdapter:
@@ -1074,6 +1125,7 @@ def _build_gemini_adapter(cfg: GatewaySettings) -> GoogleGeminiAdapter:
         api_key=cfg.GEMINI_API_KEY,
         model=cfg.GEMINI_MODEL,
         use_vertexai=cfg.GEMINI_USE_VERTEXAI,
+        use_adc=cfg.GEMINI_USE_ADC,
         project=cfg.VERTEX_PROJECT,
         location=cfg.VERTEX_LOCATION,
     )

@@ -45,8 +45,15 @@ class GatewaySettings(BaseSettings):
         default=False,
         validation_alias=AliasChoices("GEMINI_USE_VERTEXAI", "GOOGLE_GENAI_USE_VERTEXAI"),
     )
-    VERTEX_PROJECT: str | None = None
-    VERTEX_LOCATION: str = "us-central1"
+    GEMINI_USE_ADC: bool = False
+    VERTEX_PROJECT: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("VERTEX_PROJECT", "GOOGLE_CLOUD_PROJECT"),
+    )
+    VERTEX_LOCATION: str = Field(
+        default="us-central1",
+        validation_alias=AliasChoices("VERTEX_LOCATION", "GOOGLE_CLOUD_LOCATION"),
+    )
 
     MAX_REQUEST_BYTES: int = 262144
     DOWNSTREAM_TIMEOUT_SECONDS: float = 15.0
