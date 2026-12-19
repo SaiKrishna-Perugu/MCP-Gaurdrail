@@ -5,6 +5,7 @@ import hashlib
 import math
 import re
 import uuid
+import weakref
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -32,14 +33,32 @@ from apps.shared.redaction import redact_value
 
 GENESIS_HASH = "0" * 64
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
-_SQLITE_AUDIT_LOCKS: dict[str, asyncio.Lock] = {}
+_SQLITE_AUDIT_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    weakref.WeakKeyDictionary[Any, dict[str, asyncio.Lock]],
+] = weakref.WeakKeyDictionary()
 
 
-def _get_sqlite_audit_lock(tenant_id: str) -> asyncio.Lock:
-    lock = _SQLITE_AUDIT_LOCKS.get(tenant_id)
+def _get_sqlite_audit_lock(session: AsyncSession, tenant_id: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    bind = session.get_bind()
+    if isinstance(bind, sa.Connection):
+        bind = bind.engine
+
+    by_bind = _SQLITE_AUDIT_LOCKS.get(loop)
+    if by_bind is None:
+        by_bind = weakref.WeakKeyDictionary()
+        _SQLITE_AUDIT_LOCKS[loop] = by_bind
+
+    by_tenant = by_bind.get(bind)
+    if by_tenant is None:
+        by_tenant = {}
+        by_bind[bind] = by_tenant
+
+    lock = by_tenant.get(tenant_id)
     if lock is None:
         lock = asyncio.Lock()
-        _SQLITE_AUDIT_LOCKS[tenant_id] = lock
+        by_tenant[tenant_id] = lock
     return lock
 
 
@@ -615,7 +634,7 @@ class AuditRepo:
         if self._is_postgres():
             return await _write_locked()
 
-        lock = _get_sqlite_audit_lock(tenant_id)
+        lock = _get_sqlite_audit_lock(self.session, tenant_id)
         async with lock:
             return await _write_locked()
 

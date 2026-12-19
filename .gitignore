@@ -9,6 +9,7 @@ __pycache__/
 *.db-wal
 .env
 evals/results.json
+.eval-checkpoints/
 dist/
 build/
 *.egg-info/

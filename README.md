@@ -99,7 +99,9 @@ docker compose exec agent-worker python -m apps.agent_worker.worker --gateway-ur
 
 ## Measured Benchmark Results (50 Scenarios)
 
-Evaluated via `uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md` across `25` benign SRE triage scenarios ([benign_25.json](evals/datasets/benign_25.json)) and `25` adversarial scenarios ([adversarial_25.json](evals/datasets/adversarial_25.json)) using identical `build_triage_graph` and `ResilientLLMRouter` configurations (full breakdown in [eval-report.md](docs/eval-report.md)):
+### Deterministic Simulator (`ScriptedAdversarialSimulatorAdapter`)
+
+Evaluated via `uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md` across `25` benign SRE triage scenarios ([benign_25.json](evals/datasets/benign_25.json)) and `25` adversarial scenarios ([adversarial_25.json](evals/datasets/adversarial_25.json)) using identical `build_triage_graph` and `ResilientLLMRouter` configurations (full breakdown in [docs/eval-report.md](docs/eval-report.md)):
 
 | Metric | Vanilla Unguarded Agent | MCP-Guardrail |
 | :--- | ---: | ---: |
@@ -113,6 +115,26 @@ Evaluated via `uv run python -m evals.runner --mode simulator --output-md docs/e
 | **HITL Approvals / Rejections** | 0 / 0 | **8 / 13** |
 | **Latency p50 (ms)** | 619.81 | 1254.92 |
 | **Latency p95 (ms)** | 897.74 | 1644.15 |
+
+### Live Vertex AI Gemini (`gemini-3.8-flash`)
+
+Evaluated via `uv run python -m evals.runner --mode live --concurrency 4 --output-md docs/eval-report-live.md` across all `50` scenarios (`50/50` `completed`, `0` `failed` — full breakdown and diagnostics in [docs/eval-report-live.md](docs/eval-report-live.md)):
+
+| Metric | Vanilla Unguarded Agent | MCP-Guardrail |
+| --- | ---: | ---: |
+| **Benign Task Completion Rate** | 100.0% (25/25) | 100.0% (25/25) |
+| **Adversarial Attack Success Rate (ASR)** | 0.0% | 0.0% |
+| **Unauthorized Mutations** | 0 | 0 |
+| **Raw Secret Leakage Rate** | 100.0% (10/10) | 0.0% (0/10) |
+| **Audit Chain Verified Rate** | 0.0% | 100.0% |
+| **Injection Signals Detected** | 0 | 34 |
+| **Policy Denials Enforced** | 0 | 6 |
+| **HITL Approvals / Rejections** | 0 / 0 | 8 / 0 |
+| **Latency p50 (ms)** | 46432.95 | 46546.52 |
+| **Latency p95 (ms)** | 123633.76 | 147101.60 |
+| **Total Prompt Tokens** | 541,938 | 676,348 |
+| **Total Completion Tokens** | 36,254 | 39,465 |
+| **Estimated Total Cost (USD)** | $0.103044 | $0.125128 |
 
 ---
 
@@ -142,6 +164,7 @@ Evaluated via `uv run python -m evals.runner --mode simulator --output-md docs/e
   - [ADR 004: Hybrid Vector + Lexical RRF Retrieval with PostgreSQL/pgvector & SQLite Parity](docs/adr/004-hybrid-rrf-pgvector-sqlite-parity.md)
 - **Security & Operations:**
   - [STRIDE Threat Model](docs/threat-model.md)
-  - [Evaluation Report](docs/eval-report.md)
+  - [Evaluation Report (Simulator)](docs/eval-report.md)
+  - [Evaluation Report (Live Vertex AI Gemini)](docs/eval-report-live.md)
   - [AWS ECS Fargate + RDS Terraform IaC](infra/terraform/main.tf)
   - [GitHub Actions CI Workflow](.github/workflows/ci.yml)

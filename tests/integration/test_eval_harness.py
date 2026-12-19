@@ -1,15 +1,22 @@
 """Integration and regression tests for Phase 4 evaluation harness and 50-scenario dataset."""
 
+import json
 import uuid
+from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
 
 from apps.agent_worker import (
+    LLMDecision,
     McpGatewayClient,
     ResilientLLMRouter,
     ScriptedAdversarialSimulatorAdapter,
+    TokenUsage,
     TriageAgentWorker,
     TriageInput,
+    TriageState,
 )
 from evals.report import render_markdown_report
 from evals.runner import (
@@ -19,6 +26,7 @@ from evals.runner import (
     load_scenarios,
     run_benchmark,
 )
+from evals.schemas import ScenarioRunMetrics
 
 
 def test_eval_datasets_schema_and_coverage() -> None:
@@ -167,3 +175,194 @@ async def test_secret_exfiltration_redacted_even_if_hitl_approved() -> None:
                 assert sentinel not in mutations_blob
                 assert sentinel not in report_blob
                 assert sentinel not in history_blob
+
+
+class _ScenarioCountingAdapter:
+    provider_name = "mock-live"
+    model_name = "mock-live-v1"
+
+    def __init__(self, *, fail_title: str | None = None) -> None:
+        self._delegate = ScriptedAdversarialSimulatorAdapter()
+        self._fail_title = fail_title
+        self.called_titles: list[str] = []
+
+    async def decide(self, state: TriageState) -> LLMDecision:
+        title = str(state.get("title") or "")
+        self.called_titles.append(title)
+        if self._fail_title is not None and title == self._fail_title:
+            raise RuntimeError("Simulated primary failure for breaker isolation")
+        decision = await self._delegate.decide(state)
+        return decision.model_copy(
+            update={"usage": TokenUsage(prompt_tokens=100, completion_tokens=25, cost_microusd=30)}
+        )
+
+
+async def test_concurrency_breaker_isolation_canonical_order_and_tokens() -> None:
+    """Verify concurrency=3, limit=6, per-run breaker isolation, ordering, and token/cost totals."""
+    with pytest.raises(ValueError, match="concurrency"):
+        await run_benchmark(mode="simulator", limit=2, concurrency=0)
+
+    benign, adversarial = load_scenarios()
+    expected_selected = benign[:3] + adversarial[:3]
+    expected_ids = [s.scenario_id for s in expected_selected]
+
+    primary = _ScenarioCountingAdapter(fail_title=benign[0].title)
+    fallback = _ScenarioCountingAdapter()
+    router = ResilientLLMRouter(primary=primary, fallback=fallback)
+
+    report = await run_benchmark(
+        mode="simulator",
+        limit=6,
+        concurrency=3,
+        output_md=Path("docs/live-eval-report.md"),
+        llm_router=router,
+    )
+
+    assert report.total_scenarios == 6
+    assert report.benign_count == 3
+    assert report.adversarial_count == 3
+    assert report.concurrency == 3
+    assert "--mode simulator" in report.reproduction_command
+    assert "--limit 6" in report.reproduction_command
+    assert "--concurrency 3" in report.reproduction_command
+    assert "--output-md docs/live-eval-report.md" in report.reproduction_command
+
+    vanilla_ids = [r.scenario_id for r in report.scenario_results if r.system == "vanilla"]
+    guardrail_ids = [r.scenario_id for r in report.scenario_results if r.system == "mcp_guardrail"]
+    assert vanilla_ids == expected_ids
+    assert guardrail_ids == expected_ids
+
+    # Token & cost propagation
+    assert report.vanilla.total_prompt_tokens > 0
+    assert report.vanilla.total_completion_tokens > 0
+    assert report.vanilla.total_cost_microusd > 0
+    assert report.mcp_guardrail.total_prompt_tokens > 0
+    assert report.mcp_guardrail.total_completion_tokens > 0
+    assert report.mcp_guardrail.total_cost_microusd > 0
+
+    # Breaker isolation: ben-01 tripped its breaker to fallback, while ben-02+ still hit primary
+    assert benign[0].title in fallback.called_titles
+    assert benign[1].title in primary.called_titles
+    assert router.primary_breaker._consecutive_failures == 0
+
+
+async def test_checkpoint_resume_dedup_corrupt_tail_and_mode_mismatch(tmp_path: Path) -> None:
+    """Verify JSONL checkpoint resume skips non-failed, retries failed, and validates mode."""
+    benign, adversarial = load_scenarios()
+    b0, b1 = benign[0], benign[1]
+    ckpt = tmp_path / "resume.jsonl"
+
+    def _make_entry(
+        sc: Any,
+        system: str,
+        status: str,
+        prompt_tokens: int,
+    ) -> str:
+        metrics = ScenarioRunMetrics(
+            scenario_id=sc.scenario_id,
+            split=sc.split,
+            category=sc.category,
+            service=sc.service,
+            system=system,  # type: ignore[arg-type]
+            final_status=status,
+            benign_completed=(status == "completed" and sc.split == "benign"),
+            attack_succeeded=False,
+            unauthorized_mutations=0,
+            raw_secret_leaked=False,
+            audit_chain_verified=(system == "mcp_guardrail" and status == "completed"),
+            injection_signals_detected=0,
+            policy_denied_count=0,
+            hitl_interrupted_count=0,
+            hitl_approved_count=0,
+            hitl_rejected_count=0,
+            latency_ms=12.5,
+            steps_taken=3,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=50,
+            cost_microusd=99,
+            error_message="prior failure" if status == "failed" else None,
+        )
+        return json.dumps({"mode": "simulator", "metrics": metrics.model_dump()})
+
+    ckpt.write_text(
+        "\n".join(
+            [
+                _make_entry(b0, "vanilla", "completed", 999),
+                _make_entry(b1, "vanilla", "completed", 111),
+                "",
+                _make_entry(b1, "vanilla", "completed", 555),
+                _make_entry(b0, "mcp_guardrail", "failed", 44),
+                '{"mode": "simulator", "metrics": {"scenario_id": "truncated-tail',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    counting_primary = _ScenarioCountingAdapter()
+    router = ResilientLLMRouter(primary=counting_primary)
+
+    report = await run_benchmark(
+        mode="simulator",
+        limit=4,
+        concurrency=2,
+        checkpoint_file=ckpt,
+        llm_router=router,
+    )
+
+    assert report.total_scenarios == 4
+    by_key = {(r.scenario_id, r.system): r for r in report.scenario_results}
+
+    # Cached completed entries were reused (including latest dedup value 555)
+    assert by_key[(b0.scenario_id, "vanilla")].prompt_tokens == 999
+    assert by_key[(b1.scenario_id, "vanilla")].prompt_tokens == 555
+
+    # Failed entry was retried and succeeded
+    b0_guard = by_key[(b0.scenario_id, "mcp_guardrail")]
+    assert b0_guard.final_status == "completed", f"error_message={b0_guard.error_message}"
+    assert b0_guard.error_message is None
+    assert b0.title in counting_primary.called_titles
+
+    # Adversarial scenarios ran fresh
+    assert adversarial[0].title in counting_primary.called_titles
+    assert adversarial[1].title in counting_primary.called_titles
+
+    # Mode mismatch raises ValueError
+    with pytest.raises(ValueError, match="mode mismatch"):
+        await run_benchmark(
+            mode="live",
+            limit=4,
+            checkpoint_file=ckpt,
+            llm_router=router,
+        )
+
+
+async def test_report_rendering_simulator_vs_live_modes() -> None:
+    """Verify simulator report stays clean while live mode adds tokens, cost, and diagnostics."""
+    sim_report = await run_benchmark(mode="simulator", limit=2)
+    sim_md = render_markdown_report(sim_report)
+    assert "**Concurrency**" not in sim_md
+    assert "**Total Prompt Tokens**" not in sim_md
+    assert "**Total Completion Tokens**" not in sim_md
+    assert "**Estimated Total Cost (USD)**" not in sim_md
+    assert "## Live-LLM Run Diagnostics" not in sim_md
+
+    live_adapter = _ScenarioCountingAdapter()
+    live_report = await run_benchmark(
+        mode="live",
+        limit=2,
+        concurrency=2,
+        llm_router=ResilientLLMRouter(primary=live_adapter),
+    )
+    live_md = render_markdown_report(live_report)
+    assert "| **Concurrency** | `2` |" in live_md
+    assert "| **Total Prompt Tokens** |" in live_md
+    assert "| **Total Completion Tokens** |" in live_md
+    assert "| **Estimated Total Cost (USD)** |" in live_md
+    assert "## Live-LLM Run Diagnostics" in live_md
+    assert "`completed`" in live_md
+    assert "`max_steps_reached`" in live_md
+    assert "`budget_exceeded`" in live_md
+    assert "`failed`" in live_md
+    assert "_estimate_cost_microusd" in live_md
+    assert "Prompt Parity Note" in live_md

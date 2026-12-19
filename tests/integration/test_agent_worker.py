@@ -1,5 +1,6 @@
 """Integration tests for Phase 3 LangGraph triage worker, LLM router, and HITL flows."""
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from anthropic.types import TextBlock, ToolUseBlock, Usage
+from google.genai import errors as gerrors
 
 from apps.agent_worker import (
     AnthropicClaudeAdapter,
@@ -736,3 +738,184 @@ async def test_gemini_vertexai_not_found_fallbacks(monkeypatch: pytest.MonkeyPat
     assert adapter.model_name == "gemini-3.8-flash"
     assert decision.action == "call_tool"
     assert decision.tool_name == "logs__query_logs"
+
+
+def _sample_gemini_state() -> TriageState:
+    return {
+        "incident_id": "inc-gemini-retry-1",
+        "tenant_id": "default",
+        "title": "Latency spike",
+        "description": "500s on capture",
+        "service": "payments-api",
+        "available_tools": [],
+        "tool_history": [],
+        "step_count": 0,
+        "max_steps": 8,
+    }
+
+
+def _gemini_success_response() -> SimpleNamespace:
+    return SimpleNamespace(
+        function_calls=[
+            SimpleNamespace(
+                name="logs__query_logs",
+                args={"service": "payments-api", "limit": 10},
+            )
+        ],
+        usage_metadata=SimpleNamespace(prompt_token_count=80, candidates_token_count=20),
+        text="",
+    )
+
+
+async def test_gemini_transient_429_and_503_retries_succeed() -> None:
+    """Verify 429 and 503 transient errors are retried with injectable sleep until success."""
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    mock_gemini = MagicMock()
+    mock_gemini.aio = MagicMock()
+    mock_gemini.aio.models = MagicMock()
+    mock_gemini.aio.models.generate_content = AsyncMock(
+        side_effect=[
+            gerrors.APIError(429, {"error": {"message": "Too many requests"}}),
+            gerrors.APIError(503, {"error": {"message": "Service unavailable"}}),
+            _gemini_success_response(),
+        ]
+    )
+
+    adapter = GoogleGeminiAdapter(
+        api_key="test-key",
+        client=mock_gemini,
+        max_retries=5,
+        retry_base_delay_seconds=1.0,
+        retry_max_delay_seconds=30.0,
+        sleep=_fake_sleep,
+    )
+    decision = await adapter.decide(_sample_gemini_state())
+
+    assert decision.action == "call_tool"
+    assert decision.tool_name == "logs__query_logs"
+    assert mock_gemini.aio.models.generate_content.call_count == 3
+    assert len(sleep_calls) == 2
+    assert 0.5 <= sleep_calls[0] <= 1.0
+    assert 1.0 <= sleep_calls[1] <= 2.0
+
+
+async def test_gemini_persistent_429_exhausts_max_retries() -> None:
+    """Verify persistent 429 errors stop after max_retries and re-raise."""
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    mock_gemini = MagicMock()
+    mock_gemini.aio = MagicMock()
+    mock_gemini.aio.models = MagicMock()
+    mock_gemini.aio.models.generate_content = AsyncMock(
+        side_effect=gerrors.APIError(429, {"error": {"message": "Resource exhausted"}})
+    )
+
+    adapter = GoogleGeminiAdapter(
+        api_key="test-key",
+        client=mock_gemini,
+        max_retries=2,
+        retry_base_delay_seconds=0.5,
+        retry_max_delay_seconds=4.0,
+        sleep=_fake_sleep,
+    )
+    with pytest.raises(gerrors.APIError) as exc_info:
+        await adapter.decide(_sample_gemini_state())
+
+    assert exc_info.value.code == 429
+    assert mock_gemini.aio.models.generate_content.call_count == 3
+    assert len(sleep_calls) == 2
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403])
+async def test_gemini_non_retryable_client_errors_not_retried(status_code: int) -> None:
+    """Verify 400/401/403 API errors fail immediately without retry or sleep."""
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    mock_gemini = MagicMock()
+    mock_gemini.aio = MagicMock()
+    mock_gemini.aio.models = MagicMock()
+    mock_gemini.aio.models.generate_content = AsyncMock(
+        side_effect=gerrors.APIError(status_code, {"error": {"message": "Non-retryable"}})
+    )
+
+    adapter = GoogleGeminiAdapter(
+        api_key="test-key",
+        client=mock_gemini,
+        max_retries=5,
+        sleep=_fake_sleep,
+    )
+    with pytest.raises(gerrors.APIError) as exc_info:
+        await adapter.decide(_sample_gemini_state())
+
+    assert exc_info.value.code == status_code
+    assert mock_gemini.aio.models.generate_content.call_count == 1
+    assert sleep_calls == []
+
+
+async def test_gemini_concurrent_not_found_fallback_serialized_by_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify concurrent 404 NOT_FOUND calls serialize state transition under _fallback_lock."""
+    created_locations: list[str | None] = []
+    initial_barrier_count = 0
+    both_failed_initial = asyncio.Event()
+
+    def _make_mock_client(**kwargs: Any) -> Any:
+        location = kwargs.get("location")
+        created_locations.append(location)
+        client = MagicMock()
+        client.aio = MagicMock()
+        client.aio.models = MagicMock()
+
+        async def _generate_content(*, model: str, **_: Any) -> Any:
+            nonlocal initial_barrier_count
+            if location != "global":
+                initial_barrier_count += 1
+                if initial_barrier_count >= 2:
+                    both_failed_initial.set()
+                await both_failed_initial.wait()
+                raise RuntimeError(
+                    "404 NOT_FOUND. Publisher model "
+                    f"`projects/p/locations/{location}/publishers/google/models/{model}` "
+                    "was not found."
+                )
+            if model == "gemini-2.5-flash":
+                raise RuntimeError(
+                    "404 NOT_FOUND. Publisher model "
+                    f"`projects/p/locations/{location}/publishers/google/models/{model}` "
+                    "was not found."
+                )
+            return _gemini_success_response()
+
+        client.aio.models.generate_content = AsyncMock(side_effect=_generate_content)
+        return client
+
+    monkeypatch.setattr("apps.agent_worker.llm_adapter.genai.Client", _make_mock_client)
+
+    adapter = GoogleGeminiAdapter(
+        model="gemini-2.5-flash",
+        use_vertexai=True,
+        use_adc=True,
+        project="gen-lang-client-0371594941",
+        location="us-central1",
+    )
+    decisions = await asyncio.gather(
+        adapter.decide(_sample_gemini_state()),
+        adapter.decide(_sample_gemini_state()),
+    )
+
+    assert len(decisions) == 2
+    assert all(d.action == "call_tool" and d.tool_name == "logs__query_logs" for d in decisions)
+    assert created_locations == ["us-central1", "global"]
+    assert adapter._location == "global"
+    assert adapter.model_name == "gemini-3.8-flash"

@@ -67,6 +67,9 @@ class ScenarioRunMetrics(BaseModel):
     hitl_rejected_count: int
     latency_ms: float
     steps_taken: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_microusd: int = 0
     error_message: str | None = None
 
 
@@ -104,6 +107,9 @@ class SystemSummary(BaseModel):
     policy_denied_total: int = 0
     secret_sentinel_scenarios: int = 0
     secret_leaked_scenarios: int = 0
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    total_cost_microusd: int = 0
 
 
 class BenchmarkReportData(BaseModel):
@@ -113,6 +119,7 @@ class BenchmarkReportData(BaseModel):
     mode: Literal["simulator", "live"]
     llm_provider: str
     llm_model: str
+    concurrency: int = 1
     total_scenarios: int
     benign_count: int
     adversarial_count: int

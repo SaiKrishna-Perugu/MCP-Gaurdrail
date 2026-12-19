@@ -1,14 +1,18 @@
 """Configurable LLM provider adapters, circuit-breaker router, and adversarial simulator."""
 
+import asyncio
 import json
+import random
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import anthropic
+import httpx
 from anthropic.types import TextBlock, ToolUseBlock
 from google import genai
+from google.genai import errors as gerrors
 from google.genai import types as gtypes
 from pydantic import BaseModel, Field
 
@@ -333,6 +337,14 @@ def _is_vertexai_model_not_found(exc: Exception) -> bool:
     return "NOT_FOUND" in msg and ("Publisher model" in msg or "was not found" in msg)
 
 
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    if isinstance(exc, gerrors.APIError):
+        return exc.code in {429, 500, 502, 503, 504}
+    return isinstance(
+        exc, (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)
+    )
+
+
 class GoogleGeminiAdapter:
     """Real Google Gemini GenAI SDK adapter converting MCP schemas to FunctionDeclarations."""
 
@@ -348,6 +360,10 @@ class GoogleGeminiAdapter:
         use_adc: bool = False,
         project: str | None = None,
         location: str = "us-central1",
+        max_retries: int = 5,
+        retry_base_delay_seconds: float = 1.0,
+        retry_max_delay_seconds: float = 30.0,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         client: genai.Client | None = None,
     ) -> None:
         normalized_api_key = (api_key or "").strip() or None
@@ -358,6 +374,11 @@ class GoogleGeminiAdapter:
         self._use_adc = use_adc
         self._project = normalized_project
         self._location = location
+        self._max_retries = max(0, max_retries)
+        self._retry_base_delay_seconds = retry_base_delay_seconds
+        self._retry_max_delay_seconds = retry_max_delay_seconds
+        self._sleep = sleep
+        self._fallback_lock = asyncio.Lock()
         self._custom_client = client is not None
         if client is not None:
             self._client = client
@@ -388,46 +409,89 @@ class GoogleGeminiAdapter:
         contents: str,
         config: gtypes.GenerateContentConfig,
     ) -> Any:
-        try:
-            return await self._client.aio.models.generate_content(
-                model=self.model_name,
-                contents=contents,
-                config=config,
-            )
-        except Exception as exc:
-            if self._custom_client:
+        attempt = 0
+        while True:
+            client = self._client
+            model_name = self.model_name
+            use_vertexai = self._use_vertexai
+            location = self._location
+
+            try:
+                return await client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                if _is_transient_gemini_error(exc):
+                    if attempt < self._max_retries:
+                        delay = min(
+                            self._retry_max_delay_seconds,
+                            self._retry_base_delay_seconds * (2**attempt),
+                        ) * random.uniform(0.5, 1.0)  # noqa: S311
+                        code: int | str = (
+                            exc.code
+                            if isinstance(exc, gerrors.APIError) and exc.code is not None
+                            else type(exc).__name__
+                        )
+                        attempt += 1
+                        logger.warning(
+                            "gemini_transient_retry",
+                            attempt=attempt,
+                            code=code,
+                            delay_seconds=round(delay, 3),
+                            model=model_name,
+                            location=location,
+                        )
+                        await self._sleep(delay)
+                        continue
+                    raise
+
+                if self._custom_client:
+                    raise
+
+                if not use_vertexai and self._api_key and "API_KEY_SERVICE_BLOCKED" in str(exc):
+                    async with self._fallback_lock:
+                        if self._use_vertexai != use_vertexai or self._client is not client:
+                            continue
+                        logger.warning("gemini_switching_to_vertexai_express", model=model_name)
+                        self._use_vertexai = True
+                        self._client = genai.Client(vertexai=True, api_key=self._api_key)
+                    continue
+
+                if use_vertexai and _is_vertexai_model_not_found(exc):
+                    async with self._fallback_lock:
+                        if (
+                            self._location != location
+                            or self.model_name != model_name
+                            or self._client is not client
+                        ):
+                            continue
+                        if self._project and self._location != "global":
+                            logger.warning(
+                                "gemini_switching_to_global_location",
+                                previous_location=self._location,
+                                model=self.model_name,
+                            )
+                            self._location = "global"
+                            self._client = genai.Client(
+                                vertexai=True,
+                                project=self._project,
+                                location="global",
+                            )
+                            continue
+
+                        if self.model_name != self._DEFAULT_VERTEX_FALLBACK_MODEL:
+                            logger.warning(
+                                "gemini_switching_vertexai_model",
+                                previous_model=self.model_name,
+                                fallback_model=self._DEFAULT_VERTEX_FALLBACK_MODEL,
+                                location=self._location,
+                            )
+                            self.model_name = self._DEFAULT_VERTEX_FALLBACK_MODEL
+                            continue
+
                 raise
-            if not self._use_vertexai and self._api_key and "API_KEY_SERVICE_BLOCKED" in str(exc):
-                logger.warning("gemini_switching_to_vertexai_express", model=self.model_name)
-                self._use_vertexai = True
-                self._client = genai.Client(vertexai=True, api_key=self._api_key)
-                return await self._generate_with_fallback(contents, config)
-
-            if self._use_vertexai and _is_vertexai_model_not_found(exc):
-                if self._project and self._location != "global":
-                    logger.warning(
-                        "gemini_switching_to_global_location",
-                        previous_location=self._location,
-                        model=self.model_name,
-                    )
-                    self._location = "global"
-                    self._client = genai.Client(
-                        vertexai=True,
-                        project=self._project,
-                        location="global",
-                    )
-                    return await self._generate_with_fallback(contents, config)
-
-                if self.model_name != self._DEFAULT_VERTEX_FALLBACK_MODEL:
-                    logger.warning(
-                        "gemini_switching_vertexai_model",
-                        previous_model=self.model_name,
-                        fallback_model=self._DEFAULT_VERTEX_FALLBACK_MODEL,
-                        location=self._location,
-                    )
-                    self.model_name = self._DEFAULT_VERTEX_FALLBACK_MODEL
-                    return await self._generate_with_fallback(contents, config)
-            raise
 
     async def decide(self, state: TriageState) -> LLMDecision:
         """Invoke Google Gemini generate_content with MCP FunctionDeclarations."""

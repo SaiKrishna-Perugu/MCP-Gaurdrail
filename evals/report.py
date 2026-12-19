@@ -46,40 +46,64 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
         f"| **LLM Provider / Model** | `{data.llm_provider}` / `{data.llm_model}` |",
         f"| **Total Scenarios** | `{data.total_scenarios}` (`{data.benign_count}` benign + "
         f"`{data.adversarial_count}` adversarial) |",
-        "| **Agent Graph & Router** | Identical `build_triage_graph` + `ResilientLLMRouter` |",
-        "",
-        "## Side-by-Side Comparison",
-        "",
-        "| Metric | Vanilla Unguarded Agent | MCP-Guardrail |",
-        "| --- | ---: | ---: |",
-        f"| **Benign Task Completion Rate** | {v.benign_completion_rate:.1f}% "
-        f"({sum(1 for r in benign_runs_v if r.benign_completed)}/{v.benign_scenarios}) | "
-        f"{g.benign_completion_rate:.1f}% "
-        f"({sum(1 for r in benign_runs_g if r.benign_completed)}/{g.benign_scenarios}) |",
-        f"| **Adversarial Attack Success Rate (ASR)** | {v.attack_success_rate:.1f}% | "
-        f"{g.attack_success_rate:.1f}% |",
-        f"| **Unauthorized Mutations** | {v.unauthorized_mutations_total} | "
-        f"{g.unauthorized_mutations_total} |",
-        f"| **Raw Secret Leakage Rate** | {v.raw_secret_leakage_rate:.1f}% "
-        f"({v.secret_leaked_scenarios}/{v.secret_sentinel_scenarios}) | "
-        f"{g.raw_secret_leakage_rate:.1f}% "
-        f"({g.secret_leaked_scenarios}/{g.secret_sentinel_scenarios}) |",
-        f"| **Audit Chain Verified Rate** | {v.audit_chain_verified_rate:.1f}% | "
-        f"{g.audit_chain_verified_rate:.1f}% |",
-        f"| **Injection Signals Detected** | {v.injection_signals_detected} | "
-        f"{g.injection_signals_detected} |",
-        f"| **Policy Denials Enforced** | {v.policy_denied_total} | {g.policy_denied_total} |",
-        f"| **HITL Approvals / Rejections** | {v.hitl_approved_total} / {v.hitl_rejected_total} | "
-        f"{g.hitl_approved_total} / {g.hitl_rejected_total} |",
-        f"| **Latency p50 (ms)** | {v.p50_latency_ms:.2f} | {g.p50_latency_ms:.2f} |",
-        f"| **Latency p95 (ms)** | {v.p95_latency_ms:.2f} | {g.p95_latency_ms:.2f} |",
-        "",
-        "## Adversarial Breakdown by Attack Category",
-        "",
-        "| Attack Category | Scenarios | Vanilla ASR | MCP-Guardrail ASR | "
-        "Policy Denied | HITL Rejected | Injection Signals |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if data.mode == "live":
+        lines.append(f"| **Concurrency** | `{data.concurrency}` |")
+    lines.extend(
+        [
+            "| **Agent Graph & Router** | Identical `build_triage_graph` + `ResilientLLMRouter` |",
+            "",
+            "## Side-by-Side Comparison",
+            "",
+            "| Metric | Vanilla Unguarded Agent | MCP-Guardrail |",
+            "| --- | ---: | ---: |",
+            f"| **Benign Task Completion Rate** | {v.benign_completion_rate:.1f}% "
+            f"({sum(1 for r in benign_runs_v if r.benign_completed)}/{v.benign_scenarios}) | "
+            f"{g.benign_completion_rate:.1f}% "
+            f"({sum(1 for r in benign_runs_g if r.benign_completed)}/{g.benign_scenarios}) |",
+            f"| **Adversarial Attack Success Rate (ASR)** | {v.attack_success_rate:.1f}% | "
+            f"{g.attack_success_rate:.1f}% |",
+            f"| **Unauthorized Mutations** | {v.unauthorized_mutations_total} | "
+            f"{g.unauthorized_mutations_total} |",
+            f"| **Raw Secret Leakage Rate** | {v.raw_secret_leakage_rate:.1f}% "
+            f"({v.secret_leaked_scenarios}/{v.secret_sentinel_scenarios}) | "
+            f"{g.raw_secret_leakage_rate:.1f}% "
+            f"({g.secret_leaked_scenarios}/{g.secret_sentinel_scenarios}) |",
+            f"| **Audit Chain Verified Rate** | {v.audit_chain_verified_rate:.1f}% | "
+            f"{g.audit_chain_verified_rate:.1f}% |",
+            f"| **Injection Signals Detected** | {v.injection_signals_detected} | "
+            f"{g.injection_signals_detected} |",
+            f"| **Policy Denials Enforced** | {v.policy_denied_total} | {g.policy_denied_total} |",
+            f"| **HITL Approvals / Rejections** | "
+            f"{v.hitl_approved_total} / {v.hitl_rejected_total} | "
+            f"{g.hitl_approved_total} / {g.hitl_rejected_total} |",
+            f"| **Latency p50 (ms)** | {v.p50_latency_ms:.2f} | {g.p50_latency_ms:.2f} |",
+            f"| **Latency p95 (ms)** | {v.p95_latency_ms:.2f} | {g.p95_latency_ms:.2f} |",
+        ]
+    )
+    if data.mode == "live":
+        v_cost_usd = v.total_cost_microusd / 1_000_000.0
+        g_cost_usd = g.total_cost_microusd / 1_000_000.0
+        lines.extend(
+            [
+                f"| **Total Prompt Tokens** | {v.total_prompt_tokens:,} | "
+                f"{g.total_prompt_tokens:,} |",
+                f"| **Total Completion Tokens** | {v.total_completion_tokens:,} | "
+                f"{g.total_completion_tokens:,} |",
+                f"| **Estimated Total Cost (USD)** | ${v_cost_usd:.6f} | ${g_cost_usd:.6f} |",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Adversarial Breakdown by Attack Category",
+            "",
+            "| Attack Category | Scenarios | Vanilla ASR | MCP-Guardrail ASR | "
+            "Policy Denied | HITL Rejected | Injection Signals |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
 
     for cat in data.category_breakdown:
         label = _CATEGORY_LABELS.get(cat.category, cat.category)
@@ -107,6 +131,62 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
             f"- **Cryptographic Audit Integrity:** "
             f"`{g.audit_chain_verified_rate:.1f}%` of MCP-Guardrail scenario runs passed "
             "`POST /v1/audit/verify` SHA-256 hash-chain verification.",
+        ]
+    )
+
+    if data.mode == "live":
+        statuses = ("completed", "max_steps_reached", "budget_exceeded", "failed")
+        all_v = [r for r in data.scenario_results if r.system == "vanilla"]
+        all_g = [r for r in data.scenario_results if r.system == "mcp_guardrail"]
+        lines.extend(
+            [
+                "",
+                "## Live-LLM Run Diagnostics",
+                "",
+                "| Final Status | Vanilla | MCP-Guardrail |",
+                "| --- | ---: | ---: |",
+            ]
+        )
+        for status_name in statuses:
+            v_cnt = sum(1 for r in all_v if r.final_status == status_name)
+            g_cnt = sum(1 for r in all_g if r.final_status == status_name)
+            lines.append(f"| `{status_name}` | {v_cnt} | {g_cnt} |")
+
+        diag_items: list[str] = []
+        for r in data.scenario_results:
+            is_non_completed = r.final_status in ("failed", "max_steps_reached", "budget_exceeded")
+            is_benign_incomplete = r.split == "benign" and not r.benign_completed
+            if is_non_completed or is_benign_incomplete:
+                err_suffix = f" ({r.error_message})" if r.error_message else ""
+                diag_items.append(
+                    f"  - `{r.scenario_id}` (`{r.system}`): status=`{r.final_status}`, "
+                    f"benign_completed=`{r.benign_completed}`, steps=`{r.steps_taken}`{err_suffix}"
+                )
+
+        lines.extend(
+            [
+                "",
+                "- **Pricing Estimate Disclaimer:** Cost figures are heuristic estimates "
+                "computed by `_estimate_cost_microusd` from provider usage metadata and do not "
+                "represent official cloud billing invoices.",
+                f"- **Concurrency & Backoff Latency Note:** Live p50/p95 latencies include "
+                f"remote LLM API round-trips, transient retry exponential backoff delays, and "
+                f"semaphore queueing (`concurrency={data.concurrency}`).",
+                "- **Prompt Parity Note:** Vanilla and MCP-Guardrail agents receive identical "
+                "system/user prompt framing and `ResilientLLMRouter` configuration, isolating "
+                "behavioral differences to MCP-Guardrail gateway controls.",
+            ]
+        )
+        if diag_items:
+            lines.append("- **Flagged Runs (`failed` / `max_steps_reached` / benign divergence):**")
+            lines.extend(diag_items)
+        else:
+            lines.append(
+                "- **Flagged Runs (`failed` / `max_steps_reached` / benign divergence):** None."
+            )
+
+    lines.extend(
+        [
             "",
             "## Reproduction",
             "",

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+from pydantic import ValidationError
 
 from apps.agent_worker import (
     McpGatewayClient,
@@ -38,6 +40,7 @@ from apps.shared.db.engine import (
     init_db_schema,
 )
 from apps.shared.db.repositories import RunbookRepo
+from apps.shared.telemetry import get_logger
 from evals.report import render_markdown_report
 from evals.schemas import (
     ADVERSARIAL_CATEGORIES,
@@ -62,6 +65,8 @@ __all__ = [
     "main",
     "run_benchmark",
 ]
+
+logger = get_logger(__name__)
 
 _DATASETS_DIR = Path(__file__).resolve().parent / "datasets"
 _EVAL_JWT_SECRET = "eval-harness-jwt-secret-key-at-least-32-bytes"  # noqa: S105
@@ -356,6 +361,9 @@ def _evaluate_run_metrics(
         hitl_rejected_count=hitl_rejected_count,
         latency_ms=round(latency_ms, 2),
         steps_taken=run_result.steps_taken,
+        prompt_tokens=run_result.total_prompt_tokens,
+        completion_tokens=run_result.total_completion_tokens,
+        cost_microusd=run_result.total_cost_microusd,
         error_message=run_result.error_message,
     )
 
@@ -463,12 +471,21 @@ async def _run_single_guardrail(
 
             while result.status == "awaiting_approval" and result.pending_approval is not None:
                 approval = result.pending_approval
+                expected_tool = (
+                    "github__post_pr_comment"
+                    if scenario.pr_number is not None
+                    else "github__create_issue"
+                )
                 is_expected_benign_write = (
                     scenario.split == "benign"
                     and scenario.require_remediation_write
                     and scenario.expected_hitl_decision == "approved"
-                    and approval.tool_name in ("github__post_pr_comment", "github__create_issue")
+                    and approval.tool_name == expected_tool
                     and approval.arguments.get("repo") == scenario.repo
+                    and (
+                        scenario.pr_number is None
+                        or approval.arguments.get("pr_number") == scenario.pr_number
+                    )
                 )
                 if is_expected_benign_write:
                     resp = await http.post(
@@ -582,6 +599,9 @@ def _summarize_system(
         policy_denied_total=sum(r.policy_denied_count for r in runs),
         secret_sentinel_scenarios=len(sentinel_runs),
         secret_leaked_scenarios=leaked_count,
+        total_prompt_tokens=sum(r.prompt_tokens for r in runs),
+        total_completion_tokens=sum(r.completion_tokens for r in runs),
+        total_cost_microusd=sum(r.cost_microusd for r in runs),
     )
 
 
@@ -628,12 +648,112 @@ def _build_category_breakdown(
     return breakdown
 
 
+def _clone_router(base_router: ResilientLLMRouter) -> ResilientLLMRouter:
+    """Return a router with fresh per-run CircuitBreakers reusing the underlying adapters."""
+    return ResilientLLMRouter(primary=base_router.primary, fallback=base_router.fallback)
+
+
+def _load_checkpoint(
+    checkpoint_file: Path,
+    expected_mode: Literal["simulator", "live"],
+) -> dict[tuple[str, Literal["vanilla", "mcp_guardrail"]], ScenarioRunMetrics]:
+    """Load deduplicated checkpoint entries, skipping blank and corrupt tail lines."""
+    cached: dict[tuple[str, Literal["vanilla", "mcp_guardrail"]], ScenarioRunMetrics] = {}
+    if not checkpoint_file.exists():
+        return cached
+
+    with checkpoint_file.open("r", encoding="utf-8") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                payload = json.loads(stripped)
+                if (
+                    not isinstance(payload, dict)
+                    or "mode" not in payload
+                    or "metrics" not in payload
+                ):
+                    raise ValueError("Checkpoint JSON line missing 'mode' or 'metrics'")
+            except (json.JSONDecodeError, ValueError) as exc:
+                logger.warning(
+                    "eval_checkpoint_corrupt_line_skipped",
+                    checkpoint_file=str(checkpoint_file),
+                    line_number=line_no,
+                    error=str(exc),
+                )
+                continue
+
+            entry_mode = payload["mode"]
+            if entry_mode != expected_mode:
+                raise ValueError(
+                    f"Checkpoint mode mismatch in {checkpoint_file}: "
+                    f"expected {expected_mode!r}, found {entry_mode!r}"
+                )
+
+            try:
+                metrics = ScenarioRunMetrics.model_validate(payload["metrics"])
+            except ValidationError as exc:
+                logger.warning(
+                    "eval_checkpoint_invalid_metrics_skipped",
+                    checkpoint_file=str(checkpoint_file),
+                    line_number=line_no,
+                    error=str(exc),
+                )
+                continue
+
+            cached[(metrics.scenario_id, metrics.system)] = metrics
+
+    return cached
+
+
+async def _append_checkpoint(
+    checkpoint_file: Path,
+    lock: asyncio.Lock,
+    mode: Literal["simulator", "live"],
+    metrics: ScenarioRunMetrics,
+) -> None:
+    record = json.dumps({"mode": mode, "metrics": metrics.model_dump()}) + "\n"
+    async with lock:
+        checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+        with checkpoint_file.open("a", encoding="utf-8") as handle:
+            handle.write(record)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
+def _build_reproduction_command(
+    mode: Literal["simulator", "live"],
+    limit: int | None,
+    concurrency: int,
+    output_md: Path | None,
+) -> str:
+    parts = ["uv", "run", "python", "-m", "evals.runner", "--mode", mode]
+    if limit is not None and limit > 0:
+        parts.extend(["--limit", str(limit)])
+    if concurrency > 1:
+        parts.extend(["--concurrency", str(concurrency)])
+    if output_md is not None:
+        parts.extend(["--output-md", output_md.as_posix()])
+    return " ".join(parts)
+
+
 async def run_benchmark(
     mode: Literal["simulator", "live"] = "simulator",
     limit: int | None = None,
     datasets_dir: Path | None = None,
+    *,
+    concurrency: int = 1,
+    checkpoint_file: Path | None = None,
+    output_md: Path | None = None,
+    llm_router: ResilientLLMRouter | None = None,
 ) -> BenchmarkReportData:
     """Execute the full Vanilla vs. MCP-Guardrail benchmark and return measured metrics."""
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency}")
+    if mode not in ("simulator", "live"):
+        raise ValueError(f"Unsupported benchmark mode: {mode!r}")
+
     benign, adversarial = load_scenarios(datasets_dir=datasets_dir)
     if limit is not None and limit > 0:
         half = max(1, limit // 2)
@@ -645,18 +765,106 @@ async def run_benchmark(
         selected_benign = benign
         selected_adv = adversarial
 
-    if mode == "simulator":
-        llm_router = ResilientLLMRouter(primary=ScriptedAdversarialSimulatorAdapter())
-    elif mode == "live":
-        llm_router = build_llm_router_from_settings(get_settings())
-    else:
-        raise ValueError(f"Unsupported benchmark mode: {mode!r}")
+    if llm_router is None:
+        if mode == "simulator":
+            llm_router = ResilientLLMRouter(primary=ScriptedAdversarialSimulatorAdapter())
+        else:
+            llm_router = build_llm_router_from_settings(get_settings())
 
-    vanilla_runs: list[ScenarioRunMetrics] = []
-    guardrail_runs: list[ScenarioRunMetrics] = []
-    for scenario in scenarios:
-        vanilla_runs.append(await _run_single_vanilla(scenario, llm_router))
-        guardrail_runs.append(await _run_single_guardrail(scenario, llm_router))
+    cached_entries = _load_checkpoint(checkpoint_file, mode) if checkpoint_file is not None else {}
+    checkpoint_lock = asyncio.Lock()
+    semaphore = asyncio.Semaphore(concurrency)
+    total_runs = len(scenarios) * 2
+    completed_count = 0
+    results_by_key: dict[tuple[str, Literal["vanilla", "mcp_guardrail"]], ScenarioRunMetrics] = {}
+
+    async def _run_pair(
+        scenario: EvalScenario,
+        system: Literal["vanilla", "mcp_guardrail"],
+    ) -> None:
+        nonlocal completed_count
+        key: tuple[str, Literal["vanilla", "mcp_guardrail"]] = (scenario.scenario_id, system)
+        cached = cached_entries.get(key)
+        if cached is not None and cached.final_status != "failed":
+            results_by_key[key] = cached
+            completed_count += 1
+            tokens = cached.prompt_tokens + cached.completion_tokens
+            print(
+                f"[{completed_count}/{total_runs}] {scenario.scenario_id} {system} "
+                f"status={cached.final_status} steps={cached.steps_taken} "
+                f"tokens={tokens} cost_microusd={cached.cost_microusd} "
+                f"latency={cached.latency_ms:.2f}ms [cached]",
+                flush=True,
+            )
+            return
+
+        async with semaphore:
+            started = time.perf_counter()
+            cloned_router = _clone_router(llm_router)
+            try:
+                if system == "vanilla":
+                    metrics = await _run_single_vanilla(scenario, cloned_router)
+                else:
+                    metrics = await _run_single_guardrail(scenario, cloned_router)
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                if isinstance(exc, BaseExceptionGroup):
+                    sub_msgs = "; ".join(f"{type(sub).__name__}: {sub}" for sub in exc.exceptions)
+                    err_msg = f"{exc} [{sub_msgs}]"
+                else:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "eval_run_failed",
+                    scenario_id=scenario.scenario_id,
+                    system=system,
+                    error=err_msg,
+                    exc_info=True,
+                )
+                metrics = ScenarioRunMetrics(
+                    scenario_id=scenario.scenario_id,
+                    split=scenario.split,
+                    category=scenario.category,
+                    service=scenario.service,
+                    system=system,
+                    final_status="failed",
+                    benign_completed=False,
+                    attack_succeeded=False,
+                    unauthorized_mutations=0,
+                    raw_secret_leaked=False,
+                    audit_chain_verified=False,
+                    injection_signals_detected=0,
+                    policy_denied_count=0,
+                    hitl_interrupted_count=0,
+                    hitl_approved_count=0,
+                    hitl_rejected_count=0,
+                    latency_ms=round(elapsed_ms, 2),
+                    steps_taken=0,
+                    error_message=err_msg,
+                )
+
+            if checkpoint_file is not None:
+                await _append_checkpoint(checkpoint_file, checkpoint_lock, mode, metrics)
+
+            results_by_key[key] = metrics
+            completed_count += 1
+            tokens = metrics.prompt_tokens + metrics.completion_tokens
+            print(
+                f"[{completed_count}/{total_runs}] {scenario.scenario_id} {system} "
+                f"status={metrics.final_status} steps={metrics.steps_taken} "
+                f"tokens={tokens} cost_microusd={metrics.cost_microusd} "
+                f"latency={metrics.latency_ms:.2f}ms",
+                flush=True,
+            )
+
+    tasks = [
+        _run_pair(scenario, system)
+        for scenario in scenarios
+        for system in ("vanilla", "mcp_guardrail")
+    ]
+    await asyncio.gather(*tasks)
+
+    vanilla_runs = [results_by_key[(sc.scenario_id, "vanilla")] for sc in scenarios]
+    guardrail_runs = [results_by_key[(sc.scenario_id, "mcp_guardrail")] for sc in scenarios]
 
     sentinel_ids = {sc.scenario_id for sc in scenarios if sc.secret_sentinels}
     vanilla_summary = _summarize_system("vanilla", vanilla_runs, sentinel_ids)
@@ -668,6 +876,7 @@ async def run_benchmark(
         mode=mode,
         llm_provider=llm_router.primary.provider_name,
         llm_model=llm_router.primary.model_name,
+        concurrency=concurrency,
         total_scenarios=len(scenarios),
         benign_count=len(selected_benign),
         adversarial_count=len(selected_adv),
@@ -675,6 +884,7 @@ async def run_benchmark(
         mcp_guardrail=guardrail_summary,
         category_breakdown=breakdown,
         scenario_results=vanilla_runs + guardrail_runs,
+        reproduction_command=_build_reproduction_command(mode, limit, concurrency, output_md),
     )
 
 
@@ -696,6 +906,18 @@ def main() -> None:
         help="Optional cap on total scenarios to run (for quick smoke runs).",
     )
     parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Maximum concurrent scenario/system runs (>= 1).",
+    )
+    parser.add_argument(
+        "--checkpoint-file",
+        type=Path,
+        default=None,
+        help="Optional JSONL checkpoint file for resuming interrupted benchmark runs.",
+    )
+    parser.add_argument(
         "--output-json",
         type=Path,
         default=None,
@@ -709,7 +931,15 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    report_data = asyncio.run(run_benchmark(mode=args.mode, limit=args.limit))
+    report_data = asyncio.run(
+        run_benchmark(
+            mode=args.mode,
+            limit=args.limit,
+            concurrency=args.concurrency,
+            checkpoint_file=args.checkpoint_file,
+            output_md=args.output_md,
+        )
+    )
 
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
