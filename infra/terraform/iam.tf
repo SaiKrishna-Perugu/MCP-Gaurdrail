@@ -120,7 +120,7 @@ resource "aws_iam_role_policy_attachment" "gateway_task_secrets" {
   policy_arn = aws_iam_policy.gateway_secrets.arn
 }
 
-# Agent Worker can ONLY read LLM keys & its own scoped agent JWT token — NEVER south service tokens or JWT signing secret!
+# Agent Worker can ONLY read LLM keys, its scoped agent JWT token, and its isolated checkpoint DB URL — NEVER south service tokens, Gateway DB URL, or JWT signing secret!
 data "aws_iam_policy_document" "agent_worker_secrets" {
   statement {
     effect = "Allow"
@@ -130,6 +130,7 @@ data "aws_iam_policy_document" "agent_worker_secrets" {
     ]
     resources = [
       aws_secretsmanager_secret.agent_jwt_token.arn,
+      aws_secretsmanager_secret.checkpoint_database_url.arn,
       aws_secretsmanager_secret.anthropic_api_key.arn,
       aws_secretsmanager_secret.gemini_api_key.arn,
     ]

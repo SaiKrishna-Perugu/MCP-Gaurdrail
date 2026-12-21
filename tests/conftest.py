@@ -1,6 +1,7 @@
 """Shared async integration and security test fixtures for mcp-guardrail."""
 
 import asyncio
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -35,6 +36,14 @@ TEST_JWT_SECRET = "test-gateway-jwt-secret-key-at-least-32-bytes"
 TEST_LOGS_TOKEN = "test-logs-service-token"
 TEST_GITHUB_TOKEN = "test-github-service-token"
 TEST_RUNBOOKS_TOKEN = "test-runbooks-service-token"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Use SelectorEventLoop on Windows so psycopg async connection pools operate cleanly."""
+    if sys.platform == "win32":
+        policy_cls: Any = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
+        if policy_cls is not None:
+            asyncio.set_event_loop_policy(policy_cls())
 
 
 class MutableClock:

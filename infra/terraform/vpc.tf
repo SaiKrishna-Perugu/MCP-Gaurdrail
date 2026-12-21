@@ -228,11 +228,21 @@ resource "aws_security_group" "gateway" {
 
 resource "aws_security_group" "agent_worker" {
   name        = "${local.name_prefix}-agent-worker-sg"
-  description = "LangGraph agent worker (north-only; zero access to south MCP servers or RDS)"
+  description = "LangGraph agent worker (north-only; isolated checkpoint RDS only; zero access to south MCP servers or Gateway RDS)"
   vpc_id      = aws_vpc.main.id
 
   tags = {
     Name = "${local.name_prefix}-agent-worker-sg"
+  }
+}
+
+resource "aws_security_group" "checkpoint_rds" {
+  name        = "${local.name_prefix}-checkpoint-rds-sg"
+  description = "RDS PostgreSQL 16 for LangGraph checkpoints (agent_worker only)"
+  vpc_id      = aws_vpc.main.id
+
+  tags = {
+    Name = "${local.name_prefix}-checkpoint-rds-sg"
   }
 }
 
@@ -285,7 +295,7 @@ resource "aws_vpc_security_group_egress_rule" "alb_to_gateway" {
   description                  = "ALB -> Gateway:8000"
 }
 
-# ---- Agent Worker Rules (Gateway:8000 + outbound HTTPS to LLM APIs ONLY) ----
+# ---- Agent Worker Rules (Gateway:8000, Checkpoint RDS:5432, + outbound HTTPS to LLM APIs ONLY) ----
 resource "aws_vpc_security_group_egress_rule" "worker_to_gateway" {
   security_group_id            = aws_security_group.agent_worker.id
   referenced_security_group_id = aws_security_group.gateway.id
@@ -293,6 +303,24 @@ resource "aws_vpc_security_group_egress_rule" "worker_to_gateway" {
   to_port                      = 8000
   ip_protocol                  = "tcp"
   description                  = "Agent Worker -> Gateway:8000 ONLY"
+}
+
+resource "aws_vpc_security_group_egress_rule" "worker_to_checkpoint_rds" {
+  security_group_id            = aws_security_group.agent_worker.id
+  referenced_security_group_id = aws_security_group.checkpoint_rds.id
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
+  description                  = "Agent Worker -> Checkpoint RDS PostgreSQL:5432"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "checkpoint_rds_from_worker" {
+  security_group_id            = aws_security_group.checkpoint_rds.id
+  referenced_security_group_id = aws_security_group.agent_worker.id
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
+  description                  = "Agent Worker -> Checkpoint RDS:5432"
 }
 
 resource "aws_vpc_security_group_egress_rule" "worker_https_out" {

@@ -56,8 +56,22 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+      checkpoint-postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: mcp_checkpoint
+          POSTGRES_PASSWORD: ci-test-checkpoint-password
+          POSTGRES_DB: mcp_checkpoint
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U mcp_checkpoint -d mcp_checkpoint"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     env:
       DATABASE_URL: postgresql+asyncpg://mcp_guardrail:ci-test-postgres-password@127.0.0.1:5432/mcp_guardrail
+      TEST_CHECKPOINT_POSTGRES_URL: postgresql://mcp_checkpoint:ci-test-checkpoint-password@127.0.0.1:5433/mcp_checkpoint
       JWT_SECRET: ci-test-jwt-secret-at-least-32-bytes-long
       MCP_LOGS_SERVICE_TOKEN: ci-logs-service-token
       MCP_GITHUB_SERVICE_TOKEN: ci-github-service-token

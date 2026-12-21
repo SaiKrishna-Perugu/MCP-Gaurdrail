@@ -44,6 +44,13 @@ resource "aws_secretsmanager_secret" "database_url" {
   recovery_window_in_days = 7
 }
 
+resource "aws_secretsmanager_secret" "checkpoint_database_url" {
+  name                    = "${local.name_prefix}/checkpoint-database-url"
+  description             = "PostgreSQL CHECKPOINT_DATABASE_URL (postgresql://...?sslmode=require) for agent_worker LangGraph checkpoints ONLY"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
 resource "aws_secretsmanager_secret" "logs_service_token" {
   name                    = "${local.name_prefix}/south/logs-service-token"
   description             = "South-network service token shared strictly between Gateway and logs-server"

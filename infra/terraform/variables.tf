@@ -93,6 +93,54 @@ variable "db_multi_az" {
   default     = true
 }
 
+variable "checkpoint_db_instance_class" {
+  description = "RDS PostgreSQL instance class for agent_worker LangGraph checkpoints."
+  type        = string
+  default     = "db.t4g.micro"
+}
+
+variable "checkpoint_db_allocated_storage" {
+  description = "Initial checkpoint RDS storage in GiB."
+  type        = number
+  default     = 20
+}
+
+variable "checkpoint_db_max_allocated_storage" {
+  description = "Maximum checkpoint RDS autoscaling storage in GiB."
+  type        = number
+  default     = 100
+}
+
+variable "checkpoint_db_name" {
+  description = "PostgreSQL database name for LangGraph checkpoints."
+  type        = string
+  default     = "mcp_checkpoint"
+}
+
+variable "checkpoint_db_username" {
+  description = "PostgreSQL master username for LangGraph checkpoints."
+  type        = string
+  default     = "mcp_checkpoint"
+}
+
+variable "checkpoint_db_backup_retention_days" {
+  description = "Automated checkpoint RDS backup retention period in days."
+  type        = number
+  default     = 14
+}
+
+variable "checkpoint_db_deletion_protection" {
+  description = "Enable checkpoint RDS deletion protection in production."
+  type        = bool
+  default     = true
+}
+
+variable "checkpoint_db_multi_az" {
+  description = "Deploy checkpoint RDS PostgreSQL across multiple Availability Zones."
+  type        = bool
+  default     = true
+}
+
 variable "gateway_cpu" {
   description = "Fargate CPU units for the gateway task."
   type        = number

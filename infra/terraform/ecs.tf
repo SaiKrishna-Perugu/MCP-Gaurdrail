@@ -437,6 +437,7 @@ resource "aws_ecs_task_definition" "agent_worker" {
         { name = "ENVIRONMENT", value = "production" },
         { name = "LOG_LEVEL", value = "INFO" },
         { name = "GATEWAY_URL", value = "http://gateway.${var.project_name}.local:8000" },
+        { name = "CHECKPOINT_BACKEND", value = "postgres" },
         { name = "JWT_ALGORITHM", value = "HS256" },
         { name = "JWT_ISSUER", value = var.jwt_issuer },
         { name = "JWT_AUDIENCE", value = var.jwt_audience },
@@ -445,6 +446,7 @@ resource "aws_ecs_task_definition" "agent_worker" {
       ]
       secrets = [
         { name = "AGENT_JWT_TOKEN", valueFrom = aws_secretsmanager_secret.agent_jwt_token.arn },
+        { name = "CHECKPOINT_DATABASE_URL", valueFrom = aws_secretsmanager_secret.checkpoint_database_url.arn },
         { name = "ANTHROPIC_API_KEY", valueFrom = aws_secretsmanager_secret.anthropic_api_key.arn },
         { name = "GEMINI_API_KEY", valueFrom = aws_secretsmanager_secret.gemini_api_key.arn },
       ]

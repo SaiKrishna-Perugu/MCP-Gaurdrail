@@ -23,17 +23,23 @@ output "rds_endpoint" {
   value       = aws_db_instance.postgres.endpoint
 }
 
+output "checkpoint_rds_endpoint" {
+  description = "Checkpoint RDS PostgreSQL 16 endpoint (north private subnets, agent_worker only)."
+  value       = aws_db_instance.checkpoint_postgres.endpoint
+}
+
 output "secret_arns" {
   description = "Secrets Manager ARNs to populate out-of-band after provisioning."
   value = {
-    jwt_secret             = aws_secretsmanager_secret.jwt_secret.arn
-    agent_jwt_token        = aws_secretsmanager_secret.agent_jwt_token.arn
-    db_password            = aws_secretsmanager_secret.db_password.arn
-    database_url           = aws_secretsmanager_secret.database_url.arn
-    logs_service_token     = aws_secretsmanager_secret.logs_service_token.arn
-    github_service_token   = aws_secretsmanager_secret.github_service_token.arn
-    runbooks_service_token = aws_secretsmanager_secret.runbooks_service_token.arn
-    anthropic_api_key      = aws_secretsmanager_secret.anthropic_api_key.arn
-    gemini_api_key         = aws_secretsmanager_secret.gemini_api_key.arn
+    jwt_secret              = aws_secretsmanager_secret.jwt_secret.arn
+    agent_jwt_token         = aws_secretsmanager_secret.agent_jwt_token.arn
+    db_password             = aws_secretsmanager_secret.db_password.arn
+    database_url            = aws_secretsmanager_secret.database_url.arn
+    checkpoint_database_url = aws_secretsmanager_secret.checkpoint_database_url.arn
+    logs_service_token      = aws_secretsmanager_secret.logs_service_token.arn
+    github_service_token    = aws_secretsmanager_secret.github_service_token.arn
+    runbooks_service_token  = aws_secretsmanager_secret.runbooks_service_token.arn
+    anthropic_api_key       = aws_secretsmanager_secret.anthropic_api_key.arn
+    gemini_api_key          = aws_secretsmanager_secret.gemini_api_key.arn
   }
 }

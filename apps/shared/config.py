@@ -61,6 +61,12 @@ class GatewaySettings(BaseSettings):
         default_factory=lambda: ["http://localhost:3000", "http://localhost:5173"]
     )
 
+    CHECKPOINT_BACKEND: str = "memory"
+    CHECKPOINT_DATABASE_URL: str | None = None
+    CHECKPOINT_SQLITE_PATH: str = "./mcp_guardrail_checkpoints.db"
+    CHECKPOINT_POOL_MIN_SIZE: int = 1
+    CHECKPOINT_POOL_MAX_SIZE: int = 5
+
     def require_jwt_secret(self) -> str:
         """Return configured JWT secret or raise if missing."""
         if not self.JWT_SECRET:

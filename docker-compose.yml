@@ -7,6 +7,7 @@ networks:
 
 volumes:
   postgres_data:
+  checkpoint_postgres_data:
 
 services:
   postgres:
@@ -219,6 +220,28 @@ services:
       retries: 5
       start_period: 10s
 
+  checkpoint-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    networks:
+      - north_net
+    environment:
+      POSTGRES_USER: ${CHECKPOINT_POSTGRES_USER:-mcp_checkpoint}
+      POSTGRES_PASSWORD: ${CHECKPOINT_POSTGRES_PASSWORD:-local-dev-checkpoint-password-change-me}
+      POSTGRES_DB: ${CHECKPOINT_POSTGRES_DB:-mcp_checkpoint}
+    volumes:
+      - checkpoint_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${CHECKPOINT_POSTGRES_USER:-mcp_checkpoint} -d ${CHECKPOINT_POSTGRES_DB:-mcp_checkpoint}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   agent-worker:
     build:
       context: .
@@ -229,10 +252,15 @@ services:
     depends_on:
       gateway:
         condition: service_healthy
+      checkpoint-postgres:
+        condition: service_healthy
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       GATEWAY_URL: http://gateway:8000
+      CHECKPOINT_BACKEND: ${CHECKPOINT_BACKEND:-postgres}
+      CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL:-postgresql://${CHECKPOINT_POSTGRES_USER:-mcp_checkpoint}:${CHECKPOINT_POSTGRES_PASSWORD:-local-dev-checkpoint-password-change-me}@checkpoint-postgres:5432/${CHECKPOINT_POSTGRES_DB:-mcp_checkpoint}}
+      CHECKPOINT_SQLITE_PATH: ${CHECKPOINT_SQLITE_PATH:-/tmp/mcp_guardrail_checkpoints.db}
       JWT_SECRET: ${JWT_SECRET:-local-dev-jwt-secret-change-me-at-least-32-bytes}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       JWT_ISSUER: ${JWT_ISSUER:-mcp-guardrail}

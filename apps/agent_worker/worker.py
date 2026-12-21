@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 import uuid
 from typing import Any, Literal, cast
 
@@ -11,6 +12,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
+from apps.agent_worker.checkpointer import open_checkpointer
 from apps.agent_worker.graph import build_triage_graph
 from apps.agent_worker.llm_adapter import (
     ResilientLLMRouter,
@@ -26,7 +28,7 @@ from apps.agent_worker.state import (
     TriageState,
 )
 from apps.gateway.auth import create_access_token
-from apps.shared.config import get_settings
+from apps.shared.config import GatewaySettings, get_settings
 from apps.shared.contracts import TriageReport
 
 
@@ -165,6 +167,9 @@ class TriageAgentWorker:
     ) -> TriageRunResult:
         """Resume an interrupted triage thread after a human HITL approval or rejection."""
         config: Any = {"configurable": {"thread_id": thread_id}}
+        snapshot = await self.graph.aget_state(config)
+        if not snapshot.values and not snapshot.next:
+            raise ValueError(f"No persisted checkpoint found for thread_id={thread_id!r}")
         resume_payload: dict[str, Any] = {
             "decision": decision,
             "approval_id": approval_id,
@@ -183,8 +188,28 @@ class TriageAgentWorker:
         )
 
 
+def _validate_cli_args(args: argparse.Namespace, settings: GatewaySettings) -> None:
+    """Validate CLI flag combinations before executing or resuming a triage run."""
+    effective_backend = (args.checkpoint_backend or settings.CHECKPOINT_BACKEND).strip().lower()
+    if args.resume:
+        if effective_backend == "memory":
+            raise ValueError(
+                "--resume requires a persistent checkpoint backend ('sqlite' or 'postgres'), "
+                "not 'memory'"
+            )
+        if not args.thread_id or not str(args.thread_id).strip():
+            raise ValueError("--resume requires --thread-id")
+        if not args.decision:
+            raise ValueError("--resume requires --decision ('approved' or 'rejected')")
+        if args.decision == "approved" and (
+            not args.approval_id or not str(args.approval_id).strip()
+        ):
+            raise ValueError("--resume with --decision approved requires --approval-id")
+
+
 async def _run_cli(args: argparse.Namespace) -> None:
     settings = get_settings()
+    _validate_cli_args(args, settings)
     token = os.getenv("AGENT_JWT_TOKEN")
     if not token:
         secret = settings.require_jwt_secret()
@@ -200,25 +225,45 @@ async def _run_cli(args: argparse.Namespace) -> None:
 
     mcp_client = McpGatewayClient(gateway_url=args.gateway_url, jwt_token=token)
     llm_router = build_llm_router_from_settings(settings)
-    worker = TriageAgentWorker(mcp_client=mcp_client, llm_router=llm_router)
-    triage_input = TriageInput(
-        incident_id=args.incident_id,
-        tenant_id=args.tenant_id,
-        title=args.title,
-        description=args.description,
-        service=args.service,
-        repo=args.repo,
-        pr_number=args.pr_number,
-        trace_id=args.trace_id,
-        require_remediation_write=args.require_write,
-        max_steps=args.max_steps,
-    )
-    result = await worker.start_triage(triage_input)
+
+    async with open_checkpointer(
+        settings,
+        backend=args.checkpoint_backend,
+        postgres_url=args.checkpoint_database_url,
+        sqlite_path=args.checkpoint_sqlite_path,
+    ) as checkpointer:
+        worker = TriageAgentWorker(
+            mcp_client=mcp_client,
+            llm_router=llm_router,
+            checkpointer=checkpointer,
+        )
+        if args.resume:
+            decision = cast(Literal["approved", "rejected"], args.decision)
+            result = await worker.resume_hitl(
+                thread_id=str(args.thread_id),
+                decision=decision,
+                approval_id=args.approval_id,
+                reason=args.reason,
+            )
+        else:
+            triage_input = TriageInput(
+                incident_id=args.incident_id,
+                tenant_id=args.tenant_id,
+                title=args.title,
+                description=args.description,
+                service=args.service,
+                repo=args.repo,
+                pr_number=args.pr_number,
+                trace_id=args.trace_id,
+                require_remediation_write=args.require_write,
+                max_steps=args.max_steps,
+            )
+            result = await worker.start_triage(triage_input, thread_id=args.thread_id)
     print(json.dumps(result.model_dump(), indent=2, default=str))
 
 
 def main() -> None:
-    """CLI entrypoint for running a single incident triage against a live Gateway."""
+    """CLI entrypoint for running or resuming a checkpointed incident triage run."""
     parser = argparse.ArgumentParser(description="Run MCP-Guardrail LangGraph triage worker")
     parser.add_argument("--gateway-url", default=os.getenv("GATEWAY_URL", "http://127.0.0.1:8000"))
     parser.add_argument("--incident-id", default=f"inc-{uuid.uuid4().hex[:8]}")
@@ -232,8 +277,58 @@ def main() -> None:
     parser.add_argument("--trace-id", default="tr-pay-9001")
     parser.add_argument("--require-write", action="store_true")
     parser.add_argument("--max-steps", type=int, default=8)
+    parser.add_argument(
+        "--checkpoint-backend",
+        choices=["memory", "sqlite", "postgres"],
+        default=None,
+        help="Checkpointer backend (defaults to CHECKPOINT_BACKEND setting).",
+    )
+    parser.add_argument(
+        "--checkpoint-database-url",
+        default=None,
+        help="PostgreSQL connection URL for checkpoint persistence.",
+    )
+    parser.add_argument(
+        "--checkpoint-sqlite-path",
+        default=None,
+        help="SQLite file path for checkpoint persistence.",
+    )
+    parser.add_argument(
+        "--thread-id",
+        default=None,
+        help="LangGraph thread_id to start or resume.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an interrupted HITL thread from persisted checkpoint state.",
+    )
+    parser.add_argument(
+        "--decision",
+        choices=["approved", "rejected"],
+        default=None,
+        help="Human HITL decision when resuming an interrupted thread.",
+    )
+    parser.add_argument(
+        "--approval-id",
+        default=None,
+        help="Single-use approval_id granted by Gateway Control Plane (required when approved).",
+    )
+    parser.add_argument(
+        "--reason",
+        default="",
+        help="Optional reviewer rationale when resuming an HITL thread.",
+    )
     parsed = parser.parse_args()
-    asyncio.run(_run_cli(parsed))
+    try:
+        _validate_cli_args(parsed, get_settings())
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if sys.platform == "win32":
+        asyncio.run(_run_cli(parsed), loop_factory=asyncio.SelectorEventLoop)
+    else:
+        asyncio.run(_run_cli(parsed))
 
 
 if __name__ == "__main__":

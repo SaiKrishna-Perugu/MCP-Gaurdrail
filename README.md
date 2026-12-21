@@ -12,6 +12,7 @@
 flowchart LR
     subgraph North["North Plane (north_net)"]
         Worker["agent-worker (LangGraph + ResilientLLMRouter)"]
+        CheckpointDB["checkpoint-postgres (PostgreSQL 16 :5432)"]
         Operator["Operator / Approver / Admin"]
         Prom["Prometheus (:9090)"]
     end
@@ -28,6 +29,7 @@ flowchart LR
     end
 
     Worker -- "Streamable HTTP /mcp (Bearer JWT)" --> GW
+    Worker -- "LangGraph Checkpoints (AsyncPostgresSaver)" --> CheckpointDB
     Operator -- "REST /v1/* (Bearer JWT)" --> GW
     Prom -- "Scrape /metrics (15s)" --> GW
     GW -- "X-Gateway-Service-Token" --> Logs
@@ -45,7 +47,7 @@ flowchart LR
 - **Two-Way Secret/PII Redaction & Indirect Prompt-Injection Defense (`apps/shared/redaction.py`, `apps/shared/injection.py`):** Recursive redaction of cloud keys, tokens, JWTs, DB URLs, PEM keys, SSNs, Luhn credit cards, and emails (preserving RFC-1918 private IPs), plus delimiter neutralization (`[NEUTRALIZED_DELIMITER]`) and untrusted `_provenance` metadata wrapping.
 - **Tamper-Evident Hash-Chained Audit Log (`AuditRepo`):** Per-tenant `AuditChainHead` serialized SHA-256 hash chain, PostgreSQL immutability trigger (`trg_audit_events_immutable`), and `POST /v1/audit/verify`.
 - **Hybrid Runbook Retrieval (`RunbookRepo`):** PostgreSQL 16 `pgvector` HNSW cosine search + `tsvector` GIN `websearch_to_tsquery` fused via Reciprocal Rank Fusion (RRF), with full offline SQLite parity.
-- **Resilient LangGraph Triage Agent (`apps/agent_worker/`):** Primary/fallback LLM router (`anthropic` / `gemini` + `ScriptedAdversarialSimulatorAdapter`) with `CircuitBreaker`, `max_steps=8` cap, and `interrupt()` / `Command(resume=...)` HITL pause/resume.
+- **Resilient LangGraph Triage Agent (`apps/agent_worker/`):** Primary/fallback LLM router (`anthropic` / `gemini` + `ScriptedAdversarialSimulatorAdapter`) with `CircuitBreaker`, `max_steps=8` cap, `interrupt()` / `Command(resume=...)` HITL pause/resume, and isolated persistent checkpointing (`AsyncPostgresSaver` / `AsyncSqliteSaver` / `MemorySaver` via `open_checkpointer`).
 
 ---
 
@@ -86,13 +88,29 @@ Services started:
 - `github-server` (`:8002`, `south_net` only)
 - `runbooks-server` (`:8003`, `south_net` only)
 - `gateway` (`:8000` published to host, bridges `north_net` and `south_net`)
-- `agent-worker` (`north_net` only — zero network path to `south_net` or `postgres`)
+- `checkpoint-postgres` (`postgres:16-alpine`, `north_net` only — isolated LangGraph checkpoint store for `agent-worker` with no host port)
+- `agent-worker` (`north_net` only — zero network path to `south_net` or Gateway's `postgres`)
 - `prometheus` (`:9090`, scrapes `gateway:8000/metrics` every 15s)
 
-Run a triage invocation from the isolated `agent-worker` container:
+Run a checkpointed triage invocation and resume after human approval from the isolated `agent-worker` container:
 
 ```bash
-docker compose exec agent-worker python -m apps.agent_worker.worker --gateway-url http://gateway:8000
+# Start a persistent checkpointed triage run that pauses for HITL approval
+docker compose exec agent-worker python -m apps.agent_worker.worker \
+  --gateway-url http://gateway:8000 \
+  --checkpoint-backend postgres \
+  --thread-id triage-inc-1001 \
+  --require-write
+
+# After approving via POST /v1/approvals/{approval_id}/approve, resume across restarts:
+docker compose exec agent-worker python -m apps.agent_worker.worker \
+  --gateway-url http://gateway:8000 \
+  --checkpoint-backend postgres \
+  --thread-id triage-inc-1001 \
+  --resume \
+  --decision approved \
+  --approval-id apr_... \
+  --reason "Verified by on-call SRE"
 ```
 
 ---
@@ -162,6 +180,7 @@ Evaluated via `uv run python -m evals.runner --mode live --concurrency 4 --outpu
   - [ADR 002: Dual-Role MCP Gateway over Stateless Streamable HTTP](docs/adr/002-dual-role-mcp-streamable-http.md)
   - [ADR 003: Canonical JSON, Single-Use HITL CAS, Scoped Idempotency & Audit Chain](docs/adr/003-canonical-json-hitl-idempotency.md)
   - [ADR 004: Hybrid Vector + Lexical RRF Retrieval with PostgreSQL/pgvector & SQLite Parity](docs/adr/004-hybrid-rrf-pgvector-sqlite-parity.md)
+  - [ADR 005: Dual-Database Persistent LangGraph Checkpointing (`AsyncPostgresSaver` & `AsyncSqliteSaver`)](docs/adr/005-langgraph-persistent-checkpointing.md)
 - **Security & Operations:**
   - [STRIDE Threat Model](docs/threat-model.md)
   - [Evaluation Report (Simulator)](docs/eval-report.md)
