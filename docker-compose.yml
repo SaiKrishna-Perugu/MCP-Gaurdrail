@@ -3,6 +3,9 @@ networks:
     driver: bridge
   south_net:
     driver: bridge
+    # Keeps south servers isolated from outbound internet in default mock mode.
+    # For live SaaS connectors (api.github.com / api.datadoghq.com), attach a
+    # dedicated egress-controlled network overlay to github-server / logs-server only.
     internal: true
 
 volumes:
@@ -59,6 +62,18 @@ services:
       MCP_SERVER_HOST: "0.0.0.0"
       PORT: "8001"
       MCP_LOGS_SERVICE_TOKEN: ${MCP_LOGS_SERVICE_TOKEN:-${LOGS_SERVICE_TOKEN:-local-dev-logs-service-token-change-me}}
+      LOGS_BACKEND: ${LOGS_BACKEND:-mock}
+      LOGS_TIMEOUT_SECONDS: ${LOGS_TIMEOUT_SECONDS:-15.0}
+      LOGS_MAX_RESPONSE_BYTES: ${LOGS_MAX_RESPONSE_BYTES:-1048576}
+      DATADOG_API_KEY: ${DATADOG_API_KEY:-}
+      DATADOG_APP_KEY: ${DATADOG_APP_KEY:-}
+      DATADOG_SITE: ${DATADOG_SITE:-datadoghq.com}
+      DATADOG_API_BASE_URL: ${DATADOG_API_BASE_URL:-}
+      DATADOG_LOOKBACK_HOURS: ${DATADOG_LOOKBACK_HOURS:-24}
+      OPENSEARCH_URL: ${OPENSEARCH_URL:-}
+      OPENSEARCH_INDEX: ${OPENSEARCH_INDEX:-logs-*}
+      OPENSEARCH_USERNAME: ${OPENSEARCH_USERNAME:-}
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:-}
     command:
       [
         "uvicorn",
@@ -95,6 +110,12 @@ services:
       MCP_SERVER_HOST: "0.0.0.0"
       PORT: "8002"
       MCP_GITHUB_SERVICE_TOKEN: ${MCP_GITHUB_SERVICE_TOKEN:-${GITHUB_SERVICE_TOKEN:-local-dev-github-service-token-change-me}}
+      GITHUB_BACKEND: ${GITHUB_BACKEND:-mock}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
+      GITHUB_TIMEOUT_SECONDS: ${GITHUB_TIMEOUT_SECONDS:-15.0}
+      GITHUB_MAX_DIFF_BYTES: ${GITHUB_MAX_DIFF_BYTES:-131072}
+      GITHUB_MAX_RESPONSE_BYTES: ${GITHUB_MAX_RESPONSE_BYTES:-1048576}
     command:
       [
         "uvicorn",

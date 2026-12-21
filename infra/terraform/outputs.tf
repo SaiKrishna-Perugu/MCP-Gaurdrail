@@ -41,5 +41,10 @@ output "secret_arns" {
     runbooks_service_token  = aws_secretsmanager_secret.runbooks_service_token.arn
     anthropic_api_key       = aws_secretsmanager_secret.anthropic_api_key.arn
     gemini_api_key          = aws_secretsmanager_secret.gemini_api_key.arn
+    github_token            = aws_secretsmanager_secret.github_token.arn
+    datadog_api_key         = aws_secretsmanager_secret.datadog_api_key.arn
+    datadog_app_key         = aws_secretsmanager_secret.datadog_app_key.arn
+    opensearch_username     = aws_secretsmanager_secret.opensearch_username.arn
+    opensearch_password     = aws_secretsmanager_secret.opensearch_password.arn
   }
 }

@@ -85,3 +85,38 @@ resource "aws_secretsmanager_secret" "gemini_api_key" {
   kms_key_id              = aws_kms_key.data.arn
   recovery_window_in_days = 7
 }
+
+resource "aws_secretsmanager_secret" "github_token" {
+  name                    = "${local.name_prefix}/south/github-token"
+  description             = "Upstream GitHub REST API token for github-server ONLY when github_backend=live"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "datadog_api_key" {
+  name                    = "${local.name_prefix}/south/datadog-api-key"
+  description             = "Datadog API key for logs-server ONLY when logs_backend=datadog"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "datadog_app_key" {
+  name                    = "${local.name_prefix}/south/datadog-app-key"
+  description             = "Datadog application key for logs-server ONLY when logs_backend=datadog"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "opensearch_username" {
+  name                    = "${local.name_prefix}/south/opensearch-username"
+  description             = "OpenSearch username for logs-server ONLY when logs_backend=opensearch"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "opensearch_password" {
+  name                    = "${local.name_prefix}/south/opensearch-password"
+  description             = "OpenSearch password for logs-server ONLY when logs_backend=opensearch"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}

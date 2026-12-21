@@ -47,6 +47,7 @@ flowchart LR
 - **Two-Way Secret/PII Redaction & Indirect Prompt-Injection Defense (`apps/shared/redaction.py`, `apps/shared/injection.py`):** Recursive redaction of cloud keys, tokens, JWTs, DB URLs, PEM keys, SSNs, Luhn credit cards, and emails (preserving RFC-1918 private IPs), plus delimiter neutralization (`[NEUTRALIZED_DELIMITER]`) and untrusted `_provenance` metadata wrapping.
 - **Tamper-Evident Hash-Chained Audit Log (`AuditRepo`):** Per-tenant `AuditChainHead` serialized SHA-256 hash chain, PostgreSQL immutability trigger (`trg_audit_events_immutable`), and `POST /v1/audit/verify`.
 - **Hybrid Runbook Retrieval (`RunbookRepo`):** PostgreSQL 16 `pgvector` HNSW cosine search + `tsvector` GIN `websearch_to_tsquery` fused via Reciprocal Rank Fusion (RRF), with full offline SQLite parity.
+- **Pluggable South-Server Connectors (`GITHUB_BACKEND`, `LOGS_BACKEND`):** `github-server` supports `mock` (default) and `live` (GitHub REST v3 / GHES via `LiveGitHubBackend`); `logs-server` supports `mock` (default), `datadog` (Datadog Logs API v2 via `DatadogLogsBackend`), and `opensearch` (structured JSON DSL via `OpenSearchLogsBackend`). All live connectors enforce SSRF URL validation, `follow_redirects=False`, bounded streaming reads, scrubbed error mapping, and strict per-server secret isolation.
 - **Resilient LangGraph Triage Agent (`apps/agent_worker/`):** Primary/fallback LLM router (`anthropic` / `gemini` + `ScriptedAdversarialSimulatorAdapter`) with `CircuitBreaker`, `max_steps=8` cap, `interrupt()` / `Command(resume=...)` HITL pause/resume, and isolated persistent checkpointing (`AsyncPostgresSaver` / `AsyncSqliteSaver` / `MemorySaver` via `open_checkpointer`).
 
 ---
@@ -181,6 +182,7 @@ Evaluated via `uv run python -m evals.runner --mode live --concurrency 4 --outpu
   - [ADR 003: Canonical JSON, Single-Use HITL CAS, Scoped Idempotency & Audit Chain](docs/adr/003-canonical-json-hitl-idempotency.md)
   - [ADR 004: Hybrid Vector + Lexical RRF Retrieval with PostgreSQL/pgvector & SQLite Parity](docs/adr/004-hybrid-rrf-pgvector-sqlite-parity.md)
   - [ADR 005: Dual-Database Persistent LangGraph Checkpointing (`AsyncPostgresSaver` & `AsyncSqliteSaver`)](docs/adr/005-langgraph-persistent-checkpointing.md)
+  - [ADR 006: Pluggable South Backend Connectors (`LiveGitHubBackend`, `DatadogLogsBackend`, `OpenSearchLogsBackend`)](docs/adr/006-pluggable-south-backend-connectors.md)
 - **Security & Operations:**
   - [STRIDE Threat Model](docs/threat-model.md)
   - [Evaluation Report (Simulator)](docs/eval-report.md)

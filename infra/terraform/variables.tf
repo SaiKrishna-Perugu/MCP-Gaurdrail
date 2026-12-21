@@ -218,3 +218,91 @@ variable "jwt_audience" {
   type        = string
   default     = "mcp-guardrail-gateway"
 }
+
+variable "github_backend" {
+  description = "GitHub MCP server backend implementation ('mock' or 'live')."
+  type        = string
+  default     = "mock"
+
+  validation {
+    condition     = contains(["mock", "live"], var.github_backend)
+    error_message = "github_backend must be either 'mock' or 'live'."
+  }
+}
+
+variable "github_api_base_url" {
+  description = "GitHub REST API v3 base URL (e.g., https://api.github.com or internal GHES URL)."
+  type        = string
+  default     = "https://api.github.com"
+}
+
+variable "github_timeout_seconds" {
+  description = "Upstream request timeout in seconds for github-server."
+  type        = number
+  default     = 15
+}
+
+variable "github_max_diff_bytes" {
+  description = "Maximum diff payload bytes read from GitHub before bounded truncation."
+  type        = number
+  default     = 131072
+}
+
+variable "github_max_response_bytes" {
+  description = "Maximum JSON response bytes accepted by github-server."
+  type        = number
+  default     = 1048576
+}
+
+variable "logs_backend" {
+  description = "Logs MCP server backend implementation ('mock', 'datadog', or 'opensearch')."
+  type        = string
+  default     = "mock"
+
+  validation {
+    condition     = contains(["mock", "datadog", "opensearch"], var.logs_backend)
+    error_message = "logs_backend must be one of 'mock', 'datadog', or 'opensearch'."
+  }
+}
+
+variable "logs_timeout_seconds" {
+  description = "Upstream request timeout in seconds for logs-server."
+  type        = number
+  default     = 15
+}
+
+variable "logs_max_response_bytes" {
+  description = "Maximum JSON response bytes accepted by logs-server."
+  type        = number
+  default     = 1048576
+}
+
+variable "datadog_site" {
+  description = "Datadog site domain (e.g., datadoghq.com, datadoghq.eu)."
+  type        = string
+  default     = "datadoghq.com"
+}
+
+variable "datadog_api_base_url" {
+  description = "Optional explicit Datadog Logs API base URL override."
+  type        = string
+  default     = ""
+}
+
+variable "datadog_lookback_hours" {
+  description = "Default lookback window in hours for Datadog log searches."
+  type        = number
+  default     = 24
+}
+
+variable "opensearch_url" {
+  description = "OpenSearch cluster base URL when logs_backend is 'opensearch'."
+  type        = string
+  default     = ""
+}
+
+variable "opensearch_index" {
+  description = "OpenSearch index or index pattern when logs_backend is 'opensearch'."
+  type        = string
+  default     = "logs-*"
+}

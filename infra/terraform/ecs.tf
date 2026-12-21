@@ -111,7 +111,7 @@ resource "aws_ecs_task_definition" "logs_server" {
   requires_compatibilities = ["FARGATE"]
   cpu                      = var.mcp_server_cpu
   memory                   = var.mcp_server_memory
-  execution_role_arn       = aws_iam_role.mcp_execution.arn
+  execution_role_arn       = aws_iam_role.logs_server_execution.arn
   task_role_arn            = aws_iam_role.logs_server_task.arn
 
   container_definitions = jsonencode([
@@ -129,15 +129,41 @@ resource "aws_ecs_task_definition" "logs_server" {
         "8001",
       ]
       portMappings = [{ containerPort = 8001, protocol = "tcp" }]
-      environment = [
-        { name = "ENVIRONMENT", value = "production" },
-        { name = "LOG_LEVEL", value = "INFO" },
-        { name = "MCP_SERVER_HOST", value = "0.0.0.0" },
-        { name = "PORT", value = "8001" },
-      ]
-      secrets = [
-        { name = "MCP_LOGS_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.logs_service_token.arn },
-      ]
+      environment = concat(
+        [
+          { name = "ENVIRONMENT", value = "production" },
+          { name = "LOG_LEVEL", value = "INFO" },
+          { name = "MCP_SERVER_HOST", value = "0.0.0.0" },
+          { name = "PORT", value = "8001" },
+          { name = "LOGS_BACKEND", value = var.logs_backend },
+          { name = "LOGS_TIMEOUT_SECONDS", value = tostring(var.logs_timeout_seconds) },
+          { name = "LOGS_MAX_RESPONSE_BYTES", value = tostring(var.logs_max_response_bytes) },
+        ],
+        var.logs_backend == "datadog" ? concat(
+          [
+            { name = "DATADOG_SITE", value = var.datadog_site },
+            { name = "DATADOG_LOOKBACK_HOURS", value = tostring(var.datadog_lookback_hours) },
+          ],
+          var.datadog_api_base_url != "" ? [{ name = "DATADOG_API_BASE_URL", value = var.datadog_api_base_url }] : [],
+        ) : [],
+        var.logs_backend == "opensearch" ? [
+          { name = "OPENSEARCH_URL", value = var.opensearch_url },
+          { name = "OPENSEARCH_INDEX", value = var.opensearch_index },
+        ] : [],
+      )
+      secrets = concat(
+        [
+          { name = "MCP_LOGS_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.logs_service_token.arn },
+        ],
+        var.logs_backend == "datadog" ? [
+          { name = "DATADOG_API_KEY", valueFrom = aws_secretsmanager_secret.datadog_api_key.arn },
+          { name = "DATADOG_APP_KEY", valueFrom = aws_secretsmanager_secret.datadog_app_key.arn },
+        ] : [],
+        var.logs_backend == "opensearch" ? [
+          { name = "OPENSEARCH_USERNAME", valueFrom = aws_secretsmanager_secret.opensearch_username.arn },
+          { name = "OPENSEARCH_PASSWORD", valueFrom = aws_secretsmanager_secret.opensearch_password.arn },
+        ] : [],
+      )
       healthCheck = {
         command     = ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=3)\""]
         interval    = 15
@@ -181,7 +207,7 @@ resource "aws_ecs_task_definition" "github_server" {
   requires_compatibilities = ["FARGATE"]
   cpu                      = var.mcp_server_cpu
   memory                   = var.mcp_server_memory
-  execution_role_arn       = aws_iam_role.mcp_execution.arn
+  execution_role_arn       = aws_iam_role.github_server_execution.arn
   task_role_arn            = aws_iam_role.github_server_task.arn
 
   container_definitions = jsonencode([
@@ -204,10 +230,20 @@ resource "aws_ecs_task_definition" "github_server" {
         { name = "LOG_LEVEL", value = "INFO" },
         { name = "MCP_SERVER_HOST", value = "0.0.0.0" },
         { name = "PORT", value = "8002" },
+        { name = "GITHUB_BACKEND", value = var.github_backend },
+        { name = "GITHUB_API_BASE_URL", value = var.github_api_base_url },
+        { name = "GITHUB_TIMEOUT_SECONDS", value = tostring(var.github_timeout_seconds) },
+        { name = "GITHUB_MAX_DIFF_BYTES", value = tostring(var.github_max_diff_bytes) },
+        { name = "GITHUB_MAX_RESPONSE_BYTES", value = tostring(var.github_max_response_bytes) },
       ]
-      secrets = [
-        { name = "MCP_GITHUB_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.github_service_token.arn },
-      ]
+      secrets = concat(
+        [
+          { name = "MCP_GITHUB_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.github_service_token.arn },
+        ],
+        var.github_backend == "live" ? [
+          { name = "GITHUB_TOKEN", valueFrom = aws_secretsmanager_secret.github_token.arn },
+        ] : [],
+      )
       healthCheck = {
         command     = ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/healthz', timeout=3)\""]
         interval    = 15
@@ -251,7 +287,7 @@ resource "aws_ecs_task_definition" "runbooks_server" {
   requires_compatibilities = ["FARGATE"]
   cpu                      = var.mcp_server_cpu
   memory                   = var.mcp_server_memory
-  execution_role_arn       = aws_iam_role.mcp_execution.arn
+  execution_role_arn       = aws_iam_role.runbooks_server_execution.arn
   task_role_arn            = aws_iam_role.runbooks_server_task.arn
 
   container_definitions = jsonencode([

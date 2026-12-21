@@ -67,6 +67,27 @@ class GatewaySettings(BaseSettings):
     CHECKPOINT_POOL_MIN_SIZE: int = 1
     CHECKPOINT_POOL_MAX_SIZE: int = 5
 
+    # --- Pluggable South Backend Connectors (default: deterministic mock) ---
+    GITHUB_BACKEND: str = "mock"
+    GITHUB_TOKEN: str | None = None
+    GITHUB_API_BASE_URL: str = "https://api.github.com"
+    GITHUB_TIMEOUT_SECONDS: float = 15.0
+    GITHUB_MAX_DIFF_BYTES: int = 131072
+    GITHUB_MAX_RESPONSE_BYTES: int = 1048576
+
+    LOGS_BACKEND: str = "mock"
+    LOGS_TIMEOUT_SECONDS: float = 15.0
+    LOGS_MAX_RESPONSE_BYTES: int = 1048576
+    DATADOG_API_KEY: str | None = None
+    DATADOG_APP_KEY: str | None = None
+    DATADOG_SITE: str = "datadoghq.com"
+    DATADOG_API_BASE_URL: str | None = None
+    DATADOG_LOOKBACK_HOURS: int = 24
+    OPENSEARCH_URL: str | None = None
+    OPENSEARCH_INDEX: str = "logs-*"
+    OPENSEARCH_USERNAME: str | None = None
+    OPENSEARCH_PASSWORD: str | None = None
+
     def require_jwt_secret(self) -> str:
         """Return configured JWT secret or raise if missing."""
         if not self.JWT_SECRET:
