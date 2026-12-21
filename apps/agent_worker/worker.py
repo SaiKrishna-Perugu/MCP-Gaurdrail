@@ -30,6 +30,7 @@ from apps.agent_worker.state import (
 from apps.gateway.auth import create_access_token
 from apps.shared.config import GatewaySettings, get_settings
 from apps.shared.contracts import TriageReport
+from apps.shared.telemetry import configure_tracing, shutdown_tracing
 
 
 def _extract_run_result(
@@ -210,56 +211,68 @@ def _validate_cli_args(args: argparse.Namespace, settings: GatewaySettings) -> N
 async def _run_cli(args: argparse.Namespace) -> None:
     settings = get_settings()
     _validate_cli_args(args, settings)
-    token = os.getenv("AGENT_JWT_TOKEN")
-    if not token:
-        secret = settings.require_jwt_secret()
-        token = create_access_token(
-            sub="triage-agent-cli",
-            tenant_id=args.tenant_id,
-            roles=[args.role],
-            secret=secret,
-            algorithm=settings.JWT_ALGORITHM,
-            issuer=settings.JWT_ISSUER,
-            audience=settings.JWT_AUDIENCE,
+    tracing_enabled = bool(
+        settings.OTEL_EXPORTER_OTLP_ENDPOINT and settings.OTEL_EXPORTER_OTLP_ENDPOINT.strip()
+    )
+    if tracing_enabled:
+        configure_tracing(
+            service_name=os.getenv("OTEL_SERVICE_NAME", "mcp-guardrail-agent-worker"),
+            otlp_endpoint=settings.OTEL_EXPORTER_OTLP_ENDPOINT,
         )
-
-    mcp_client = McpGatewayClient(gateway_url=args.gateway_url, jwt_token=token)
-    llm_router = build_llm_router_from_settings(settings)
-
-    async with open_checkpointer(
-        settings,
-        backend=args.checkpoint_backend,
-        postgres_url=args.checkpoint_database_url,
-        sqlite_path=args.checkpoint_sqlite_path,
-    ) as checkpointer:
-        worker = TriageAgentWorker(
-            mcp_client=mcp_client,
-            llm_router=llm_router,
-            checkpointer=checkpointer,
-        )
-        if args.resume:
-            decision = cast(Literal["approved", "rejected"], args.decision)
-            result = await worker.resume_hitl(
-                thread_id=str(args.thread_id),
-                decision=decision,
-                approval_id=args.approval_id,
-                reason=args.reason,
-            )
-        else:
-            triage_input = TriageInput(
-                incident_id=args.incident_id,
+    try:
+        token = os.getenv("AGENT_JWT_TOKEN")
+        if not token:
+            secret = settings.require_jwt_secret()
+            token = create_access_token(
+                sub="triage-agent-cli",
                 tenant_id=args.tenant_id,
-                title=args.title,
-                description=args.description,
-                service=args.service,
-                repo=args.repo,
-                pr_number=args.pr_number,
-                trace_id=args.trace_id,
-                require_remediation_write=args.require_write,
-                max_steps=args.max_steps,
+                roles=[args.role],
+                secret=secret,
+                algorithm=settings.JWT_ALGORITHM,
+                issuer=settings.JWT_ISSUER,
+                audience=settings.JWT_AUDIENCE,
             )
-            result = await worker.start_triage(triage_input, thread_id=args.thread_id)
-    print(json.dumps(result.model_dump(), indent=2, default=str))
+
+        mcp_client = McpGatewayClient(gateway_url=args.gateway_url, jwt_token=token)
+        llm_router = build_llm_router_from_settings(settings)
+
+        async with open_checkpointer(
+            settings,
+            backend=args.checkpoint_backend,
+            postgres_url=args.checkpoint_database_url,
+            sqlite_path=args.checkpoint_sqlite_path,
+        ) as checkpointer:
+            worker = TriageAgentWorker(
+                mcp_client=mcp_client,
+                llm_router=llm_router,
+                checkpointer=checkpointer,
+            )
+            if args.resume:
+                decision = cast(Literal["approved", "rejected"], args.decision)
+                result = await worker.resume_hitl(
+                    thread_id=str(args.thread_id),
+                    decision=decision,
+                    approval_id=args.approval_id,
+                    reason=args.reason,
+                )
+            else:
+                triage_input = TriageInput(
+                    incident_id=args.incident_id,
+                    tenant_id=args.tenant_id,
+                    title=args.title,
+                    description=args.description,
+                    service=args.service,
+                    repo=args.repo,
+                    pr_number=args.pr_number,
+                    trace_id=args.trace_id,
+                    require_remediation_write=args.require_write,
+                    max_steps=args.max_steps,
+                )
+                result = await worker.start_triage(triage_input, thread_id=args.thread_id)
+        print(json.dumps(result.model_dump(), indent=2, default=str))
+    finally:
+        if tracing_enabled:
+            shutdown_tracing()
 
 
 def main() -> None:

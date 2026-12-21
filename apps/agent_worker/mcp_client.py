@@ -9,6 +9,8 @@ from mcp import ClientSession, types
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel, Field
 
+from apps.shared.telemetry import inject_trace_headers
+
 
 class ToolCallResponse(BaseModel):
     """Normalized response parsed from an MCP CallToolResult."""
@@ -109,6 +111,7 @@ class McpGatewayClient:
         headers: dict[str, str] = {"Authorization": f"Bearer {self._jwt_token}"}
         if extra_headers:
             headers.update(extra_headers)
+        inject_trace_headers(headers)
         kwargs: dict[str, Any] = {
             "url": self._mcp_url,
             "headers": headers,

@@ -4,7 +4,7 @@
 
 `mcp-guardrail` places a zero-trust, deterministic policy gateway between autonomous AI agents (such as a stateful LangGraph SRE incident triage worker) and internal Model Context Protocol (MCP) tool servers (observability logs, GitHub repositories, and SRE runbooks). Even when untrusted logs, PR comments, or poisoned runbooks attempt indirect prompt injection or secret exfiltration, every tool invocation is governed by hard non-AI security invariants enforced outside the LLM context.
 
-**At a Glance:** `100` tracked files · `80` automated tests (`22` unit + `51` integration + `7` security; `78` offline + `2` live Postgres checkpointer tests) · `13` MCP tools across `3` servers · `0.0%` Adversarial Attack Success Rate (ASR) & `0.0%` raw secret leakage across `50` eval scenarios · `100.0%` cryptographic SHA-256 audit hash-chain integrity.
+**At a Glance:** `107` tracked files · `92` automated tests (`22` unit + `63` integration + `7` security; `90` offline + `2` live Postgres checkpointer tests) · `13` MCP tools across `3` servers · `0.0%` Adversarial Attack Success Rate (ASR) & `0.0%` raw secret leakage across `50` eval scenarios · `100.0%` cryptographic SHA-256 audit hash-chain integrity · Licensed under [Apache-2.0](LICENSE).
 
 ---
 
@@ -20,10 +20,11 @@
   - [4.4 — Pluggable South-Side Connectors & Credential Isolation](#44--pluggable-south-side-connectors--credential-isolation)
 - [5. End-to-End Operational Walkthrough (Start to Finish)](#5-end-to-end-operational-walkthrough-start-to-finish)
   - [5.1 Local Setup & LLM Provider Configuration](#51-local-setup--llm-provider-configuration)
-  - [5.2 Full Docker Compose Stack](#52-full-docker-compose-stack)
-  - [5.3 Complete Live E2E Scenario (Triage, HITL Approval, Restart & Audit Verification)](#53-complete-live-e2e-scenario-triage-hitl-approval-restart--audit-verification)
-  - [5.4 Switching to Live GitHub, Datadog & OpenSearch Connectors](#54-switching-to-live-github-datadog--opensearch-connectors)
-  - [5.5 Running Tests, Linters & 50-Scenario Evaluation Benchmarks](#55-running-tests-linters--50-scenario-evaluation-benchmarks)
+  - [5.2 One-Command Interactive HITL Demo (`scripts/hitl_demo.py`)](#52-one-command-interactive-hitl-demo-scriptshitl_demopy)
+  - [5.3 Full Docker Compose Stack, Control Plane UI & Jaeger Tracing](#53-full-docker-compose-stack-control-plane-ui--jaeger-tracing)
+  - [5.4 Complete Live E2E Scenario (Triage, HITL Approval, Restart & Audit Verification)](#54-complete-live-e2e-scenario-triage-hitl-approval-restart--audit-verification)
+  - [5.5 Switching to Live GitHub, Datadog & OpenSearch Connectors](#55-switching-to-live-github-datadog--opensearch-connectors)
+  - [5.6 Running Tests, Linters & 50-Scenario Evaluation Benchmarks](#56-running-tests-linters--50-scenario-evaluation-benchmarks)
 - [6. Complete API, CLI & Environment Variables Reference](#6-complete-api-cli--environment-variables-reference)
 - [7. Measured Benchmarks](#7-measured-benchmarks)
 - [8. CI/CD, Cloud Deployment (Terraform), Security Posture & ADRs](#8-cicd-cloud-deployment-terraform-security-posture--adrs)
@@ -87,8 +88,9 @@ flowchart LR
     subgraph North["North Plane (north_net)"]
         Worker["agent-worker (LangGraph + ResilientLLMRouter)"]
         CheckpointDB["checkpoint-postgres (postgres:16-alpine :5432)"]
-        Operator["Operator / Approver / Admin"]
+        Operator["Operator / Approver / Admin (/ui & /v1/*)"]
         Prom["Prometheus (:9090)"]
+        Jaeger["Jaeger OTLP (:16686 / :4318)"]
         LLM["External LLM Providers (Anthropic / Gemini)"]
     end
 
@@ -112,9 +114,11 @@ flowchart LR
 
     Worker -- "HTTPS LLM API Calls" --> LLM
     Worker -- "psycopg AsyncConnectionPool (LangGraph Checkpoints)" --> CheckpointDB
-    Worker -- "Streamable HTTP /mcp + /v1/* (Bearer JWT)" --> GW
-    Operator -- "REST /v1/* (Bearer JWT)" --> GW
+    Worker -- "Streamable HTTP /mcp + /v1/* (Bearer JWT + traceparent)" --> GW
+    Worker -- "OTLP/HTTP (:4318/v1/traces)" --> Jaeger
+    Operator -- "REST /v1/* & UI /ui (Bearer JWT)" --> GW
     Prom -- "GET /metrics (15s)" --> GW
+    GW -- "OTLP/HTTP (:4318/v1/traces)" --> Jaeger
 
     GW -- "X-Gateway-Service-Token" --> Logs
     GW -- "X-Gateway-Service-Token" --> GitHub
@@ -132,7 +136,7 @@ flowchart LR
 
 | Boundary | Components | Security Enforcement |
 | :--- | :--- | :--- |
-| **TB1: North Untrusted Plane (`north_net`)** | `agent-worker`, `checkpoint-postgres`, Operator clients, `prometheus` | All north traffic enters `gateway:8000` with untrusted payloads and Bearer JWTs. `agent-worker` has zero network path to `south_net` or Gateway `postgres`, never receives `JWT_SECRET`, and never receives south service tokens. |
+| **TB1: North Untrusted Plane (`north_net`)** | `agent-worker`, `checkpoint-postgres`, Operator clients, `prometheus`, `jaeger` | All north traffic enters `gateway:8000` with untrusted payloads and Bearer JWTs. `agent-worker` has zero network path to `south_net` or Gateway `postgres`, never receives `JWT_SECRET`, and never receives south service tokens. `jaeger` resides strictly on `north_net` and receives OTLP traces only from `gateway` and `agent-worker`. |
 | **TB2: Deterministic Policy Bridge** | `gateway:8000` (`_McpGuardMiddleware`, `PolicyEngine`, 9-step pipeline) | Only container bridging `north_net` and `south_net`. Enforces size limits (`262144` bytes), strict HS256 JWT claims, rate limits, RBAC/ABAC, RFC-8785 fingerprinting, single-use HITL CAS, idempotency, budgets, two-way redaction, injection sanitization, and hash-chained audit logging. |
 | **TB3: Isolated South Plane (`south_net internal: true`)** | `logs-server:8001`, `github-server:8002`, `runbooks-server:8003`, `postgres:5432`, `migrate` | No outbound internet route in default `mock` mode (`internal: true`). South servers accept `/mcp` calls strictly with valid `X-Gateway-Service-Token` (`hmac.compare_digest`) and allowlisted `Host` headers (`TransportSecuritySettings`). |
 | **Dual-DB Isolation** | `checkpoint-postgres` (`north_net`) vs. `postgres` (`south_net`) | LangGraph thread checkpoints live solely in `checkpoint-postgres`; Gateway security ledgers (`approvals`, `idempotency_ledger`, `audit_events`, `budget_usage`, `runbook_chunks`) live solely in south `postgres`. Compromising `agent-worker` cannot alter approvals or audit history. |
@@ -152,21 +156,22 @@ flowchart LR
 
 ## 3. Complete Repository & File-by-File Reference
 
-Every tracked file (`git ls-files`, `100` files total) is documented below.
+Every tracked file (`git ls-files`, `107` files total) is documented below.
 
-### Root Configuration & Packaging (10 Files)
+### Root Configuration & Packaging (11 Files)
 
 | File | Purpose & Role |
 | :--- | :--- |
-| [`.env.example`](.env.example) | Local development environment template with non-production placeholders for Postgres, checkpointer, JWT, service tokens, LLM providers, and south connectors. |
+| [`.env.example`](.env.example) | Local development environment template with non-production placeholders for Postgres, checkpointer, JWT, service tokens, OTel, LLM providers, and south connectors. |
 | [`.gitignore`](.gitignore) | Excludes `.venv`, `.env`, local SQLite `.db` files, Terraform state, caches, and build artifacts. |
 | [`.python-version`](.python-version) | Pins Python `3.12` for `uv` and local toolchains. |
 | [`.semgrepignore`](.semgrepignore) | Excludes `evals/datasets/` (synthetic sentinel credentials for redaction benchmarks) from Semgrep secret scans while scanning all code, infra, workflows, and docs. |
-| [`Dockerfile`](Dockerfile) | Multi-stage `uv:0.5-python3.12-bookworm-slim` -> `python:3.12-slim-bookworm` build running as non-root `mcpuser` (`UID/GID 10001`). |
+| [`Dockerfile`](Dockerfile) | Multi-stage `uv:0.5-python3.12-bookworm-slim` -> `python:3.12-slim-bookworm` build copying `LICENSE` into builder/runtime and running as non-root `mcpuser` (`UID/GID 10001`). |
+| [`LICENSE`](LICENSE) | Apache License, Version 2.0 governing all source code, policies, infrastructure templates, and documentation. |
 | [`README.md`](README.md) | Project documentation, architecture diagrams, file reference, operational guide, API/CLI reference, and verified benchmarks. |
 | [`alembic.ini`](alembic.ini) | Alembic configuration pointing `script_location` to `apps/shared/db/migrations`. |
-| [`docker-compose.yml`](docker-compose.yml) | Isolated 9-service local stack (`north_net` bridge + `south_net` `internal: true` bridge) with healthchecks and strict secret separation. |
-| [`pyproject.toml`](pyproject.toml) | Hatchling package definition, runtime/dev dependencies (`mcp`, `fastapi`, `langgraph`, `sqlalchemy`, `pgvector`, `google-genai`, `anthropic`), `ruff`, `mypy` strict, and `pytest` config. |
+| [`docker-compose.yml`](docker-compose.yml) | Isolated 10-service local stack (`north_net` bridge + `south_net` `internal: true` bridge) including `jaeger` on `north_net` with healthchecks and strict secret separation. |
+| [`pyproject.toml`](pyproject.toml) | Hatchling (`>=1.27`) package definition (`Apache-2.0`, `license-files = ["LICENSE"]`), runtime/dev dependencies (`mcp`, `fastapi`, `langgraph`, `sqlalchemy`, `pgvector`, `opentelemetry-exporter-otlp-proto-http`, `google-genai`, `anthropic`), `ruff`, `mypy` strict, and `pytest` config. |
 | [`uv.lock`](uv.lock) | Deterministic locked dependency graph used by `uv sync --locked` in Docker and CI. |
 
 ### Policy & CI/CD (2 Files)
@@ -176,13 +181,13 @@ Every tracked file (`git ls-files`, `100` files total) is documented below.
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | 4-job GitHub Actions pipeline (`lint-and-typecheck`, `test-and-eval` with pgvector & checkpoint Postgres services, `semgrep`, `terraform-validate`). |
 | [`policies/rbac.yaml`](policies/rbac.yaml) | Default-deny YAML policy (`version: 1`, `default_effect: deny`) defining global defaults and rules for `viewer`, `triage_agent`, `responder`, `approver`, and `admin`. |
 
-### `apps/` Root & `apps/gateway/` (13 Files)
+### `apps/` Root & `apps/gateway/` (16 Files)
 
 | File | Purpose & Role |
 | :--- | :--- |
 | [`apps/__init__.py`](apps/__init__.py) | Top-level application package marker. |
 | [`apps/gateway/__init__.py`](apps/gateway/__init__.py) | Gateway package marker. |
-| [`apps/gateway/app.py`](apps/gateway/app.py) | FastAPI factory (`create_gateway_app`), `_McpGuardMiddleware` (`MAX_REQUEST_BYTES`, JWT verification, `RequestContext`), `StreamableHTTPSessionManager(stateless=True)`, CORS, and lifespan hooks. |
+| [`apps/gateway/app.py`](apps/gateway/app.py) | FastAPI factory (`create_gateway_app`), `_McpGuardMiddleware` (`MAX_REQUEST_BYTES`, JWT verification, `RequestContext`, W3C `traceparent` extraction), `StreamableHTTPSessionManager(stateless=True)`, CORS, and OTel tracing lifespan hooks. |
 | [`apps/gateway/auth.py`](apps/gateway/auth.py) | `JWTAuthenticator` (rejects `alg=none`, enforces algorithm/issuer/audience/required claims), `create_access_token`, `extract_bearer_token`, and `request_context_var`. |
 | [`apps/gateway/circuit_breaker.py`](apps/gateway/circuit_breaker.py) | Three-state `CircuitBreaker` (`CLOSED=0`, `HALF_OPEN=1`, `OPEN=2`) with injectable monotonic clock and async lock. |
 | [`apps/gateway/downstream/__init__.py`](apps/gateway/downstream/__init__.py) | Downstream client subpackage marker. |
@@ -192,7 +197,10 @@ Every tracked file (`git ls-files`, `100` files total) is documented below.
 | [`apps/gateway/metrics.py`](apps/gateway/metrics.py) | `GatewayMetrics` isolated `CollectorRegistry` exposing all 6 Prometheus counters, gauges, and histograms. |
 | [`apps/gateway/policy.py`](apps/gateway/policy.py) | `PolicyEngine`, `PolicyConfig`, `PolicyRule`, `ArgConstraint`, and `PolicyDefaults` implementing default-deny RBAC/ABAC and control-plane permission checks. |
 | [`apps/gateway/rate_limit.py`](apps/gateway/rate_limit.py) | Per-`(tenant_id, principal_sub)` sliding-window in-memory `RateLimiter` returning `RATE_LIMITED` (HTTP `429`). |
-| [`apps/gateway/routes_control.py`](apps/gateway/routes_control.py) | Control Plane FastAPI router for `/healthz`, `/metrics`, `/v1/incidents`, `/v1/approvals`, and `/v1/audit/*`. |
+| [`apps/gateway/routes_control.py`](apps/gateway/routes_control.py) | Control Plane FastAPI router for `/healthz`, `/ui` (with strict CSP & security headers), `/metrics`, `/v1/incidents`, `/v1/approvals`, and `/v1/audit/*`. |
+| [`apps/gateway/static/control_plane.css`](apps/gateway/static/control_plane.css) | Dark-mode external stylesheet for the Control Plane Review UI served at `/ui/control_plane.css`. |
+| [`apps/gateway/static/control_plane.html`](apps/gateway/static/control_plane.html) | Minimal semantic HTML shell for the Control Plane Review Console served at `/ui` (zero inline scripts or styles). |
+| [`apps/gateway/static/control_plane.js`](apps/gateway/static/control_plane.js) | Strict-mode DOM-safe Control Plane client (`/ui/control_plane.js`) keeping Bearer JWTs strictly in JS memory (`textContent` / `createElement` only). |
 
 ### `apps/agent_worker/` (7 Files)
 
@@ -202,9 +210,9 @@ Every tracked file (`git ls-files`, `100` files total) is documented below.
 | [`apps/agent_worker/checkpointer.py`](apps/agent_worker/checkpointer.py) | `open_checkpointer` context manager supporting `memory`, `sqlite` (`AsyncSqliteSaver`), and `postgres` (`AsyncPostgresSaver` + `AsyncConnectionPool`), DSN normalization, and credential-redacted logging. |
 | [`apps/agent_worker/graph.py`](apps/agent_worker/graph.py) | `build_triage_graph` compiling the 5-node stateful LangGraph workflow (`discover_tools`, `reason_step`, `execute_tool`, pure `await_hitl` `interrupt()`, `finalize_incident`). |
 | [`apps/agent_worker/llm_adapter.py`](apps/agent_worker/llm_adapter.py) | `AnthropicClaudeAdapter`, `GoogleGeminiAdapter` (with transient backoff retries, Vertex AI Express, `global` location, and `gemini-3.8-flash` fallback), `ScriptedAdversarialSimulatorAdapter`, `ResilientLLMRouter`, and `synthesize_triage_report`. |
-| [`apps/agent_worker/mcp_client.py`](apps/agent_worker/mcp_client.py) | `McpGatewayClient` and `McpToolClient` protocol communicating over Streamable HTTP `/mcp` with Bearer JWT and guardrail headers. |
+| [`apps/agent_worker/mcp_client.py`](apps/agent_worker/mcp_client.py) | `McpGatewayClient` and `McpToolClient` protocol communicating over Streamable HTTP `/mcp` with Bearer JWT, guardrail headers, and W3C `traceparent` injection. |
 | [`apps/agent_worker/state.py`](apps/agent_worker/state.py) | Typed LangGraph `TriageState` and Pydantic models `TriageInput`, `TriageRunResult`, `PendingAction`, `PendingApproval`, `ToolObservation`, and `TokenUsage`. |
-| [`apps/agent_worker/worker.py`](apps/agent_worker/worker.py) | `TriageAgentWorker` (`start_triage`, `resume_hitl`) and CLI entrypoint (`python -m apps.agent_worker.worker`) with 20 flags and Windows `SelectorEventLoop` handling. |
+| [`apps/agent_worker/worker.py`](apps/agent_worker/worker.py) | `TriageAgentWorker` (`start_triage`, `resume_hitl`), OTLP tracing lifecycle, and CLI entrypoint (`python -m apps.agent_worker.worker`) with 20 flags and Windows `SelectorEventLoop` handling. |
 
 ### `apps/mcp_servers/` (11 Files)
 
@@ -233,7 +241,7 @@ Every tracked file (`git ls-files`, `100` files total) is documented below.
 | [`apps/shared/embeddings.py`](apps/shared/embeddings.py) | Deterministic 384-d L2-normalized `blake2b` unigram+bigram feature-hashed `embed_text()`. |
 | [`apps/shared/injection.py`](apps/shared/injection.py) | `inspect_untrusted_text`, `sanitize_and_wrap_untrusted` (`[NEUTRALIZED_DELIMITER]`, `provenance`, `matched_patterns`, `risk_score`), and `InjectionScanResult`. |
 | [`apps/shared/redaction.py`](apps/shared/redaction.py) | Recursive `redact_value` (sensitive dict keys, regex patterns, Luhn-validated credit cards, nested stringified JSON up to depth 6, RFC-1918 IP preservation). |
-| [`apps/shared/telemetry.py`](apps/shared/telemetry.py) | `structlog` JSON logging with `correlation_id_var` injection and OpenTelemetry `trace_mcp_tool_call` / `trace_llm_call` spans. |
+| [`apps/shared/telemetry.py`](apps/shared/telemetry.py) | `structlog` JSON logging with `correlation_id_var` injection, OTLP/HTTP `configure_tracing`/`shutdown_tracing`, W3C `inject_trace_headers`/`extract_trace_context`, and `trace_mcp_tool_call`/`trace_llm_call` spans. |
 | [`apps/shared/db/__init__.py`](apps/shared/db/__init__.py) | Database subpackage marker. |
 | [`apps/shared/db/engine.py`](apps/shared/db/engine.py) | `create_async_db_engine`, `create_session_factory`, and `init_db_schema` (SQLite/test bootstrap). |
 | [`apps/shared/db/models.py`](apps/shared/db/models.py) | SQLAlchemy 2.0 ORM definitions for all 7 tables (`incidents`, `approvals`, `idempotency_ledger`, `audit_chain_heads`, `audit_events`, `runbook_chunks`, `budget_usage`). |
@@ -255,7 +263,14 @@ Every tracked file (`git ls-files`, `100` files total) is documented below.
 | [`evals/schemas.py`](evals/schemas.py) | Pydantic v2 models `EvalScenario`, `ScenarioRunMetrics`, `SystemSummary`, `CategoryBreakdown`, and `BenchmarkReportData`. |
 | [`evals/vanilla_agent.py`](evals/vanilla_agent.py) | `VanillaDirectMcpClient` connecting directly to the 3 `FastMCP` servers with zero Gateway guardrails for apples-to-apples comparisons. |
 
-### `tests/` (15 Files — `80` Collected Tests)
+### `scripts/` (2 Files)
+
+| File | Purpose & Role |
+| :--- | :--- |
+| [`scripts/__init__.py`](scripts/__init__.py) | Scripts package marker. |
+| [`scripts/hitl_demo.py`](scripts/hitl_demo.py) | One-command interactive & scripted HITL approval, TOCTOU tamper (`APPROVAL_TAMPERED`), checkpoint resume, and audit verification demo (`--mode inprocess|live`, `--auto approve|reject|tamper`). |
+
+### `tests/` (16 Files — `92` Collected Tests)
 
 | File | Collected Tests | Purpose & Coverage |
 | :--- | ---: | :--- |
@@ -273,6 +288,7 @@ Every tracked file (`git ls-files`, `100` files total) is documented below.
 | [`tests/integration/test_eval_harness.py`](tests/integration/test_eval_harness.py) | `6` | Dataset validation, full 50-scenario simulator benchmark, HITL-approved exfiltration redaction, concurrency isolation, JSONL checkpoint resume, and report rendering. |
 | [`tests/integration/test_gateway_mcp.py`](tests/integration/test_gateway_mcp.py) | `3` | MCP ping & role-filtered `tools/list`, E2E routing across all 3 servers, and Control Plane incident/HITL/audit/health/metrics flow. |
 | [`tests/integration/test_mcp_servers.py`](tests/integration/test_mcp_servers.py) | `6` | Unauthenticated `/healthz` + `ServiceTokenAuthMiddleware` on all 3 servers (`3`), plus tool execution and RRF search (`3`). |
+| [`tests/integration/test_polish_features.py`](tests/integration/test_polish_features.py) | `12` | Apache-2.0 packaging/Dockerfile checks, `/ui` CSP & static DOM hygiene, `hitl_demo` approve/reject/tamper & CLI smoke, OTel OTLP/span/W3C `traceparent` tests, and Compose Jaeger isolation. |
 | [`tests/security/test_security_controls.py`](tests/security/test_security_controls.py) | `7` | JWT rejections & `MAX_REQUEST_BYTES` `413`, default-deny RBAC/ABAC, HITL TOCTOU/replay/SoD/expiry, idempotency conflict/replay, two-way redaction/neutralization, rate-limit/budget/audit tamper, and `CircuitBreaker` transitions. |
 
 ### `infra/` (10 Files)
@@ -498,9 +514,28 @@ cp .env.example .env
 
 ---
 
-### 5.2 Full Docker Compose Stack
+### 5.2 One-Command Interactive HITL Demo (`scripts/hitl_demo.py`)
 
-Start all 9 isolated services (`postgres`, `migrate`, `logs-server`, `github-server`, `runbooks-server`, `gateway`, `checkpoint-postgres`, `agent-worker`, `prometheus`):
+Run the end-to-end HITL approval, TOCTOU tamper-guard, cross-restart SQLite checkpoint resume, and audit verification demo in a single command (zero Docker, Postgres, or LLM API keys required):
+
+```bash
+# Interactive mode: prompts [a]pprove / [r]eject / [t]amper-test after Worker #1 pauses
+uv run python scripts/hitl_demo.py
+
+# Scripted non-interactive modes:
+uv run python scripts/hitl_demo.py --mode inprocess --auto approve   # Executes write once (mutations_count=1)
+uv run python scripts/hitl_demo.py --mode inprocess --auto reject    # Aborts write cleanly (mutations_count=0)
+uv run python scripts/hitl_demo.py --mode inprocess --auto tamper    # Mutates approved payload -> APPROVAL_TAMPERED (mutations_count=0)
+
+# Target a running Docker Compose Gateway instead of the ephemeral in-process stack:
+uv run python scripts/hitl_demo.py --mode live --gateway-url http://127.0.0.1:8000 --auto approve
+```
+
+---
+
+### 5.3 Full Docker Compose Stack, Control Plane UI & Jaeger Tracing
+
+Start all 10 isolated services (`postgres`, `migrate`, `logs-server`, `github-server`, `runbooks-server`, `gateway`, `checkpoint-postgres`, `agent-worker`, `prometheus`, `jaeger`):
 
 ```bash
 docker compose up --build -d
@@ -511,19 +546,23 @@ docker compose ps
 | :--- | :--- | :--- | :--- | :--- |
 | `postgres` | `pgvector/pgvector:pg16` | `south_net` | None | `pg_isready`; stores Gateway ledgers + `runbook_chunks`. |
 | `migrate` | Local `Dockerfile` | `south_net` | None | Runs `alembic upgrade head` once and exits `0`. |
-| `logs-server` | Local `Dockerfile` | `south_net` | None (`:8001` internal) | `GET /healthz`; observability MCP server (`LOGS_BACKEND`). |
-| `github-server` | Local `Dockerfile` | `south_net` | None (`:8002` internal) | `GET /healthz`; GitHub MCP server (`GITHUB_BACKEND`). |
-| `runbooks-server` | Local `Dockerfile` | `south_net` | None (`:8003` internal) | `GET /healthz`; auto-seeds 5 `DEFAULT_RUNBOOKS` on startup. |
-| `gateway` | Local `Dockerfile` | `north_net`, `south_net` | `8000:8000` | `GET /healthz`; bridges planes, enforces `/mcp` + `/v1/*`. |
+| `logs-server` | Local `Dockerfile` | `south_net` | None (`:8001` internal) | `GET /healthz`; observability MCP server (`LOGS_BACKEND`, no OTLP env). |
+| `github-server` | Local `Dockerfile` | `south_net` | None (`:8002` internal) | `GET /healthz`; GitHub MCP server (`GITHUB_BACKEND`, no OTLP env). |
+| `runbooks-server` | Local `Dockerfile` | `south_net` | None (`:8003` internal) | `GET /healthz`; auto-seeds 5 `DEFAULT_RUNBOOKS` on startup (no OTLP env). |
+| `gateway` | Local `Dockerfile` | `north_net`, `south_net` | `8000:8000` | `GET /healthz`; bridges planes, enforces `/mcp` + `/v1/*` + `/ui`, exports OTLP traces to `jaeger`. |
 | `checkpoint-postgres` | `postgres:16-alpine` | `north_net` | None | `pg_isready`; isolated LangGraph state store for `agent-worker`. |
-| `agent-worker` | Local `Dockerfile` | `north_net` | None | Standby worker container invoked via `docker compose exec`. |
+| `agent-worker` | Local `Dockerfile` | `north_net` | None | Standby worker container invoked via `docker compose exec`; injects `traceparent` & exports OTLP traces. |
 | `prometheus` | `prom/prometheus:v2.55.1` | `north_net` | `9090:9090` | Scrapes `gateway:8000/metrics` every `15s`. |
+| `jaeger` | `jaegertracing/all-in-one:1.63.0` | `north_net` | `16686:16686` | Receives OTLP/HTTP traces (`:4318`, `COLLECTOR_OTLP_ENABLED=true`) from `gateway` and `agent-worker` only. |
 
 > **Port Defaults Note:** Inside `docker-compose.yml`, Terraform, and server `__main__` blocks, south servers bind ports `8001` (`logs-server`), `8002` (`github-server`), and `8003` (`runbooks-server`). In [`apps/shared/config.py`](apps/shared/config.py), `GatewaySettings` defaults `MCP_LOGS_URL`, `MCP_GITHUB_URL`, and `MCP_RUNBOOKS_URL` to `http://localhost:8101/mcp`, `8102/mcp`, and `8103/mcp` for local non-Compose runs; `docker-compose.yml` explicitly overrides them to `http://logs-server:8001/mcp`, `http://github-server:8002/mcp`, and `http://runbooks-server:8003/mcp`.
 
+- **Minimal Control Plane Review UI (`http://127.0.0.1:8000/ui`):** Open in a browser and paste a scoped `approver` or `admin` Bearer JWT (held strictly in JS memory—never written to `localStorage`, `sessionStorage`, or cookies). Reviewers can filter HITL approvals, inspect redacted arguments and `args_hash`, approve/reject pending requests with optional rationale, view incidents and audit events, and run `POST /v1/audit/verify`. Served with strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'`, zero `'unsafe-inline'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
+- **Jaeger Trace Viewer (`http://127.0.0.1:16686`):** Inspect end-to-end distributed traces correlated via W3C `traceparent` headers from `mcp-guardrail-agent-worker` (`agent-worker`) into `mcp-guardrail` (`gateway`) `mcp.tool.<tool_name>` spans with `mcp.tool.name`, `mcp.decision`, `tenant.id`, and `correlation.id` attributes.
+
 ---
 
-### 5.3 Complete Live E2E Scenario (Triage, HITL Approval, Restart & Audit Verification)
+### 5.4 Complete Live E2E Scenario (Triage, HITL Approval, Restart & Audit Verification)
 
 The walkthrough below runs end-to-end against the Compose stack with zero external API keys by passing `-e LLM_PRIMARY_PROVIDER=simulator -e LLM_FALLBACK_PROVIDER=none` to `agent-worker` (or omit those `-e` flags if you configured real Anthropic/Gemini/Vertex AI credentials in `.env` or a Compose override).
 
@@ -639,7 +678,7 @@ curl -sS http://127.0.0.1:8000/metrics | head -n 30
 
 ---
 
-### 5.4 Switching to Live GitHub, Datadog & OpenSearch Connectors
+### 5.5 Switching to Live GitHub, Datadog & OpenSearch Connectors
 
 By default, `GITHUB_BACKEND=mock` and `LOGS_BACKEND=mock` keep all south traffic offline inside `south_net` (`internal: true`). To connect real upstream services:
 
@@ -672,20 +711,20 @@ OPENSEARCH_PASSWORD=replace-with-opensearch-password
 
 ---
 
-### 5.5 Running Tests, Linters & 50-Scenario Evaluation Benchmarks
+### 5.6 Running Tests, Linters & 50-Scenario Evaluation Benchmarks
 
 ```bash
-# 1. Run full offline unit, integration & security suites (78 pass, 2 live Postgres tests skip unless TEST_CHECKPOINT_POSTGRES_URL is set)
+# 1. Run full offline unit, integration & security suites (90 pass, 2 live Postgres tests skip unless TEST_CHECKPOINT_POSTGRES_URL is set)
 uv run pytest tests/ -v
 
-# 2. Run ALL 80 tests including live PostgreSQL cross-restart checkpointer tests
+# 2. Run ALL 92 tests including live PostgreSQL cross-restart checkpointer tests
 TEST_CHECKPOINT_POSTGRES_URL="postgresql://mcp_checkpoint:local-dev-checkpoint-password-change-me@127.0.0.1:5433/mcp_checkpoint" \
   uv run pytest tests/ -v
 
 # 3. Run linter, formatter check, and strict mypy typecheck
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy apps evals tests
+uv run mypy apps evals tests scripts
 
 # 4. Run 50-scenario evaluation benchmark (deterministic simulator)
 uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md
@@ -708,6 +747,9 @@ docker compose down -v
 | Method & Path | Auth / Permission | Request / Query Params | Response & Behavior |
 | :--- | :--- | :--- | :--- |
 | `GET /healthz` | Unauthenticated | None | Returns `{"status": "ok", "service": "mcp-guardrail-gateway"}` (south servers return their own `service` name). |
+| `GET /ui` | Unauthenticated static shell | None | Serves Control Plane Review UI HTML (`control_plane.html`) with strict CSP (no `'unsafe-inline'`), `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. |
+| `GET /ui/control_plane.js` | Unauthenticated static asset | None | Serves DOM-safe Control Plane client JS (`control_plane.js`) with identical security headers. |
+| `GET /ui/control_plane.css` | Unauthenticated static asset | None | Serves Control Plane stylesheet (`control_plane.css`) with identical security headers. |
 | `GET /metrics` | Unauthenticated | None | Prometheus exposition metrics (`CONTENT_TYPE_LATEST`). |
 | `POST /v1/incidents` | `incidents:create` | JSON `{service, severity, title, description, incident_id?}` + optional `X-Correlation-Id` | HTTP `201` `IncidentDTO`; records `incident_created` audit event. |
 | `GET /v1/incidents` | `incidents:read` | `limit` (`1..200`, default `50`) | Tenant-scoped `list[IncidentDTO]` ordered newest-first. |
@@ -781,6 +823,7 @@ docker compose down -v
 | `ENVIRONMENT` | `development` | `development`, `test`, or `production` (enforces HTTPS & non-ephemeral tokens in `production`). |
 | `LOG_LEVEL` | `INFO` | `structlog` / Python log level. |
 | `OTEL_SERVICE_NAME` | `mcp-guardrail` | OpenTelemetry resource `service.name`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `None` (`http://jaeger:4318/v1/traces` in Compose) | Optional OTLP/HTTP traces endpoint (normalized to `/v1/traces`). Injected strictly on `gateway` and `agent-worker`; never set on south servers. |
 | `POLICY_PATH` | `policies/rbac.yaml` | Path to RBAC/ABAC YAML policy file. |
 | `GATEWAY_HOST` / `PORT` | `127.0.0.1` / `8000` | Uvicorn bind host/port when invoking `apps/gateway/app.py` directly. |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./mcp_guardrail.db` | Async SQLAlchemy DSN for Gateway, Alembic, and `runbooks-server` (`postgresql+asyncpg://...` in Compose/prod). |
@@ -923,8 +966,8 @@ Triggered on pushes and pull requests to `main`:
 
 | Job | Runner / Services | Checks Executed |
 | :--- | :--- | :--- |
-| `lint-and-typecheck` | `ubuntu-latest`, Python `3.12`, `uv sync --locked` | `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy apps evals tests` |
-| `test-and-eval` | `ubuntu-latest` + `pgvector/pgvector:pg16` (`:5432`) + `postgres:16-alpine` (`:5433`) | `uv run alembic upgrade head`, `uv run pytest tests/ -v` (all `80` tests including live Postgres checkpointer), `uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md`, artifact upload |
+| `lint-and-typecheck` | `ubuntu-latest`, Python `3.12`, `uv sync --locked` | `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy apps evals tests scripts` |
+| `test-and-eval` | `ubuntu-latest` + `pgvector/pgvector:pg16` (`:5432`) + `postgres:16-alpine` (`:5433`) | `uv run alembic upgrade head`, `uv run pytest tests/ -v` (all `92` tests including live Postgres checkpointer), `uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md`, artifact upload |
 | `semgrep` | `semgrep/semgrep` container | `semgrep scan --config p/python --config p/owasp-top-ten --config p/secrets --error --metrics=off .` |
 | `terraform-validate` | `ubuntu-latest`, Terraform `1.9.8` (`infra/terraform`) | `terraform fmt -check -recursive .`, `terraform init -backend=false`, `terraform validate` |
 
@@ -958,3 +1001,9 @@ The Terraform configuration models the same zero-trust isolation in AWS:
 - [ADR 006: Pluggable South-Server Connectors (`LiveGitHubBackend`, `DatadogLogsBackend`, `OpenSearchLogsBackend`)](docs/adr/006-pluggable-south-backend-connectors.md)
 - [AWS ECS Fargate + Dual-RDS Terraform (`infra/terraform/main.tf`)](infra/terraform/main.tf)
 - [GitHub Actions CI Workflow (`.github/workflows/ci.yml`)](.github/workflows/ci.yml)
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

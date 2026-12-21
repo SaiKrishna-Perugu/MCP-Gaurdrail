@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from opentelemetry import context as otel_context
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.middleware import Middleware
@@ -16,7 +17,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from apps.shared.telemetry import get_logger
+from apps.shared.telemetry import extract_trace_context, get_logger
 
 logger = get_logger(__name__)
 
@@ -111,17 +112,23 @@ class ServiceTokenAuthMiddleware:
             await response(scope, receive, send)
             return
 
-        # Normalize exact /mcp to /mcp/ so Starlette Mount dispatches without a 307 redirect.
-        if path == "/mcp":
-            forwarded_scope: Scope = {
-                **scope,
-                "path": "/mcp/",
-                "raw_path": b"/mcp/",
-            }
-            await self.app(forwarded_scope, receive, send)
-            return
+        headers = Headers(scope=scope)
+        otel_ctx = extract_trace_context({k.lower(): v for k, v in headers.items()})
+        otel_token = otel_context.attach(otel_ctx)
+        try:
+            # Normalize exact /mcp to /mcp/ so Starlette Mount dispatches without a 307 redirect.
+            if path == "/mcp":
+                forwarded_scope: Scope = {
+                    **scope,
+                    "path": "/mcp/",
+                    "raw_path": b"/mcp/",
+                }
+                await self.app(forwarded_scope, receive, send)
+                return
 
-        await self.app(scope, receive, send)
+            await self.app(scope, receive, send)
+        finally:
+            otel_context.detach(otel_token)
 
 
 def build_tool_server_app(

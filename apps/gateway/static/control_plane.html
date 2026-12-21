@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP-Guardrail Control Plane</title>
+  <link rel="stylesheet" href="/ui/control_plane.css">
+  <script src="/ui/control_plane.js" defer></script>
+</head>
+<body>
+  <header class="top-header">
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-badge">MCP-GUARDRAIL</span>
+        <h1>Control Plane Review Console</h1>
+      </div>
+      <p class="subtitle">Zero-trust HITL approvals, incident tracking, and hash-chained audit verification</p>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="panel auth-bar" aria-label="Session Authentication">
+      <div class="auth-controls">
+        <label for="jwt-input" class="auth-label">Session Bearer JWT</label>
+        <input
+          id="jwt-input"
+          class="input mono"
+          type="password"
+          autocomplete="off"
+          placeholder="Paste scoped Bearer JWT (kept in memory only)"
+        >
+        <button id="set-token-btn" class="btn btn-primary" type="button">Set Token</button>
+        <button id="clear-token-btn" class="btn btn-secondary" type="button">Clear</button>
+        <span id="auth-status-pill" class="pill pill-muted">Unauthenticated</span>
+      </div>
+    </section>
+
+    <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+    <section class="panel" aria-labelledby="approvals-heading">
+      <div class="panel-header">
+        <h2 id="approvals-heading">HITL Approvals</h2>
+        <div class="panel-actions">
+          <label for="approval-status-filter" class="sr-only">Filter approvals by status</label>
+          <select id="approval-status-filter" class="select">
+            <option value="all">all</option>
+            <option value="pending" selected>pending</option>
+            <option value="approved">approved</option>
+            <option value="rejected">rejected</option>
+            <option value="consumed">consumed</option>
+            <option value="expired">expired</option>
+          </select>
+          <button id="refresh-approvals-btn" class="btn btn-secondary" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="approvals-list" class="card-grid">
+        <p class="empty-state">Set a Bearer JWT to load approvals.</p>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="incidents-heading">
+      <div class="panel-header">
+        <h2 id="incidents-heading">Incidents</h2>
+        <div class="panel-actions">
+          <button id="refresh-incidents-btn" class="btn btn-secondary" type="button">Refresh</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Service</th>
+              <th>Severity</th>
+              <th>Status</th>
+              <th>Title</th>
+              <th>Created By</th>
+              <th>Updated At</th>
+            </tr>
+          </thead>
+          <tbody id="incidents-tbody">
+            <tr>
+              <td colspan="7" class="empty-cell">Set a Bearer JWT to load incidents.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="audit-heading">
+      <div class="panel-header">
+        <h2 id="audit-heading">Audit Log &amp; Chain Verification</h2>
+        <div class="panel-actions">
+          <button id="refresh-audit-btn" class="btn btn-secondary" type="button">Refresh</button>
+          <button id="verify-audit-btn" class="btn btn-primary" type="button">Verify Audit Chain</button>
+        </div>
+      </div>
+      <div id="audit-verify-badge" class="verify-badge hidden" aria-live="polite"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>Event Type</th>
+              <th>Actor</th>
+              <th>Tool</th>
+              <th>Decision</th>
+              <th>Args Hash</th>
+              <th>Event Hash</th>
+              <th>Created At</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody">
+            <tr>
+              <td colspan="8" class="empty-cell">Set a Bearer JWT to load audit events.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -9,7 +9,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock LICENSE ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 
@@ -40,6 +40,7 @@ COPY --from=builder --chown=mcpuser:mcpuser /app/policies /app/policies
 COPY --from=builder --chown=mcpuser:mcpuser /app/evals /app/evals
 COPY --from=builder --chown=mcpuser:mcpuser /app/alembic.ini /app/alembic.ini
 COPY --from=builder --chown=mcpuser:mcpuser /app/pyproject.toml /app/pyproject.toml
+COPY --from=builder --chown=mcpuser:mcpuser /app/LICENSE /app/LICENSE
 
 USER mcpuser
 

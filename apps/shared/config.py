@@ -18,6 +18,7 @@ class GatewaySettings(BaseSettings):
     ENVIRONMENT: str = "development"
     LOG_LEVEL: str = "INFO"
     OTEL_SERVICE_NAME: str = "mcp-guardrail"
+    OTEL_EXPORTER_OTLP_ENDPOINT: str | None = None
 
     DATABASE_URL: str = "sqlite+aiosqlite:///./mcp_guardrail.db"
 

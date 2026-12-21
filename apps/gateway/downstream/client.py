@@ -16,6 +16,7 @@ from apps.gateway.metrics import GatewayMetrics
 from apps.mcp_servers.auth_middleware import SERVICE_TOKEN_HEADER
 from apps.shared.canonical import compute_schema_hash
 from apps.shared.contracts import ErrorCode, GuardrailError
+from apps.shared.telemetry import inject_trace_headers
 
 
 def _make_asgi_client_factory(asgi_app: Any) -> Any:
@@ -96,9 +97,11 @@ class DownstreamClientManager:
         return self._breakers.get(server_name)
 
     def _client_kwargs(self, cfg: DownstreamServerConfig) -> dict[str, Any]:
+        headers: dict[str, str] = {SERVICE_TOKEN_HEADER: cfg.service_token}
+        inject_trace_headers(headers)
         kwargs: dict[str, Any] = {
             "url": cfg.url,
-            "headers": {SERVICE_TOKEN_HEADER: cfg.service_token},
+            "headers": headers,
             "timeout": cfg.timeout_seconds,
         }
         if cfg.asgi_app is not None:

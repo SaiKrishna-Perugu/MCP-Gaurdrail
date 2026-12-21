@@ -3,6 +3,7 @@
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Header, Query, Request, Response
@@ -21,6 +22,34 @@ from apps.shared.contracts import (
 )
 from apps.shared.db.models import Approval, AuditEvent, Incident
 from apps.shared.db.repositories import ApprovalRepo, AuditRepo, IncidentRepo
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_ALLOWED_STATIC_FILES: dict[str, tuple[str, str]] = {
+    "/ui": ("control_plane.html", "text/html; charset=utf-8"),
+    "/ui/control_plane.js": ("control_plane.js", "application/javascript; charset=utf-8"),
+    "/ui/control_plane.css": ("control_plane.css", "text/css; charset=utf-8"),
+}
+_UI_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def _load_static_assets() -> dict[str, tuple[bytes, str]]:
+    loaded: dict[str, tuple[bytes, str]] = {}
+    for route_path, (filename, media_type) in _ALLOWED_STATIC_FILES.items():
+        asset_path = _STATIC_DIR / filename
+        loaded[route_path] = (asset_path.read_bytes(), media_type)
+    return loaded
+
+
+_PRELOADED_STATIC_ASSETS: dict[str, tuple[bytes, str]] = _load_static_assets()
 
 
 class CreateIncidentRequest(BaseModel):
@@ -136,6 +165,21 @@ def build_control_router(
     @router.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "mcp-guardrail-gateway"}
+
+    @router.get("/ui", include_in_schema=False)
+    async def control_plane_ui() -> Response:
+        content, media_type = _PRELOADED_STATIC_ASSETS["/ui"]
+        return Response(content=content, media_type=media_type, headers=_UI_SECURITY_HEADERS)
+
+    @router.get("/ui/control_plane.js", include_in_schema=False)
+    async def control_plane_js() -> Response:
+        content, media_type = _PRELOADED_STATIC_ASSETS["/ui/control_plane.js"]
+        return Response(content=content, media_type=media_type, headers=_UI_SECURITY_HEADERS)
+
+    @router.get("/ui/control_plane.css", include_in_schema=False)
+    async def control_plane_css() -> Response:
+        content, media_type = _PRELOADED_STATIC_ASSETS["/ui/control_plane.css"]
+        return Response(content=content, media_type=media_type, headers=_UI_SECURITY_HEADERS)
 
     @router.get("/metrics")
     async def prometheus_metrics() -> Response:

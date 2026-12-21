@@ -1,18 +1,23 @@
 """Structured JSON logging and OpenTelemetry GenAI/MCP tracing helpers."""
 
 import logging
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
+from urllib.parse import urlparse
 
 import structlog
-from opentelemetry import trace
+from opentelemetry import propagate, trace
+from opentelemetry.context import Context
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.trace import Tracer
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace import Status, StatusCode, Tracer
 
 correlation_id_var: ContextVar[str] = ContextVar("correlation_id", default="")
+_configured_provider: TracerProvider | None = None
 
 GEN_AI_SYSTEM = "gen_ai.system"
 GEN_AI_REQUEST_MODEL = "gen_ai.request.model"
@@ -54,11 +59,72 @@ def configure_logging(log_level: str = "INFO") -> None:
     )
 
 
-def configure_tracing(service_name: str = "mcp-guardrail") -> TracerProvider:
-    """Configure global OpenTelemetry TracerProvider with service resource."""
+def _normalize_otlp_traces_endpoint(endpoint: str) -> str:
+    """Validate and normalize an OTLP/HTTP traces endpoint URL."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in endpoint):
+        raise ValueError("OTLP endpoint must not contain control characters")
+    cleaned = endpoint.strip()
+    if not cleaned:
+        raise ValueError("OTLP endpoint must not be empty")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("OTLP endpoint must not contain whitespace")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"OTLP endpoint must use 'http' or 'https' scheme, got {parsed.scheme!r}")
+    if not parsed.hostname:
+        raise ValueError("OTLP endpoint must include a valid hostname")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("OTLP endpoint must not contain embedded credentials or userinfo")
+
+    normalized = cleaned.rstrip("/")
+    if not normalized.endswith("/v1/traces"):
+        normalized = f"{normalized}/v1/traces"
+    return normalized
+
+
+def configure_tracing(
+    service_name: str = "mcp-guardrail",
+    otlp_endpoint: str | None = None,
+    *,
+    set_global: bool = True,
+) -> TracerProvider:
+    """Configure OpenTelemetry TracerProvider with optional OTLP/HTTP trace export."""
+    global _configured_provider
     provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
-    trace.set_tracer_provider(provider)
+    cleaned_endpoint = otlp_endpoint.strip() if otlp_endpoint else ""
+    if cleaned_endpoint:
+        exporter = OTLPSpanExporter(endpoint=_normalize_otlp_traces_endpoint(cleaned_endpoint))
+        provider.add_span_processor(BatchSpanProcessor(exporter))
+    if set_global and not isinstance(trace.get_tracer_provider(), TracerProvider):
+        trace.set_tracer_provider(provider)
+    if cleaned_endpoint or set_global:
+        _configured_provider = provider
     return provider
+
+
+def shutdown_tracing() -> None:
+    """Flush and shut down the configured TracerProvider if one was registered."""
+    global _configured_provider
+    provider = _configured_provider
+    _configured_provider = None
+    if provider is None:
+        return
+    try:
+        provider.force_flush()
+    finally:
+        provider.shutdown()
+
+
+def inject_trace_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Inject W3C tracecontext propagation headers into an outgoing header dict."""
+    propagate.inject(headers)
+    return headers
+
+
+def extract_trace_context(headers: Mapping[str, str]) -> Context:
+    """Extract W3C tracecontext from an incoming HTTP header mapping."""
+    return propagate.extract(headers)
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:
@@ -87,7 +153,12 @@ def trace_mcp_tool_call(
         cid = correlation_id_var.get()
         if cid:
             span.set_attribute("correlation.id", cid)
-        yield span
+        try:
+            yield span
+        except Exception as exc:
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            raise
 
 
 @contextmanager

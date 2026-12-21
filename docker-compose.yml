@@ -202,6 +202,7 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-mcp-guardrail}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318/v1/traces}
       GATEWAY_HOST: "0.0.0.0"
       PORT: "8000"
       POLICY_PATH: ${POLICY_PATH:-policies/rbac.yaml}
@@ -278,6 +279,8 @@ services:
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_SERVICE_NAME: mcp-guardrail-agent-worker
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318/v1/traces}
       GATEWAY_URL: http://gateway:8000
       CHECKPOINT_BACKEND: ${CHECKPOINT_BACKEND:-postgres}
       CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL:-postgresql://${CHECKPOINT_POSTGRES_USER:-mcp_checkpoint}:${CHECKPOINT_POSTGRES_PASSWORD:-local-dev-checkpoint-password-change-me}@checkpoint-postgres:5432/${CHECKPOINT_POSTGRES_DB:-mcp_checkpoint}}
@@ -315,3 +318,13 @@ services:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--web.enable-lifecycle"
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.63.0
+    restart: unless-stopped
+    networks:
+      - north_net
+    ports:
+      - "16686:16686"
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"

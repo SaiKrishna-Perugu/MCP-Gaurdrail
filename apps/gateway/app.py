@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from opentelemetry import context as otel_context
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -38,7 +39,12 @@ from apps.shared.db.engine import (
     create_session_factory,
     init_db_schema,
 )
-from apps.shared.telemetry import correlation_id_var
+from apps.shared.telemetry import (
+    configure_tracing,
+    correlation_id_var,
+    extract_trace_context,
+    shutdown_tracing,
+)
 
 
 def _default_downstream_configs(settings: GatewaySettings) -> list[DownstreamServerConfig]:
@@ -225,9 +231,12 @@ class _McpGuardMiddleware:
 
         ctx_token = request_context_var.set(ctx)
         cid_token = correlation_id_var.set(correlation_id)
+        otel_ctx = extract_trace_context({k.lower(): v for k, v in headers.items()})
+        otel_token = otel_context.attach(otel_ctx)
         try:
             await self._session_manager.handle_request(scope, replay_receive, send)
         finally:
+            otel_context.detach(otel_token)
             correlation_id_var.reset(cid_token)
             request_context_var.reset(ctx_token)
 
@@ -295,15 +304,25 @@ def create_gateway_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if owned_engine is not None and owned_engine.dialect.name == "sqlite":
-            await init_db_schema(owned_engine)
-        await downstream.discover_tools()
-        async with session_manager.run():
-            try:
+        tracing_enabled = bool(
+            cfg.OTEL_EXPORTER_OTLP_ENDPOINT and cfg.OTEL_EXPORTER_OTLP_ENDPOINT.strip()
+        )
+        if tracing_enabled:
+            configure_tracing(
+                service_name=cfg.OTEL_SERVICE_NAME,
+                otlp_endpoint=cfg.OTEL_EXPORTER_OTLP_ENDPOINT,
+            )
+        try:
+            if owned_engine is not None and owned_engine.dialect.name == "sqlite":
+                await init_db_schema(owned_engine)
+            await downstream.discover_tools()
+            async with session_manager.run():
                 yield
-            finally:
-                if owned_engine is not None:
-                    await owned_engine.dispose()
+        finally:
+            if owned_engine is not None:
+                await owned_engine.dispose()
+            if tracing_enabled:
+                shutdown_tracing()
 
     app = FastAPI(
         title="MCP Guardrail Gateway",

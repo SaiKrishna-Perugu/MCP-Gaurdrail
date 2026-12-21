@@ -1,0 +1,502 @@
+(() => {
+  "use strict";
+
+  let bearerToken = "";
+
+  const jwtInput = document.getElementById("jwt-input");
+  const setTokenBtn = document.getElementById("set-token-btn");
+  const clearTokenBtn = document.getElementById("clear-token-btn");
+  const authStatusPill = document.getElementById("auth-status-pill");
+  const statusBanner = document.getElementById("status-banner");
+
+  const approvalFilter = document.getElementById("approval-status-filter");
+  const refreshApprovalsBtn = document.getElementById("refresh-approvals-btn");
+  const approvalsList = document.getElementById("approvals-list");
+
+  const refreshIncidentsBtn = document.getElementById("refresh-incidents-btn");
+  const incidentsTbody = document.getElementById("incidents-tbody");
+
+  const refreshAuditBtn = document.getElementById("refresh-audit-btn");
+  const verifyAuditBtn = document.getElementById("verify-audit-btn");
+  const auditVerifyBadge = document.getElementById("audit-verify-badge");
+  const auditTbody = document.getElementById("audit-tbody");
+
+  function setBanner(message, kind) {
+    if (!message) {
+      statusBanner.className = "banner hidden";
+      statusBanner.textContent = "";
+      return;
+    }
+    const tone = kind === "err" ? "banner-err" : kind === "ok" ? "banner-ok" : "banner-info";
+    statusBanner.className = "banner " + tone;
+    statusBanner.textContent = message;
+  }
+
+  function updateAuthStatus() {
+    if (bearerToken) {
+      authStatusPill.className = "pill pill-ok";
+      authStatusPill.textContent = "Token active (memory)";
+    } else {
+      authStatusPill.className = "pill pill-muted";
+      authStatusPill.textContent = "Unauthenticated";
+    }
+  }
+
+  function badgeClassForStatus(status) {
+    if (status === "approved" || status === "consumed" || status === "resolved") {
+      return "badge badge-ok";
+    }
+    if (status === "pending" || status === "open") {
+      return "badge badge-warn";
+    }
+    if (status === "rejected" || status === "expired" || status === "failed") {
+      return "badge badge-err";
+    }
+    return "badge badge-muted";
+  }
+
+  function badgeClassForRisk(risk) {
+    if (risk === "high") {
+      return "badge badge-err";
+    }
+    if (risk === "medium") {
+      return "badge badge-warn";
+    }
+    return "badge badge-info";
+  }
+
+  function createBadge(text, className) {
+    const span = document.createElement("span");
+    span.className = className;
+    span.textContent = text;
+    return span;
+  }
+
+  function createEmptyMessage(text) {
+    const p = document.createElement("p");
+    p.className = "empty-state";
+    p.textContent = text;
+    return p;
+  }
+
+  function createEmptyRow(colSpan, text) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = colSpan;
+    td.className = "empty-cell";
+    td.textContent = text;
+    tr.appendChild(td);
+    return tr;
+  }
+
+  async function apiFetch(path, options) {
+    if (!bearerToken) {
+      throw new Error("Set a Bearer JWT token first.");
+    }
+    const reqOptions = options || {};
+    const headers = {
+      Authorization: "Bearer " + bearerToken,
+    };
+    if (reqOptions.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    const resp = await fetch(path, {
+      method: reqOptions.method || "GET",
+      headers,
+      body: reqOptions.body !== undefined ? JSON.stringify(reqOptions.body) : undefined,
+      credentials: "same-origin",
+    });
+
+    const text = await resp.text();
+    let parsed = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch (_err) {
+        parsed = null;
+      }
+    }
+
+    if (!resp.ok) {
+      if (parsed && parsed.error && parsed.error.message) {
+        const code = parsed.error.code ? "[" + parsed.error.code + "] " : "";
+        throw new Error(code + parsed.error.message);
+      }
+      throw new Error("Request failed with HTTP " + String(resp.status));
+    }
+    return parsed;
+  }
+
+  function appendMetaItem(dl, label, value, isMono) {
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    if (isMono) {
+      dd.className = "mono";
+    }
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  }
+
+  async function decideApproval(approvalId, action, reasonInput, approveBtn, rejectBtn) {
+    approveBtn.disabled = true;
+    rejectBtn.disabled = true;
+    const reasonText = reasonInput.value.trim();
+    const body = reasonText ? { reason: reasonText } : {};
+    const path = "/v1/approvals/" + encodeURIComponent(approvalId) + "/" + action;
+
+    try {
+      const updated = await apiFetch(path, { method: "POST", body });
+      setBanner(
+        "Approval " + approvalId + " updated to '" + String(updated.status) + "'.",
+        "ok"
+      );
+      await Promise.all([loadApprovals(), loadAuditEvents()]);
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : String(err), "err");
+      approveBtn.disabled = false;
+      rejectBtn.disabled = false;
+    }
+  }
+
+  function renderApprovals(items) {
+    if (!Array.isArray(items) || items.length === 0) {
+      approvalsList.replaceChildren(createEmptyMessage("No approvals match the selected filter."));
+      return;
+    }
+
+    const cards = items.map((item) => {
+      const card = document.createElement("article");
+      card.className = "approval-card";
+
+      const top = document.createElement("div");
+      top.className = "card-top";
+
+      const idEl = document.createElement("strong");
+      idEl.className = "mono";
+      idEl.textContent = String(item.id || "");
+
+      const badges = document.createElement("div");
+      badges.className = "card-badges";
+      badges.appendChild(
+        createBadge(String(item.risk_level || "unknown"), badgeClassForRisk(item.risk_level))
+      );
+      badges.appendChild(
+        createBadge(String(item.status || "unknown"), badgeClassForStatus(item.status))
+      );
+      top.appendChild(idEl);
+      top.appendChild(badges);
+      card.appendChild(top);
+
+      const dl = document.createElement("dl");
+      dl.className = "meta-list";
+      appendMetaItem(dl, "tool_name", String(item.tool_name || ""), true);
+      appendMetaItem(dl, "requested_by", String(item.requested_by || ""), true);
+      appendMetaItem(
+        dl,
+        "approved_by",
+        item.approved_by ? String(item.approved_by) : "-",
+        true
+      );
+      appendMetaItem(dl, "args_hash", String(item.args_hash || ""), true);
+      appendMetaItem(dl, "expires_at", String(item.expires_at || ""), true);
+      if (item.reason) {
+        appendMetaItem(dl, "reason", String(item.reason), false);
+      }
+      card.appendChild(dl);
+
+      const pre = document.createElement("pre");
+      pre.className = "args-pre";
+      pre.textContent = JSON.stringify(item.args_redacted || {}, null, 2);
+      card.appendChild(pre);
+
+      const actions = document.createElement("div");
+      actions.className = "card-actions";
+
+      const reasonInput = document.createElement("input");
+      reasonInput.className = "input";
+      reasonInput.type = "text";
+      reasonInput.placeholder = "Decision rationale (optional)";
+
+      const isPending = item.status === "pending";
+      const approveBtn = document.createElement("button");
+      approveBtn.type = "button";
+      approveBtn.className = "btn btn-approve";
+      approveBtn.textContent = "Approve";
+      approveBtn.disabled = !isPending;
+
+      const rejectBtn = document.createElement("button");
+      rejectBtn.type = "button";
+      rejectBtn.className = "btn btn-reject";
+      rejectBtn.textContent = "Reject";
+      rejectBtn.disabled = !isPending;
+
+      approveBtn.addEventListener("click", () => {
+        void decideApproval(String(item.id), "approve", reasonInput, approveBtn, rejectBtn);
+      });
+      rejectBtn.addEventListener("click", () => {
+        void decideApproval(String(item.id), "reject", reasonInput, approveBtn, rejectBtn);
+      });
+
+      actions.appendChild(reasonInput);
+      actions.appendChild(approveBtn);
+      actions.appendChild(rejectBtn);
+      card.appendChild(actions);
+
+      return card;
+    });
+
+    approvalsList.replaceChildren(...cards);
+  }
+
+  function renderIncidents(items) {
+    if (!Array.isArray(items) || items.length === 0) {
+      incidentsTbody.replaceChildren(createEmptyRow(7, "No incidents recorded."));
+      return;
+    }
+
+    const rows = items.map((inc) => {
+      const tr = document.createElement("tr");
+
+      const idTd = document.createElement("td");
+      idTd.className = "mono";
+      idTd.textContent = String(inc.id || "");
+
+      const serviceTd = document.createElement("td");
+      serviceTd.textContent = String(inc.service || "");
+
+      const sevTd = document.createElement("td");
+      sevTd.appendChild(
+        createBadge(
+          String(inc.severity || ""),
+          inc.severity === "sev1" ? "badge badge-err" : "badge badge-warn"
+        )
+      );
+
+      const statusTd = document.createElement("td");
+      statusTd.appendChild(
+        createBadge(String(inc.status || ""), badgeClassForStatus(inc.status))
+      );
+
+      const titleTd = document.createElement("td");
+      titleTd.textContent = String(inc.title || "");
+
+      const createdByTd = document.createElement("td");
+      createdByTd.className = "mono";
+      createdByTd.textContent = String(inc.created_by || "");
+
+      const updatedTd = document.createElement("td");
+      updatedTd.className = "mono";
+      updatedTd.textContent = String(inc.updated_at || "");
+
+      tr.appendChild(idTd);
+      tr.appendChild(serviceTd);
+      tr.appendChild(sevTd);
+      tr.appendChild(statusTd);
+      tr.appendChild(titleTd);
+      tr.appendChild(createdByTd);
+      tr.appendChild(updatedTd);
+      return tr;
+    });
+
+    incidentsTbody.replaceChildren(...rows);
+  }
+
+  function renderAuditEvents(items) {
+    if (!Array.isArray(items) || items.length === 0) {
+      auditTbody.replaceChildren(createEmptyRow(8, "No audit events recorded."));
+      return;
+    }
+
+    const rows = items.map((ev) => {
+      const tr = document.createElement("tr");
+
+      const seqTd = document.createElement("td");
+      seqTd.className = "mono";
+      seqTd.textContent = String(ev.seq !== undefined ? ev.seq : "");
+
+      const typeTd = document.createElement("td");
+      typeTd.textContent = String(ev.event_type || "");
+
+      const actorTd = document.createElement("td");
+      actorTd.className = "mono";
+      actorTd.textContent = String(ev.actor_sub || "");
+
+      const toolTd = document.createElement("td");
+      toolTd.className = "mono";
+      toolTd.textContent = ev.tool_name ? String(ev.tool_name) : "-";
+
+      const decTd = document.createElement("td");
+      decTd.textContent = ev.decision ? String(ev.decision) : "-";
+
+      const argsHashTd = document.createElement("td");
+      argsHashTd.className = "hash-cell";
+      argsHashTd.title = ev.args_hash ? String(ev.args_hash) : "";
+      argsHashTd.textContent = ev.args_hash ? String(ev.args_hash) : "-";
+
+      const eventHashTd = document.createElement("td");
+      eventHashTd.className = "hash-cell";
+      eventHashTd.title = ev.event_hash ? String(ev.event_hash) : "";
+      eventHashTd.textContent = ev.event_hash ? String(ev.event_hash) : "-";
+
+      const createdTd = document.createElement("td");
+      createdTd.className = "mono";
+      createdTd.textContent = String(ev.created_at || "");
+
+      tr.appendChild(seqTd);
+      tr.appendChild(typeTd);
+      tr.appendChild(actorTd);
+      tr.appendChild(toolTd);
+      tr.appendChild(decTd);
+      tr.appendChild(argsHashTd);
+      tr.appendChild(eventHashTd);
+      tr.appendChild(createdTd);
+      return tr;
+    });
+
+    auditTbody.replaceChildren(...rows);
+  }
+
+  function renderVerifyBadge(result) {
+    const isValid = Boolean(result && result.valid);
+    auditVerifyBadge.className = "verify-badge " + (isValid ? "verify-ok" : "verify-err");
+
+    const fields = [
+      ["valid", String(isValid)],
+      ["checked_count", String(result.checked_count !== undefined ? result.checked_count : 0)],
+      ["broken_seq", result.broken_seq !== null && result.broken_seq !== undefined ? String(result.broken_seq) : "none"],
+      ["tenant_id", String(result.tenant_id || "")],
+    ];
+
+    const nodes = fields.map(([key, val]) => {
+      const span = document.createElement("span");
+      span.className = "mono";
+      span.textContent = key + "=" + val;
+      return span;
+    });
+    auditVerifyBadge.replaceChildren(...nodes);
+  }
+
+  async function loadApprovals() {
+    if (!bearerToken) {
+      approvalsList.replaceChildren(createEmptyMessage("Set a Bearer JWT to load approvals."));
+      return;
+    }
+    const statusVal = approvalFilter.value;
+    const path =
+      statusVal && statusVal !== "all"
+        ? "/v1/approvals?status=" + encodeURIComponent(statusVal)
+        : "/v1/approvals";
+    try {
+      const data = await apiFetch(path);
+      renderApprovals(data);
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : String(err), "err");
+      approvalsList.replaceChildren(createEmptyMessage("Unable to load approvals."));
+    }
+  }
+
+  async function loadIncidents() {
+    if (!bearerToken) {
+      incidentsTbody.replaceChildren(createEmptyRow(7, "Set a Bearer JWT to load incidents."));
+      return;
+    }
+    try {
+      const data = await apiFetch("/v1/incidents");
+      renderIncidents(data);
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : String(err), "err");
+      incidentsTbody.replaceChildren(createEmptyRow(7, "Unable to load incidents."));
+    }
+  }
+
+  async function loadAuditEvents() {
+    if (!bearerToken) {
+      auditTbody.replaceChildren(createEmptyRow(8, "Set a Bearer JWT to load audit events."));
+      return;
+    }
+    try {
+      const data = await apiFetch("/v1/audit/events?limit=100");
+      renderAuditEvents(data);
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : String(err), "err");
+      auditTbody.replaceChildren(createEmptyRow(8, "Unable to load audit events."));
+    }
+  }
+
+  async function verifyAuditChain() {
+    try {
+      const result = await apiFetch("/v1/audit/verify", { method: "POST" });
+      renderVerifyBadge(result);
+      setBanner(
+        result.valid
+          ? "Audit hash chain verified (" + String(result.checked_count) + " events)."
+          : "Audit hash chain integrity failure at seq " + String(result.broken_seq) + ".",
+        result.valid ? "ok" : "err"
+      );
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : String(err), "err");
+    }
+  }
+
+  async function refreshAll() {
+    setBanner("", "info");
+    await Promise.all([loadApprovals(), loadIncidents(), loadAuditEvents()]);
+  }
+
+  function applyToken() {
+    const raw = jwtInput.value.trim();
+    const normalized = raw.toLowerCase().startsWith("bearer ") ? raw.slice(7).trim() : raw;
+    if (!normalized) {
+      setBanner("Paste a non-empty Bearer JWT token.", "err");
+      return;
+    }
+    bearerToken = normalized;
+    jwtInput.value = "";
+    updateAuthStatus();
+    void refreshAll();
+  }
+
+  function clearToken() {
+    bearerToken = "";
+    jwtInput.value = "";
+    updateAuthStatus();
+    setBanner("", "info");
+    auditVerifyBadge.className = "verify-badge hidden";
+    auditVerifyBadge.replaceChildren();
+    approvalsList.replaceChildren(createEmptyMessage("Set a Bearer JWT to load approvals."));
+    incidentsTbody.replaceChildren(createEmptyRow(7, "Set a Bearer JWT to load incidents."));
+    auditTbody.replaceChildren(createEmptyRow(8, "Set a Bearer JWT to load audit events."));
+  }
+
+  setTokenBtn.addEventListener("click", applyToken);
+  clearTokenBtn.addEventListener("click", clearToken);
+  jwtInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      applyToken();
+    }
+  });
+
+  approvalFilter.addEventListener("change", () => {
+    void loadApprovals();
+  });
+  refreshApprovalsBtn.addEventListener("click", () => {
+    setBanner("", "info");
+    void loadApprovals();
+  });
+  refreshIncidentsBtn.addEventListener("click", () => {
+    setBanner("", "info");
+    void loadIncidents();
+  });
+  refreshAuditBtn.addEventListener("click", () => {
+    setBanner("", "info");
+    void loadAuditEvents();
+  });
+  verifyAuditBtn.addEventListener("click", () => {
+    void verifyAuditChain();
+  });
+
+  updateAuthStatus();
+})();
