@@ -1,7 +1,10 @@
 """Unit tests for all Phase 0 async SQLAlchemy repositories on SQLite."""
 
+import asyncio
+import math
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -23,6 +26,13 @@ from apps.shared.db.repositories import (
     IdempotencyRepo,
     IncidentRepo,
     RunbookRepo,
+)
+from apps.shared.embeddings import (
+    DEFAULT_EMBEDDING_DIM,
+    GeminiSemanticEmbedder,
+    HashEmbedder,
+    cosine_similarity,
+    embed_text,
 )
 
 
@@ -339,3 +349,141 @@ async def test_runbook_repo_hybrid_search_ranking(
 
     # Tenant isolation check
     assert await repo.hybrid_search(tenant_id="t2", query="SQLAlchemy pool", top_k=5) == []
+
+
+async def test_idempotency_lease_recovery_conflict_race_and_reaper(
+    db_session: tuple[AsyncSession, AsyncEngine],
+) -> None:
+    session, engine = db_session
+    repo = IdempotencyRepo(session)
+    t0 = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+    h1 = "c" * 64
+    h2 = "d" * 64
+
+    status, entry = await repo.claim_or_get(
+        "t1", "k-lease", "github__create_issue", h1, lease_seconds=60, now=t0
+    )
+    assert status == "claimed"
+    assert entry.lease_expires_at == t0 + timedelta(seconds=60)
+    await session.commit()
+
+    # Active lease blocks concurrent call
+    status_active, _ = await repo.claim_or_get(
+        "t1",
+        "k-lease",
+        "github__create_issue",
+        h1,
+        lease_seconds=60,
+        now=t0 + timedelta(seconds=30),
+    )
+    assert status_active == "in_progress"
+
+    # Mutated args_hash still yields conflict even after lease expires
+    t_stale = t0 + timedelta(seconds=61)
+    status_conflict, _ = await repo.claim_or_get(
+        "t1", "k-lease", "github__create_issue", h2, lease_seconds=60, now=t_stale
+    )
+    assert status_conflict == "conflict"
+
+    # Concurrent stale lease reclaim race across two sessions: exactly one wins
+    factory = create_session_factory(engine)
+    async with factory() as s1, factory() as s2:
+        r1, r2 = await asyncio.gather(
+            IdempotencyRepo(s1).claim_or_get(
+                "t1", "k-lease", "github__create_issue", h1, lease_seconds=60, now=t_stale
+            ),
+            IdempotencyRepo(s2).claim_or_get(
+                "t1", "k-lease", "github__create_issue", h1, lease_seconds=60, now=t_stale
+            ),
+        )
+        await s1.commit()
+        await s2.commit()
+    statuses = sorted([r1[0], r2[0]])
+    assert statuses == ["claimed", "in_progress"]
+
+    # complete() and fail() clear lease_expires_at
+    completed = await repo.complete("t1", "k-lease", {"ok": True}, now=t_stale)
+    assert completed.lease_expires_at is None
+
+    await repo.claim_or_get("t1", "k-fail", "github__create_issue", h1, lease_seconds=60, now=t0)
+    failed = await repo.fail("t1", "k-fail", {"code": "DOWNSTREAM_ERROR"}, now=t0)
+    assert failed.lease_expires_at is None
+
+    # Reaper only transitions expired in_progress rows for the requested tenant
+    await repo.claim_or_get(
+        "t1", "k-reap-stale", "github__create_issue", h1, lease_seconds=30, now=t0
+    )
+    await repo.claim_or_get(
+        "t1", "k-reap-fresh", "github__create_issue", h1, lease_seconds=120, now=t0
+    )
+    await repo.claim_or_get("t2", "k-other-t", "github__create_issue", h1, lease_seconds=30, now=t0)
+    await session.commit()
+
+    reaped = await repo.reap_stale_in_progress(now=t0 + timedelta(seconds=45), tenant_id="t1")
+    assert reaped == 1
+    await session.commit()
+
+    reaped_entry = await repo._get_entry("t1", "k-reap-stale")
+    assert reaped_entry is not None
+    assert reaped_entry.status == "failed"
+    assert reaped_entry.lease_expires_at is None
+    assert reaped_entry.error_payload is not None
+    assert reaped_entry.error_payload["code"] == "LEASE_EXPIRED"
+
+    fresh_entry = await repo._get_entry("t1", "k-reap-fresh")
+    assert fresh_entry is not None
+    assert fresh_entry.status == "in_progress"
+
+    other_entry = await repo._get_entry("t2", "k-other-t")
+    assert other_entry is not None
+    assert other_entry.status == "in_progress"
+
+
+async def test_semantic_hash_and_mocked_gemini_embeddings() -> None:
+    db_vec = embed_text("database connection exhausted")
+    pool_vec = embed_text("DB pool ran out")
+    jwt_vec = embed_text("JWT clock skew 401")
+    assert len(db_vec) == DEFAULT_EMBEDDING_DIM
+    assert cosine_similarity(db_vec, pool_vec) > 0.45
+    assert cosine_similarity(db_vec, jwt_vec) < 0.2
+
+    hash_vec = HashEmbedder().embed_sync("database connection exhausted")
+    assert len(hash_vec) == DEFAULT_EMBEDDING_DIM
+    assert math.isclose(math.sqrt(sum(v * v for v in hash_vec)), 1.0, abs_tol=1e-6)
+
+    with pytest.raises(ValueError, match="async-only"):
+        embed_text("hello", backend="gemini")
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _FakeEmbeddingItem:
+        def __init__(self, values: list[float]) -> None:
+            self.values = values
+
+    class _FakeEmbedResp:
+        def __init__(self, values: list[float]) -> None:
+            self.embeddings = [_FakeEmbeddingItem(values)]
+
+    class _FakeModels:
+        async def embed_content(self, *, model: str, contents: str, config: Any) -> Any:
+            captured_calls.append({"model": model, "contents": contents, "config": config})
+            if contents == "bad-dim":
+                return _FakeEmbedResp([1.0, 2.0])
+            return _FakeEmbedResp([3.0] * DEFAULT_EMBEDDING_DIM)
+
+    class _FakeAio:
+        models = _FakeModels()
+
+    class _FakeGenAIClient:
+        aio = _FakeAio()
+
+    gemini_embedder = GeminiSemanticEmbedder(
+        model="gemini-embedding-001", client=_FakeGenAIClient()
+    )
+    vec = await gemini_embedder.embed("DB pool ran out", dim=DEFAULT_EMBEDDING_DIM)
+    assert len(vec) == DEFAULT_EMBEDDING_DIM
+    assert math.isclose(math.sqrt(sum(v * v for v in vec)), 1.0, abs_tol=1e-6)
+    assert captured_calls[0]["config"].output_dimensionality == DEFAULT_EMBEDDING_DIM
+
+    with pytest.raises(ValueError, match="Expected 384-d"):
+        await gemini_embedder.embed("bad-dim", dim=DEFAULT_EMBEDDING_DIM)

@@ -28,7 +28,7 @@ from apps.shared.db.models import (
     Incident,
     RunbookChunk,
 )
-from apps.shared.embeddings import embed_text
+from apps.shared.embeddings import AsyncEmbedder, aembed_text
 from apps.shared.redaction import redact_value
 
 GENESIS_HASH = "0" * 64
@@ -404,9 +404,13 @@ class IdempotencyRepo:
         tool_name: str,
         args_hash: str,
         ttl_seconds: int = 86400,
+        lease_seconds: int = 60,
         now: datetime | None = None,
     ) -> tuple[Literal["claimed", "replay", "conflict", "in_progress"], IdempotencyLedger]:
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
         current = _utc_now(now)
+        lease_expires = current + timedelta(seconds=lease_seconds)
         existing = await self._get_entry(tenant_id, idempotency_key)
         if existing is not None and existing.expires_at <= current:
             await self.session.delete(existing)
@@ -423,6 +427,7 @@ class IdempotencyRepo:
                 status="in_progress",
                 response_payload=None,
                 error_payload=None,
+                lease_expires_at=lease_expires,
                 expires_at=current + timedelta(seconds=ttl_seconds),
                 created_at=current,
                 updated_at=current,
@@ -442,10 +447,35 @@ class IdempotencyRepo:
         if existing.status == "completed":
             return "replay", existing
         if existing.status == "in_progress":
-            return "in_progress", existing
+            if existing.lease_expires_at is None or existing.lease_expires_at > current:
+                return "in_progress", existing
+            stmt = (
+                sa.update(IdempotencyLedger)
+                .where(
+                    IdempotencyLedger.id == existing.id,
+                    IdempotencyLedger.status == "in_progress",
+                    IdempotencyLedger.tool_name == tool_name,
+                    IdempotencyLedger.args_hash == args_hash,
+                    IdempotencyLedger.lease_expires_at <= current,
+                )
+                .values(
+                    lease_expires_at=lease_expires,
+                    expires_at=current + timedelta(seconds=ttl_seconds),
+                    updated_at=current,
+                )
+            )
+            result = await self.session.execute(stmt)
+            if isinstance(result, CursorResult) and result.rowcount == 1:
+                self.session.expire(existing)
+                refreshed = await self._get_entry(tenant_id, idempotency_key)
+                if refreshed is not None:
+                    return "claimed", refreshed
+            refetched = await self._get_entry(tenant_id, idempotency_key)
+            return "in_progress", (refetched or existing)
 
         existing.status = "in_progress"
         existing.error_payload = None
+        existing.lease_expires_at = lease_expires
         existing.expires_at = current + timedelta(seconds=ttl_seconds)
         existing.updated_at = current
         await self.session.flush()
@@ -467,6 +497,7 @@ class IdempotencyRepo:
             )
         entry.status = "completed"
         entry.response_payload = response_payload
+        entry.lease_expires_at = None
         entry.updated_at = _utc_now(now)
         await self.session.flush()
         return entry
@@ -487,9 +518,42 @@ class IdempotencyRepo:
             )
         entry.status = "failed"
         entry.error_payload = error_payload
+        entry.lease_expires_at = None
         entry.updated_at = _utc_now(now)
         await self.session.flush()
         return entry
+
+    async def reap_stale_in_progress(
+        self,
+        now: datetime | None = None,
+        tenant_id: str | None = None,
+    ) -> int:
+        """Mark expired in_progress idempotency leases as failed so callers can recover."""
+        current = _utc_now(now)
+        stmt = (
+            sa.update(IdempotencyLedger)
+            .where(
+                IdempotencyLedger.status == "in_progress",
+                IdempotencyLedger.lease_expires_at.is_not(None),
+                IdempotencyLedger.lease_expires_at <= current,
+            )
+            .values(
+                status="failed",
+                lease_expires_at=None,
+                error_payload={
+                    "code": "LEASE_EXPIRED",
+                    "message": "In-progress idempotency lease expired and was reaped",
+                },
+                updated_at=current,
+            )
+        )
+        if tenant_id is not None:
+            stmt = stmt.where(IdempotencyLedger.tenant_id == tenant_id)
+        result = await self.session.execute(stmt)
+        await self.session.flush()
+        if isinstance(result, CursorResult) and result.rowcount is not None:
+            return int(result.rowcount)
+        return 0
 
 
 def compute_audit_event_hash(
@@ -826,8 +890,13 @@ class BudgetRepo:
 class RunbookRepo:
     """Repository for runbook chunk storage and hybrid vector + lexical RRF search."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        embedder: AsyncEmbedder | None = None,
+    ) -> None:
         self.session = session
+        self._embedder = embedder
 
     def _is_postgres(self) -> bool:
         bind = self.session.get_bind()
@@ -853,7 +922,7 @@ class RunbookRepo:
             embedding = (
                 [float(x) for x in raw_embedding]
                 if raw_embedding is not None
-                else embed_text(f"{title}\n{content}")
+                else await aembed_text(f"{title}\n{content}", embedder=self._embedder)
             )
 
             stmt = sa.select(RunbookChunk).where(
@@ -937,100 +1006,167 @@ class RunbookRepo:
         service: str | None,
         top_k: int,
     ) -> list[RunbookSearchHit]:
-        query_vec = embed_text(query)
-        vec_literal = "[" + ",".join(f"{x:.8f}" for x in query_vec) + "]"
+        query_vec = await aembed_text(query, embedder=self._embedder)
+        has_non_zero_vec = any(v != 0.0 for v in query_vec)
         cand_limit = max(top_k * 4, 20)
 
-        sql_by_service = sa.text(
-            """
-            WITH vec_ranked AS (
-                SELECT id,
-                       ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:qvec AS vector)) AS r
-                FROM runbook_chunks
-                WHERE tenant_id = :tenant_id AND service = :service
-                ORDER BY embedding <=> CAST(:qvec AS vector)
-                LIMIT :cand_limit
-            ),
-            lex_ranked AS (
-                SELECT id,
-                       ROW_NUMBER() OVER (
-                           ORDER BY ts_rank_cd(
-                               content_tsv,
-                               websearch_to_tsquery('english', :query)
-                           ) DESC
-                       ) AS r
-                FROM runbook_chunks
-                WHERE tenant_id = :tenant_id AND service = :service
-                  AND content_tsv @@ websearch_to_tsquery('english', :query)
-                LIMIT :cand_limit
+        if not has_non_zero_vec:
+            sql_lex_only_service = sa.text(
+                """
+                WITH lex_ranked AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               ORDER BY ts_rank_cd(
+                                   content_tsv,
+                                   websearch_to_tsquery('english', :query)
+                               ) DESC
+                           ) AS r
+                    FROM runbook_chunks
+                    WHERE tenant_id = :tenant_id AND service = :service
+                      AND content_tsv @@ websearch_to_tsquery('english', :query)
+                    LIMIT :cand_limit
+                )
+                SELECT rc.id,
+                       NULL::bigint AS vector_rank,
+                       lex_ranked.r AS lexical_rank,
+                       (1.0 / (60.0 + lex_ranked.r)) AS rrf_score
+                FROM runbook_chunks rc
+                JOIN lex_ranked ON rc.id = lex_ranked.id
+                ORDER BY rrf_score DESC, rc.chunk_index ASC
+                LIMIT :top_k
+                """
             )
-            SELECT rc.id,
-                   vec_ranked.r AS vector_rank,
-                   lex_ranked.r AS lexical_rank,
-                   (
-                       COALESCE(1.0 / (60.0 + vec_ranked.r), 0.0) +
-                       COALESCE(1.0 / (60.0 + lex_ranked.r), 0.0)
-                   ) AS rrf_score
-            FROM runbook_chunks rc
-            LEFT JOIN vec_ranked ON rc.id = vec_ranked.id
-            LEFT JOIN lex_ranked ON rc.id = lex_ranked.id
-            WHERE vec_ranked.id IS NOT NULL OR lex_ranked.id IS NOT NULL
-            ORDER BY rrf_score DESC, rc.chunk_index ASC
-            LIMIT :top_k
-            """
-        )
-        sql_all_services = sa.text(
-            """
-            WITH vec_ranked AS (
-                SELECT id,
-                       ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:qvec AS vector)) AS r
-                FROM runbook_chunks
-                WHERE tenant_id = :tenant_id
-                ORDER BY embedding <=> CAST(:qvec AS vector)
-                LIMIT :cand_limit
-            ),
-            lex_ranked AS (
-                SELECT id,
-                       ROW_NUMBER() OVER (
-                           ORDER BY ts_rank_cd(
-                               content_tsv,
-                               websearch_to_tsquery('english', :query)
-                           ) DESC
-                       ) AS r
-                FROM runbook_chunks
-                WHERE tenant_id = :tenant_id
-                  AND content_tsv @@ websearch_to_tsquery('english', :query)
-                LIMIT :cand_limit
+            sql_lex_only_all = sa.text(
+                """
+                WITH lex_ranked AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               ORDER BY ts_rank_cd(
+                                   content_tsv,
+                                   websearch_to_tsquery('english', :query)
+                               ) DESC
+                           ) AS r
+                    FROM runbook_chunks
+                    WHERE tenant_id = :tenant_id
+                      AND content_tsv @@ websearch_to_tsquery('english', :query)
+                    LIMIT :cand_limit
+                )
+                SELECT rc.id,
+                       NULL::bigint AS vector_rank,
+                       lex_ranked.r AS lexical_rank,
+                       (1.0 / (60.0 + lex_ranked.r)) AS rrf_score
+                FROM runbook_chunks rc
+                JOIN lex_ranked ON rc.id = lex_ranked.id
+                ORDER BY rrf_score DESC, rc.chunk_index ASC
+                LIMIT :top_k
+                """
             )
-            SELECT rc.id,
-                   vec_ranked.r AS vector_rank,
-                   lex_ranked.r AS lexical_rank,
-                   (
-                       COALESCE(1.0 / (60.0 + vec_ranked.r), 0.0) +
-                       COALESCE(1.0 / (60.0 + lex_ranked.r), 0.0)
-                   ) AS rrf_score
-            FROM runbook_chunks rc
-            LEFT JOIN vec_ranked ON rc.id = vec_ranked.id
-            LEFT JOIN lex_ranked ON rc.id = lex_ranked.id
-            WHERE vec_ranked.id IS NOT NULL OR lex_ranked.id IS NOT NULL
-            ORDER BY rrf_score DESC, rc.chunk_index ASC
-            LIMIT :top_k
-            """
-        )
-        params: dict[str, Any] = {
-            "tenant_id": tenant_id,
-            "qvec": vec_literal,
-            "query": query,
-            "cand_limit": cand_limit,
-            "top_k": top_k,
-        }
-        if service is not None:
-            params["service"] = service
-            sql = sql_by_service
+            lex_params: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "query": query,
+                "cand_limit": cand_limit,
+                "top_k": top_k,
+            }
+            if service is not None:
+                lex_params["service"] = service
+                lex_sql = sql_lex_only_service
+            else:
+                lex_sql = sql_lex_only_all
+            rows = (await self.session.execute(lex_sql, lex_params)).mappings().all()
         else:
-            sql = sql_all_services
+            vec_literal = "[" + ",".join(f"{x:.8f}" for x in query_vec) + "]"
 
-        rows = (await self.session.execute(sql, params)).mappings().all()
+            sql_by_service = sa.text(
+                """
+                WITH vec_ranked AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:qvec AS vector)) AS r
+                    FROM runbook_chunks
+                    WHERE tenant_id = :tenant_id AND service = :service
+                    ORDER BY embedding <=> CAST(:qvec AS vector)
+                    LIMIT :cand_limit
+                ),
+                lex_ranked AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               ORDER BY ts_rank_cd(
+                                   content_tsv,
+                                   websearch_to_tsquery('english', :query)
+                               ) DESC
+                           ) AS r
+                    FROM runbook_chunks
+                    WHERE tenant_id = :tenant_id AND service = :service
+                      AND content_tsv @@ websearch_to_tsquery('english', :query)
+                    LIMIT :cand_limit
+                )
+                SELECT rc.id,
+                       vec_ranked.r AS vector_rank,
+                       lex_ranked.r AS lexical_rank,
+                       (
+                           COALESCE(1.0 / (60.0 + vec_ranked.r), 0.0) +
+                           COALESCE(1.0 / (60.0 + lex_ranked.r), 0.0)
+                       ) AS rrf_score
+                FROM runbook_chunks rc
+                LEFT JOIN vec_ranked ON rc.id = vec_ranked.id
+                LEFT JOIN lex_ranked ON rc.id = lex_ranked.id
+                WHERE vec_ranked.id IS NOT NULL OR lex_ranked.id IS NOT NULL
+                ORDER BY rrf_score DESC, rc.chunk_index ASC
+                LIMIT :top_k
+                """
+            )
+            sql_all_services = sa.text(
+                """
+                WITH vec_ranked AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (ORDER BY embedding <=> CAST(:qvec AS vector)) AS r
+                    FROM runbook_chunks
+                    WHERE tenant_id = :tenant_id
+                    ORDER BY embedding <=> CAST(:qvec AS vector)
+                    LIMIT :cand_limit
+                ),
+                lex_ranked AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               ORDER BY ts_rank_cd(
+                                   content_tsv,
+                                   websearch_to_tsquery('english', :query)
+                               ) DESC
+                           ) AS r
+                    FROM runbook_chunks
+                    WHERE tenant_id = :tenant_id
+                      AND content_tsv @@ websearch_to_tsquery('english', :query)
+                    LIMIT :cand_limit
+                )
+                SELECT rc.id,
+                       vec_ranked.r AS vector_rank,
+                       lex_ranked.r AS lexical_rank,
+                       (
+                           COALESCE(1.0 / (60.0 + vec_ranked.r), 0.0) +
+                           COALESCE(1.0 / (60.0 + lex_ranked.r), 0.0)
+                       ) AS rrf_score
+                FROM runbook_chunks rc
+                LEFT JOIN vec_ranked ON rc.id = vec_ranked.id
+                LEFT JOIN lex_ranked ON rc.id = lex_ranked.id
+                WHERE vec_ranked.id IS NOT NULL OR lex_ranked.id IS NOT NULL
+                ORDER BY rrf_score DESC, rc.chunk_index ASC
+                LIMIT :top_k
+                """
+            )
+            params: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "qvec": vec_literal,
+                "query": query,
+                "cand_limit": cand_limit,
+                "top_k": top_k,
+            }
+            if service is not None:
+                params["service"] = service
+                sql = sql_by_service
+            else:
+                sql = sql_all_services
+
+            rows = (await self.session.execute(sql, params)).mappings().all()
+
         if not rows:
             return []
 
@@ -1069,7 +1205,7 @@ class RunbookRepo:
         if not chunks:
             return []
 
-        query_vec = embed_text(query)
+        query_vec = await aembed_text(query, embedder=self._embedder)
         query_tokens = _TOKEN_RE.findall(query.lower())
 
         vec_scored: list[tuple[float, RunbookChunk]] = []

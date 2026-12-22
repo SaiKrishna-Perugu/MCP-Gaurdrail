@@ -44,8 +44,71 @@ _DB_URL_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_IN_PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
+_IN_AADHAAR_RE = re.compile(
+    r"(?<![\d.-])(?<!\d[ -])[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}(?![ -]?\d)(?![\d.-])"
+)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _CC_CANDIDATE_RE = re.compile(r"(?<![\d.])(?:\d[ -]?){12,18}\d(?![\d.])")
+_PASSWORD_PHRASE_RE = re.compile(
+    r"(?i)\b(password|passwd|passphrase)(?:\s+(?:is|was)\s+|\s*[:=]\s*)([^\s,;\"']{3,64})"
+)
+
+_PASSWORD_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "required",
+        "invalid",
+        "missing",
+        "expired",
+        "empty",
+        "blank",
+        "incorrect",
+        "wrong",
+        "unknown",
+        "none",
+        "null",
+        "true",
+        "false",
+        "set",
+        "unset",
+        "redacted",
+        "masked",
+        "hidden",
+        "disabled",
+        "enabled",
+        "optional",
+        "needed",
+        "verified",
+        "valid",
+        "unchanged",
+        "reset",
+        "changed",
+        "updated",
+    }
+)
+
+_VERHOEFF_D: tuple[tuple[int, ...], ...] = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+    (1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
+    (2, 3, 4, 0, 1, 7, 8, 9, 5, 6),
+    (3, 4, 0, 1, 2, 8, 9, 5, 6, 7),
+    (4, 0, 1, 2, 3, 9, 5, 6, 7, 8),
+    (5, 9, 8, 7, 6, 0, 4, 3, 2, 1),
+    (6, 5, 9, 8, 7, 1, 0, 4, 3, 2),
+    (7, 6, 5, 9, 8, 2, 1, 0, 4, 3),
+    (8, 7, 6, 5, 9, 3, 2, 1, 0, 4),
+    (9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+)
+_VERHOEFF_P: tuple[tuple[int, ...], ...] = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+    (1, 5, 7, 6, 2, 8, 3, 0, 9, 4),
+    (5, 8, 0, 3, 7, 9, 6, 1, 4, 2),
+    (8, 9, 1, 6, 0, 4, 3, 5, 2, 7),
+    (9, 4, 5, 3, 1, 2, 6, 8, 7, 0),
+    (4, 2, 8, 6, 5, 7, 3, 9, 0, 1),
+    (2, 7, 9, 3, 8, 0, 6, 4, 1, 5),
+    (7, 0, 4, 6, 9, 1, 3, 2, 5, 8),
+)
 
 
 class RedactionSummary(BaseModel):
@@ -96,6 +159,16 @@ def _passes_luhn(digits: str) -> bool:
     return total % 10 == 0
 
 
+def _verhoeff_valid(digits: str) -> bool:
+    """Validate a 12-digit Indian Aadhaar number using the Verhoeff checksum."""
+    if len(digits) != 12 or not digits.isdigit():
+        return False
+    checksum = 0
+    for idx, ch in enumerate(reversed(digits)):
+        checksum = _VERHOEFF_D[checksum][_VERHOEFF_P[idx % 8][int(ch)]]
+    return checksum == 0
+
+
 def _sub_pattern(
     text: str,
     pattern: re.Pattern[str],
@@ -117,6 +190,17 @@ def _sub_pattern(
     return updated
 
 
+def _redact_aadhaar(text: str, tracker: _RedactionTracker) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        digits = re.sub(r"[ -]", "", raw)
+        if _verhoeff_valid(digits):
+            return "[REDACTED:IN_AADHAAR]"
+        return raw
+
+    return _sub_pattern(text, _IN_AADHAAR_RE, _repl, "IN_AADHAAR", tracker)
+
+
 def _redact_credit_cards(text: str, tracker: _RedactionTracker) -> str:
     def _repl(match: re.Match[str]) -> str:
         raw = match.group(0)
@@ -126,6 +210,21 @@ def _redact_credit_cards(text: str, tracker: _RedactionTracker) -> str:
         return raw
 
     return _sub_pattern(text, _CC_CANDIDATE_RE, _repl, "CREDIT_CARD", tracker)
+
+
+def _redact_password_phrases(text: str, tracker: _RedactionTracker) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        raw_val = match.group(2)
+        if raw_val.startswith("[REDACTED:"):
+            return match.group(0)
+        stripped = raw_val.rstrip(".!?,;:")
+        if not stripped or stripped.lower() in _PASSWORD_STOPWORDS:
+            return match.group(0)
+        prefix = match.group(0)[: match.start(2) - match.start(0)]
+        suffix = raw_val[len(stripped) :]
+        return f"{prefix}[REDACTED:PASSWORD_PHRASE]{suffix}"
+
+    return _sub_pattern(text, _PASSWORD_PHRASE_RE, _repl, "PASSWORD_PHRASE", tracker)
 
 
 def _redact_plain_text(text: str, tracker: _RedactionTracker) -> str:
@@ -149,8 +248,11 @@ def _redact_plain_text(text: str, tracker: _RedactionTracker) -> str:
     )
     out = _sub_pattern(out, _BEARER_RE, "Bearer [REDACTED:BEARER_TOKEN]", "BEARER_TOKEN", tracker)
     out = _sub_pattern(out, _SSN_RE, "[REDACTED:SSN]", "SSN", tracker)
+    out = _sub_pattern(out, _IN_PAN_RE, "[REDACTED:IN_PAN]", "IN_PAN", tracker)
+    out = _redact_aadhaar(out, tracker)
     out = _redact_credit_cards(out, tracker)
     out = _sub_pattern(out, _EMAIL_RE, "[REDACTED:EMAIL]", "EMAIL", tracker)
+    out = _redact_password_phrases(out, tracker)
     return out
 
 

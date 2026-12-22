@@ -20,6 +20,7 @@ from apps.shared.db.engine import (
     init_db_schema,
 )
 from apps.shared.db.repositories import RunbookRepo
+from apps.shared.embeddings import AsyncEmbedder
 
 DEFAULT_RUNBOOKS: list[dict[str, Any]] = [
     {
@@ -129,10 +130,11 @@ DEFAULT_RUNBOOKS: list[dict[str, Any]] = [
 async def seed_default_runbooks(
     session_factory: async_sessionmaker[AsyncSession],
     tenant_id: str = "default",
+    embedder: AsyncEmbedder | None = None,
 ) -> int:
     """Idempotently upsert DEFAULT_RUNBOOKS into the backing database."""
     async with session_factory() as session:
-        repo = RunbookRepo(session)
+        repo = RunbookRepo(session, embedder=embedder)
         persisted = await repo.upsert_chunks(tenant_id=tenant_id, chunks=DEFAULT_RUNBOOKS)
         await session.commit()
     return len(persisted)
@@ -143,6 +145,7 @@ def create_app(
     database_url: str | None = None,
     service_token: str | None = None,
     auto_seed: bool = True,
+    embedder: AsyncEmbedder | None = None,
 ) -> Starlette:
     """Create the authenticated Starlette + FastMCP runbooks server application."""
     settings = get_settings()
@@ -188,7 +191,7 @@ def create_app(
             }
         bounded_top_k = min(top_k, 20)
         async with active_session_factory() as session:
-            repo = RunbookRepo(session)
+            repo = RunbookRepo(session, embedder=embedder)
             hits = await repo.hybrid_search(
                 tenant_id=tenant_id,
                 query=query,
@@ -222,7 +225,7 @@ def create_app(
     async def get_runbook(doc_id: str, tenant_id: str = "default") -> dict[str, Any]:
         """Retrieve full runbook document chunks by doc_id."""
         async with active_session_factory() as session:
-            repo = RunbookRepo(session)
+            repo = RunbookRepo(session, embedder=embedder)
             chunks = await repo.get_by_doc_id(tenant_id=tenant_id, doc_id=doc_id)
 
         if not chunks:
@@ -262,7 +265,7 @@ def create_app(
         if owned_engine is not None and owned_engine.dialect.name == "sqlite":
             await init_db_schema(owned_engine)
         if auto_seed:
-            await seed_default_runbooks(active_session_factory)
+            await seed_default_runbooks(active_session_factory, embedder=embedder)
 
     async def shutdown_hook() -> None:
         if owned_engine is not None:

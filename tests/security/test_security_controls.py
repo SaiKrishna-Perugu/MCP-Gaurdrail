@@ -2,30 +2,37 @@
 
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import jwt
 import pytest
 import sqlalchemy as sa
 import yaml
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from jwt.algorithms import RSAAlgorithm
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from apps.agent_worker.worker import _run_cli
+from apps.gateway.auth import JWTAuthenticator, _SafeJWKSClient, create_access_token
 from apps.gateway.circuit_breaker import CircuitState
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.policy import PolicyConfig, PolicyEngine
 from apps.gateway.rate_limit import RateLimiter
 from apps.mcp_servers.github_server import GitHubStore
 from apps.mcp_servers.logs_server import LogsStore
-from apps.shared.config import get_settings
-from apps.shared.contracts import Principal
+from apps.shared.config import GatewaySettings, get_settings
+from apps.shared.contracts import ErrorCode, GuardrailError, Principal
 from apps.shared.db.models import AuditEvent
-from apps.shared.db.repositories import RunbookRepo
+from apps.shared.db.repositories import IdempotencyRepo, RunbookRepo
 from tests.conftest import (
     TEST_JWT_SECRET,
     GatewayTestEnv,
@@ -1001,3 +1008,456 @@ async def test_gap5_regex_fullmatch_blocks_newline_bypass(
         )
         assert not allowed_res.isError
         assert _parse_tool_result(allowed_res)["pr_number"] == 42
+
+
+def test_gap6_docker_compose_redis_network_and_env_isolation() -> None:
+    compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    services = compose["services"]
+
+    redis_svc = services["redis"]
+    assert redis_svc["image"] == "redis:7-alpine"
+    assert redis_svc["networks"] == ["south_net"]
+    assert "--save" in redis_svc["command"]
+    assert "--appendonly" in redis_svc["command"]
+    assert "redis-cli" in " ".join(redis_svc["healthcheck"]["test"])
+
+    gw_env = services["gateway"]["environment"]
+    assert "RATE_LIMIT_BACKEND" in gw_env
+    assert "REDIS_URL" in gw_env
+    assert "RATE_LIMIT_FAIL_CLOSED" in gw_env
+
+    worker_env = services["agent-worker"]["environment"]
+    assert "REDIS_URL" not in worker_env
+    assert "RATE_LIMIT_BACKEND" not in worker_env
+    assert "RATE_LIMIT_FAIL_CLOSED" not in worker_env
+
+
+def _generate_rsa_keypair_pem() -> tuple[str, str]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_pem = (
+        private_key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    return priv_pem, pub_pem
+
+
+def _forge_hmac_alg_confusion_token(rsa_public_pem: str) -> str:
+    now = int(datetime.now(UTC).timestamp())
+    header = (
+        base64.urlsafe_b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode("utf-8"))
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    payload = (
+        base64.urlsafe_b64encode(
+            json.dumps(
+                {
+                    "sub": "attacker",
+                    "tenant_id": "default",
+                    "roles": ["admin"],
+                    "jti": "jti-alg-confusion",
+                    "iss": "mcp-guardrail",
+                    "aud": "mcp-guardrail-gateway",
+                    "iat": now,
+                    "exp": now + 3600,
+                }
+            ).encode("utf-8")
+        )
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    signing_input = f"{header}.{payload}".encode("ascii")
+    sig = (
+        base64.urlsafe_b64encode(
+            hmac.new(rsa_public_pem.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        )
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return f"{header}.{payload}.{sig}"
+
+
+async def test_gap7_asymmetric_rs256_jwks_rotation_alg_confusion_and_ssrf(
+    tmp_path: Path,
+) -> None:
+    priv1_pem, pub1_pem = _generate_rsa_keypair_pem()
+    priv2_pem, pub2_pem = _generate_rsa_keypair_pem()
+
+    # 1. Mixed symmetric/asymmetric config strictly forbidden
+    with pytest.raises(ValueError, match="Cannot mix"):
+        JWTAuthenticator(secret=TEST_JWT_SECRET, public_key=pub1_pem, algorithm="HS256")
+    with pytest.raises(ValueError, match="Cannot mix"):
+        JWTAuthenticator(secret=TEST_JWT_SECRET, public_key=pub1_pem, algorithm="RS256")
+    with pytest.raises(ValueError, match="exactly one"):
+        JWTAuthenticator(
+            public_key=pub1_pem,
+            jwks_url="https://idp.example.com/jwks",
+            algorithm="RS256",
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        JWTAuthenticator(algorithm="RS256")
+
+    # 2. SSRF validation rejects unsafe JWT_JWKS_URL values
+    for bad_jwks in (
+        "http://idp.example.com/.well-known/jwks.json",
+        "https://metadata.google.internal/jwks.json",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://user:pass@idp.example.com/jwks.json",
+        "https://idp.example.com/jwks.json?redirect=evil",
+    ):
+        with pytest.raises(ValueError):
+            JWTAuthenticator(algorithm="RS256", jwks_url=bad_jwks)
+
+    # 3. Static PEM (escaped newline inline + file path)
+    escaped_pub1 = pub1_pem.replace("\n", "\\n")
+    pem_file = tmp_path / "jwt_pub.pem"
+    pem_file.write_text(pub1_pem, encoding="utf-8")
+
+    rs_tok_1 = create_access_token(
+        sub="viewer-rs",
+        tenant_id="default",
+        roles=["viewer"],
+        private_key=priv1_pem,
+        kid="k1",
+        algorithm="RS256",
+    )
+    for pub_cfg in (escaped_pub1, str(pem_file)):
+        static_auth = JWTAuthenticator(algorithm="RS256", public_key=pub_cfg)
+        principal = await static_auth.averify_token(rs_tok_1)
+        assert principal.sub == "viewer-rs"
+
+    # 4. Raw HMAC-SHA256 algorithm-confusion attack signed with RSA public PEM -> 401
+    confusion_tok = _forge_hmac_alg_confusion_token(pub1_pem)
+    static_auth = JWTAuthenticator(algorithm="RS256", public_key=pub1_pem)
+    with pytest.raises(GuardrailError) as exc_conf:
+        await static_auth.averify_token(confusion_tok)
+    assert exc_conf.value.code == ErrorCode.UNAUTHORIZED
+    assert exc_conf.value.status_code == 401
+
+    # 5. Mocked JWKS lookup, key rotation refresh with cooldown, unknown kid, and alg mismatch
+    mono_now = [100.0]
+    rsa_alg = RSAAlgorithm(RSAAlgorithm.SHA256)
+    jwk1 = {
+        **json.loads(RSAAlgorithm.to_jwk(rsa_alg.prepare_key(pub1_pem))),
+        "kid": "k1",
+        "use": "sig",
+        "alg": "RS256",
+    }
+    jwk2 = {
+        **json.loads(RSAAlgorithm.to_jwk(rsa_alg.prepare_key(pub2_pem))),
+        "kid": "k2",
+        "use": "sig",
+        "alg": "RS256",
+    }
+    jwks_state: dict[str, Any] = {"keys": [jwk1], "fetches": 0}
+
+    def _jwks_handler(request: httpx.Request) -> httpx.Response:
+        jwks_state["fetches"] += 1
+        return httpx.Response(200, json={"keys": jwks_state["keys"]})
+
+    jwks_client = _SafeJWKSClient(
+        "https://idp.example.com/.well-known/jwks.json",
+        cache_ttl_seconds=300,
+        expected_algorithm="RS256",
+        refresh_cooldown_seconds=10.0,
+        transport=httpx.MockTransport(_jwks_handler),
+        monotonic_clock=lambda: mono_now[0],
+    )
+    jwks_auth = JWTAuthenticator(algorithm="RS256", jwk_client=jwks_client)
+
+    assert (await jwks_auth.averify_token(rs_tok_1)).sub == "viewer-rs"
+    assert (await jwks_auth.averify_token(rs_tok_1)).sub == "viewer-rs"
+    assert jwks_state["fetches"] == 1  # cached within TTL
+
+    # Rotate key on server & verify cooldown-gated forced refresh finds new kid="k2"
+    jwks_state["keys"] = [jwk1, jwk2]
+    rs_tok_2 = create_access_token(
+        sub="viewer-rotated",
+        tenant_id="default",
+        roles=["viewer"],
+        private_key=priv2_pem,
+        kid="k2",
+        algorithm="RS256",
+    )
+    assert (await jwks_auth.averify_token(rs_tok_2)).sub == "viewer-rotated"
+    assert jwks_state["fetches"] == 2
+
+    # Unknown kid -> 401 (and blocked from spamming JWKS within 10s cooldown)
+    unknown_kid_tok = create_access_token(
+        sub="viewer-unknown",
+        tenant_id="default",
+        roles=["viewer"],
+        private_key=priv2_pem,
+        kid="missing-kid",
+        algorithm="RS256",
+    )
+    with pytest.raises(GuardrailError) as exc_kid:
+        await jwks_auth.averify_token(unknown_kid_tok)
+    assert exc_kid.value.code == ErrorCode.UNAUTHORIZED
+    assert exc_kid.value.status_code == 401
+    assert jwks_state["fetches"] == 2
+
+    # Mismatched alg -> 401
+    hs_tok = create_access_token(
+        sub="u",
+        tenant_id="default",
+        roles=["viewer"],
+        secret=TEST_JWT_SECRET,
+    )
+    with pytest.raises(GuardrailError) as exc_alg:
+        await jwks_auth.averify_token(hs_tok)
+    assert exc_alg.value.status_code == 401
+
+    # ES256 and EdDSA runtime keypairs also work cleanly
+    ec_priv = ec.generate_private_key(ec.SECP256R1())
+    ec_priv_pem = ec_priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+    ec_pub_pem = (
+        ec_priv.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    es_tok = create_access_token(
+        sub="es-user",
+        tenant_id="default",
+        roles=["viewer"],
+        private_key=ec_priv_pem,
+        algorithm="ES256",
+    )
+    assert (
+        await JWTAuthenticator(algorithm="ES256", public_key=ec_pub_pem).averify_token(es_tok)
+    ).sub == "es-user"
+
+    ed_priv = ed25519.Ed25519PrivateKey.generate()
+    ed_priv_pem = ed_priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+    ed_pub_pem = (
+        ed_priv.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    ed_tok = create_access_token(
+        sub="ed-user",
+        tenant_id="default",
+        roles=["viewer"],
+        private_key=ed_priv_pem,
+        algorithm="EdDSA",
+    )
+    assert (
+        await JWTAuthenticator(algorithm="EdDSA", public_key=ed_pub_pem).averify_token(ed_tok)
+    ).sub == "ed-user"
+
+    # 6. End-to-end Gateway /mcp + /v1/incidents with RS256 settings and alg-confusion rejection
+    rs_settings = GatewaySettings(
+        ENVIRONMENT="test",
+        JWT_ALGORITHM="RS256",
+        JWT_PUBLIC_KEY=escaped_pub1,
+    )
+    async with build_gateway_test_env(settings_override=rs_settings) as rs_env:
+        async with rs_env.open_mcp(rs_tok_1) as session:
+            tools = await session.list_tools()
+            assert any(t.name == "logs__query_logs" for t in tools.tools)
+
+        async with rs_env.http_client() as client:
+            ok_ctrl = await client.get(
+                "/v1/incidents", headers={"Authorization": f"Bearer {rs_tok_1}"}
+            )
+            assert ok_ctrl.status_code == 200
+
+            bad_mcp = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {confusion_tok}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            assert bad_mcp.status_code == 401
+
+            bad_ctrl = await client.get(
+                "/v1/incidents",
+                headers={"Authorization": f"Bearer {confusion_tok}"},
+            )
+            assert bad_ctrl.status_code == 401
+
+
+async def test_gap8_gateway_stale_idempotency_lease_recovery_and_hitl_safety() -> None:
+    no_hitl_write_policy = PolicyEngine(
+        PolicyConfig.model_validate(
+            {
+                "version": 1,
+                "default_effect": "deny",
+                "defaults": {
+                    "approval_ttl_seconds": 900,
+                    "idempotency_ttl_seconds": 86400,
+                    "idempotency_in_progress_lease_seconds": 60,
+                    "rate_limit_rpm": 100,
+                    "max_tool_calls_per_incident": 20,
+                    "max_cost_microusd_per_incident": 500000,
+                },
+                "roles": {
+                    "triage_agent": {
+                        "require_incident_id": True,
+                        "control_plane_permissions": ["incidents:create", "incidents:read"],
+                        "rules": [
+                            {
+                                "rule_id": "allow-issue-no-hitl",
+                                "effect": "allow",
+                                "tools": ["github__create_issue"],
+                                "risk_level": "medium",
+                                "requires_hitl": False,
+                                "require_idempotency_key": True,
+                            },
+                            {
+                                "rule_id": "allow-comment-hitl",
+                                "effect": "allow",
+                                "tools": ["github__post_pr_comment"],
+                                "risk_level": "medium",
+                                "requires_hitl": True,
+                                "require_idempotency_key": True,
+                            },
+                        ],
+                    },
+                    "approver": {
+                        "control_plane_permissions": ["approvals:approve", "approvals:read"],
+                        "rules": [],
+                    },
+                },
+            }
+        )
+    )
+
+    async with build_gateway_test_env(policy_engine=no_hitl_write_policy) as env:
+        triage_tok = env.mint_jwt(role="triage_agent", sub="triage-lease")
+        approver_tok = env.mint_jwt(role="approver", sub="approver-lease")
+        inc_id = await _create_incident(env, triage_tok)
+
+        issue_args = {
+            "repo": "acme/payments-api",
+            "title": "Crash recovery test",
+            "body": "Test stale lease recovery",
+            "labels": ["sre"],
+        }
+
+        async with env.open_mcp(
+            triage_tok,
+            headers={"Idempotency-Key": "idem-crash-1", "X-Incident-Id": inc_id},
+        ) as session:
+            # First call succeeds normally so we get the exact args_hash via DB
+            ok_first = await session.call_tool("github__create_issue", issue_args)
+            assert not ok_first.isError
+
+        # Simulate crashed worker leaving a second key stuck in_progress with a 60s lease
+        from apps.shared.canonical import compute_args_fingerprint
+
+        tool_entry = env.app.state.downstream.get_tool("github__create_issue")
+        assert tool_entry is not None
+        args_with_tenant = {**issue_args}
+        issue_hash = compute_args_fingerprint(
+            "default", "github__create_issue", tool_entry.schema_hash, args_with_tenant
+        )
+        async with env.session_factory() as db_session:
+            await IdempotencyRepo(db_session).claim_or_get(
+                "default",
+                "idem-wedged-1",
+                "github__create_issue",
+                issue_hash,
+                lease_seconds=60,
+                now=env.clock.utc_now(),
+            )
+            await db_session.commit()
+
+        # While lease is active (+30s), Gateway returns IDEMPOTENCY_IN_PROGRESS
+        env.clock.advance(30)
+        async with env.open_mcp(
+            triage_tok,
+            headers={"Idempotency-Key": "idem-wedged-1", "X-Incident-Id": inc_id},
+        ) as session:
+            active_res = await session.call_tool("github__create_issue", issue_args)
+            assert active_res.isError
+            assert _parse_tool_result(active_res)["code"] == "IDEMPOTENCY_IN_PROGRESS"
+
+        # Once lease expires (+35s more -> 65s total), Gateway reclaims stale lease & succeeds
+        env.clock.advance(35)
+        async with env.open_mcp(
+            triage_tok,
+            headers={"Idempotency-Key": "idem-wedged-1", "X-Incident-Id": inc_id},
+        ) as session:
+            recovered_res = await session.call_tool("github__create_issue", issue_args)
+            assert not recovered_res.isError
+
+        # Crashed HITL call: approval already consumed while idempotency entry went stale
+        comment_args = {"repo": "acme/payments-api", "pr_number": 42, "body": "HITL crash test"}
+        async with env.open_mcp(
+            triage_tok,
+            headers={"Idempotency-Key": "idem-hitl-crash", "X-Incident-Id": inc_id},
+        ) as session:
+            req = await session.call_tool("github__post_pr_comment", comment_args)
+            approval_id = _parse_tool_result(req)["details"]["approval_id"]
+
+        async with env.http_client() as client:
+            assert (
+                await client.post(
+                    f"/v1/approvals/{approval_id}/approve",
+                    headers={"Authorization": f"Bearer {approver_tok}"},
+                )
+            ).status_code == 200
+
+        async with env.open_mcp(
+            triage_tok,
+            headers={
+                "Idempotency-Key": "idem-hitl-crash",
+                "X-Approval-Id": approval_id,
+                "X-Incident-Id": inc_id,
+            },
+        ) as session:
+            exec_res = await session.call_tool("github__post_pr_comment", comment_args)
+            assert not exec_res.isError
+
+        # Simulate idempotency entry reverted to stale in_progress (crash right before complete())
+        from apps.shared.db.models import IdempotencyLedger
+
+        async with env.session_factory() as db_session:
+            await db_session.execute(
+                sa.update(IdempotencyLedger)
+                .where(IdempotencyLedger.idempotency_key == "idem-hitl-crash")
+                .values(
+                    status="in_progress",
+                    response_payload=None,
+                    lease_expires_at=env.clock.utc_now() - timedelta(seconds=5),
+                )
+            )
+            await db_session.commit()
+
+        mutations_before = len(env.github_store.mutations)
+        async with env.open_mcp(
+            triage_tok,
+            headers={
+                "Idempotency-Key": "idem-hitl-crash",
+                "X-Approval-Id": approval_id,
+                "X-Incident-Id": inc_id,
+            },
+        ) as session:
+            retry_hitl = await session.call_tool("github__post_pr_comment", comment_args)
+            assert retry_hitl.isError
+            assert _parse_tool_result(retry_hitl)["code"] == "APPROVAL_ALREADY_CONSUMED"
+        assert len(env.github_store.mutations) == mutations_before

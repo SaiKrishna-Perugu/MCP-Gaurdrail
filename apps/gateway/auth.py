@@ -1,16 +1,27 @@
 """JWT authentication, bearer extraction, and per-request context propagation."""
 
+import asyncio
+import json
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+import httpx
 import jwt
 from pydantic import BaseModel
 
 from apps.shared.contracts import ErrorCode, GuardrailError, Principal
+from apps.shared.http_utils import validate_base_url
 
-_SUPPORTED_ALGORITHMS: frozenset[str] = frozenset({"HS256", "HS384", "HS512"})
+_SYMMETRIC_ALGORITHMS: frozenset[str] = frozenset({"HS256", "HS384", "HS512"})
+_ASYMMETRIC_ALGORITHMS: frozenset[str] = frozenset({"RS256", "ES256", "EdDSA"})
+_SUPPORTED_ALGORITHMS: frozenset[str] = _SYMMETRIC_ALGORITHMS | _ASYMMETRIC_ALGORITHMS
+_MAX_JWKS_BYTES = 262_144
 
 
 class RequestContext(BaseModel):
@@ -28,6 +39,170 @@ request_context_var: ContextVar[RequestContext | None] = ContextVar(
     "request_context",
     default=None,
 )
+
+
+def _load_pem_key(raw: str) -> str:
+    """Load a PEM key from an inline string (unescaping \\n) or a filesystem path."""
+    candidate = raw.strip()
+    if not candidate:
+        raise ValueError("PEM key value must not be empty")
+    if "-----BEGIN " in candidate:
+        return candidate.replace("\\n", "\n").strip()
+    key_path = Path(candidate)
+    if not key_path.is_file():
+        raise ValueError(f"PEM key file not found: {candidate}")
+    loaded = key_path.read_text(encoding="utf-8").strip()
+    if not loaded:
+        raise ValueError(f"PEM key file is empty: {candidate}")
+    return loaded
+
+
+class _SafeJWKSClient:
+    """SSRF-safe, bounded, TTL-cached JWKS client with key-rotation cooldown."""
+
+    def __init__(
+        self,
+        jwks_url: str,
+        *,
+        cache_ttl_seconds: int = 300,
+        expected_algorithm: str | None = None,
+        refresh_cooldown_seconds: float = 10.0,
+        transport: httpx.BaseTransport | None = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._jwks_url = validate_base_url(jwks_url, allow_http=False)
+        if cache_ttl_seconds <= 0:
+            raise ValueError("cache_ttl_seconds must be positive")
+        self._cache_ttl_seconds = cache_ttl_seconds
+        self._expected_algorithm = expected_algorithm
+        self._refresh_cooldown_seconds = refresh_cooldown_seconds
+        self._transport = transport
+        self._clock = monotonic_clock
+        self._lock = threading.Lock()
+        self._jwk_set: jwt.PyJWKSet | None = None
+        self._fetched_at: float | None = None
+        self._last_forced_refresh_at: float | None = None
+
+    def _fetch_jwk_set(self) -> jwt.PyJWKSet:
+        client_kwargs: dict[str, Any] = {
+            "follow_redirects": False,
+            "timeout": 5.0,
+        }
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+
+        with httpx.Client(**client_kwargs) as client, client.stream("GET", self._jwks_url) as resp:
+            if resp.status_code >= 400:
+                raise GuardrailError(
+                    ErrorCode.UNAUTHORIZED,
+                    f"Failed to fetch JWKS endpoint (HTTP {resp.status_code})",
+                    status_code=401,
+                )
+            raw_len = resp.headers.get("content-length")
+            if raw_len is not None:
+                try:
+                    if int(raw_len) > _MAX_JWKS_BYTES:
+                        raise GuardrailError(
+                            ErrorCode.UNAUTHORIZED,
+                            "JWKS response exceeds maximum allowed size",
+                            status_code=401,
+                        )
+                except ValueError:
+                    pass
+
+            buf = bytearray()
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > _MAX_JWKS_BYTES:
+                    raise GuardrailError(
+                        ErrorCode.UNAUTHORIZED,
+                        "JWKS response exceeds maximum allowed size",
+                        status_code=401,
+                    )
+                buf.extend(chunk)
+
+        try:
+            payload = json.loads(bytes(buf).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JWKS payload must be a JSON object")
+            return jwt.PyJWKSet.from_dict(payload)
+        except (UnicodeDecodeError, json.JSONDecodeError, jwt.PyJWKSetError, ValueError) as exc:
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                f"Invalid JWKS document: {exc}",
+                status_code=401,
+            ) from exc
+
+    @staticmethod
+    def _find_key(jwk_set: jwt.PyJWKSet, kid: str | None) -> jwt.PyJWK | None:
+        keys = jwk_set.keys
+        if kid is not None:
+            for item in keys:
+                if item.key_id == kid:
+                    return item
+            return None
+        if len(keys) == 1:
+            return keys[0]
+        return None
+
+    def get_signing_key_from_jwt(self, token: str) -> jwt.PyJWK:
+        """Resolve the signing JWK for a JWT, enforcing TTL caching and rotation cooldown."""
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.InvalidTokenError as exc:
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                f"Malformed JWT header: {exc}",
+                status_code=401,
+            ) from exc
+
+        raw_kid = header.get("kid")
+        kid = raw_kid if isinstance(raw_kid, str) and raw_kid.strip() else None
+
+        with self._lock:
+            now = self._clock()
+            cache_expired = (
+                self._jwk_set is None
+                or self._fetched_at is None
+                or (now - self._fetched_at) >= self._cache_ttl_seconds
+            )
+            if cache_expired or self._jwk_set is None:
+                self._jwk_set = self._fetch_jwk_set()
+                self._fetched_at = now
+
+            jwk_set = self._jwk_set
+            matched = self._find_key(jwk_set, kid)
+            if matched is None and kid is not None:
+                cooldown_ok = (
+                    self._last_forced_refresh_at is None
+                    or (now - self._last_forced_refresh_at) >= self._refresh_cooldown_seconds
+                )
+                if cooldown_ok:
+                    self._last_forced_refresh_at = now
+                    self._jwk_set = self._fetch_jwk_set()
+                    self._fetched_at = now
+                    matched = self._find_key(self._jwk_set, kid)
+
+        if matched is None:
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                f"Signing key not found in JWKS for kid={kid!r}",
+                status_code=401,
+            )
+
+        jwk_alg = matched.algorithm_name
+        if (
+            self._expected_algorithm is not None
+            and isinstance(jwk_alg, str)
+            and jwk_alg != self._expected_algorithm
+        ):
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                f"JWK algorithm {jwk_alg!r} does not match expected {self._expected_algorithm!r}",
+                status_code=401,
+            )
+        return matched
 
 
 def extract_bearer_token(authorization_header: str | None) -> str:
@@ -52,7 +227,9 @@ def create_access_token(
     *,
     sub: str,
     tenant_id: str,
-    secret: str,
+    secret: str | None = None,
+    private_key: str | None = None,
+    kid: str | None = None,
     roles: list[str] | None = None,
     role: str | None = None,
     algorithm: str = "HS256",
@@ -65,10 +242,22 @@ def create_access_token(
     extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """Mint a signed JWT access token containing required guardrail claims."""
-    if not secret:
-        raise ValueError("JWT secret must not be empty")
     if algorithm not in _SUPPORTED_ALGORITHMS:
         raise ValueError(f"Unsupported JWT algorithm: {algorithm!r}")
+
+    signing_key: str
+    if algorithm in _SYMMETRIC_ALGORITHMS:
+        if private_key is not None:
+            raise ValueError("Cannot pass private_key with symmetric JWT algorithm")
+        if not secret:
+            raise ValueError("JWT secret must not be empty")
+        signing_key = secret
+    else:
+        if secret is not None:
+            raise ValueError("Cannot pass secret with asymmetric JWT algorithm")
+        if not private_key:
+            raise ValueError("JWT private_key must not be empty for asymmetric algorithm")
+        signing_key = _load_pem_key(private_key)
 
     resolved_roles = list(roles) if roles is not None else ([role] if role is not None else [])
     if not resolved_roles or any(not isinstance(r, str) or not r.strip() for r in resolved_roles):
@@ -92,7 +281,8 @@ def create_access_token(
     if extra_claims:
         payload.update(extra_claims)
 
-    return jwt.encode(payload, secret, algorithm=algorithm)
+    headers = {"kid": kid} if kid else None
+    return jwt.encode(payload, signing_key, algorithm=algorithm, headers=headers)
 
 
 class JWTAuthenticator:
@@ -101,16 +291,54 @@ class JWTAuthenticator:
     def __init__(
         self,
         *,
-        secret: str,
+        secret: str | None = None,
+        public_key: str | None = None,
+        jwks_url: str | None = None,
+        jwk_client: Any | None = None,
+        jwks_cache_ttl_seconds: int = 300,
         algorithm: str = "HS256",
         issuer: str = "mcp-guardrail",
         audience: str = "mcp-guardrail-gateway",
     ) -> None:
-        if not secret:
-            raise ValueError("JWT secret must not be empty")
         if algorithm.lower() == "none" or algorithm not in _SUPPORTED_ALGORITHMS:
             raise ValueError(f"Unsafe or unsupported JWT algorithm configured: {algorithm!r}")
-        self._secret = secret
+
+        has_secret = bool(secret and secret.strip())
+        has_public_key = bool(public_key and public_key.strip())
+        has_jwks_url = bool(jwks_url and jwks_url.strip())
+        has_jwk_client = jwk_client is not None
+
+        self._secret: str | None = None
+        self._public_key: str | None = None
+        self._jwk_client: Any | None = None
+
+        if algorithm in _SYMMETRIC_ALGORITHMS:
+            if has_public_key or has_jwks_url or has_jwk_client:
+                raise ValueError(
+                    "Cannot mix symmetric JWT algorithm with asymmetric public_key/jwks config"
+                )
+            if not has_secret:
+                raise ValueError("JWT secret must not be empty")
+            self._secret = secret
+        else:
+            if has_secret:
+                raise ValueError("Cannot mix asymmetric JWT algorithm with symmetric secret config")
+            configured_sources = int(has_public_key) + int(has_jwks_url) + int(has_jwk_client)
+            if configured_sources != 1:
+                raise ValueError(
+                    "Asymmetric JWT requires exactly one of public_key, jwks_url, or jwk_client"
+                )
+            if public_key is not None and public_key.strip():
+                self._public_key = _load_pem_key(public_key)
+            elif jwks_url is not None and jwks_url.strip():
+                self._jwk_client = _SafeJWKSClient(
+                    jwks_url,
+                    cache_ttl_seconds=jwks_cache_ttl_seconds,
+                    expected_algorithm=algorithm,
+                )
+            else:
+                self._jwk_client = jwk_client
+
         self._algorithm = algorithm
         self._issuer = issuer
         self._audience = audience
@@ -141,10 +369,46 @@ class JWTAuthenticator:
                 status_code=401,
             )
 
+        verify_key: Any
+        if self._secret is not None:
+            verify_key = self._secret
+        elif self._public_key is not None:
+            verify_key = self._public_key
+        elif self._jwk_client is not None:
+            try:
+                signing_key = self._jwk_client.get_signing_key_from_jwt(token)
+            except GuardrailError:
+                raise
+            except (
+                jwt.PyJWKClientError,
+                jwt.InvalidTokenError,
+                httpx.HTTPError,
+                ValueError,
+            ) as exc:
+                raise GuardrailError(
+                    ErrorCode.UNAUTHORIZED,
+                    f"JWKS key resolution failed: {exc}",
+                    status_code=401,
+                ) from exc
+            jwk_alg = getattr(signing_key, "algorithm_name", None)
+            if isinstance(jwk_alg, str) and jwk_alg != self._algorithm:
+                raise GuardrailError(
+                    ErrorCode.UNAUTHORIZED,
+                    f"JWK algorithm {jwk_alg!r} does not match expected {self._algorithm!r}",
+                    status_code=401,
+                )
+            verify_key = signing_key.key
+        else:
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                "JWT authenticator has no verification key configured",
+                status_code=401,
+            )
+
         try:
             claims = jwt.decode(
                 token,
-                self._secret,
+                verify_key,
                 algorithms=[self._algorithm],
                 issuer=self._issuer,
                 audience=self._audience,
@@ -220,3 +484,9 @@ class JWTAuthenticator:
             email=email,
             jti=jti.strip(),
         )
+
+    async def averify_token(self, token: str) -> Principal:
+        """Asynchronously verify a JWT, offloading JWKS HTTP lookups to a worker thread."""
+        if self._jwk_client is not None:
+            return await asyncio.to_thread(self.verify_token, token)
+        return self.verify_token(token)

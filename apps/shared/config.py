@@ -23,6 +23,9 @@ class GatewaySettings(BaseSettings):
     DATABASE_URL: str = "sqlite+aiosqlite:///./mcp_guardrail.db"
 
     JWT_SECRET: str | None = None
+    JWT_PUBLIC_KEY: str | None = None
+    JWT_JWKS_URL: str | None = None
+    JWT_JWKS_CACHE_TTL_SECONDS: int = 300
     JWT_ALGORITHM: str = "HS256"
     JWT_ISSUER: str = "mcp-guardrail"
     JWT_AUDIENCE: str = "mcp-guardrail-gateway"
@@ -59,6 +62,12 @@ class GatewaySettings(BaseSettings):
 
     MAX_REQUEST_BYTES: int = 262144
     DOWNSTREAM_TIMEOUT_SECONDS: float = 15.0
+    RATE_LIMIT_BACKEND: str = "memory"
+    REDIS_URL: str | None = None
+    RATE_LIMIT_FAIL_CLOSED: bool = True
+    IDEMPOTENCY_IN_PROGRESS_LEASE_SECONDS: int | None = None
+    EMBEDDING_BACKEND: str = "semantic_local"
+    EMBEDDING_MODEL: str = "gemini-embedding-001"
     CORS_ALLOWED_ORIGINS: list[str] = Field(
         default_factory=lambda: ["http://localhost:3000", "http://localhost:5173"]
     )

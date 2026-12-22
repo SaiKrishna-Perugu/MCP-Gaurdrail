@@ -22,6 +22,7 @@ class PolicyDefaults(BaseModel):
 
     approval_ttl_seconds: int = 900
     idempotency_ttl_seconds: int = 86400
+    idempotency_in_progress_lease_seconds: int = 60
     rate_limit_rpm: int = 60
     max_tool_calls_per_incident: int = 20
     max_cost_microusd_per_incident: int = 500000

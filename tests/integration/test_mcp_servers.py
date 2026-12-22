@@ -363,6 +363,18 @@ async def test_runbooks_server_mcp_tools_and_hybrid_rrf_search() -> None:
             assert search_db["results"][0]["doc_id"] == "rb-payments-db-pool"
             assert search_db["results"][0]["score"] > 0.0
 
+            semantic_db = _extract_tool_json(
+                await session.call_tool(
+                    "search_runbooks",
+                    {
+                        "query": "DB pool ran out",
+                        "top_k": 3,
+                    },
+                )
+            )
+            assert semantic_db["count"] >= 1
+            assert semantic_db["results"][0]["doc_id"] == "rb-payments-db-pool"
+
             search_redis = _extract_tool_json(
                 await session.call_tool(
                     "search_runbooks",

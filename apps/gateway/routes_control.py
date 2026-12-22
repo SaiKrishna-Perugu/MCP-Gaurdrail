@@ -165,9 +165,9 @@ def build_control_router(
     """Build the FastAPI APIRouter for Control Plane, health, and Prometheus metrics."""
     router = APIRouter()
 
-    def _authenticate(authorization: str | None) -> Principal:
+    async def _authenticate(authorization: str | None) -> Principal:
         token = extract_bearer_token(authorization)
-        return authenticator.verify_token(token)
+        return await authenticator.averify_token(token)
 
     def _require_permission(principal: Principal, permission: str) -> None:
         if not policy.has_control_plane_permission(principal, permission):
@@ -215,7 +215,7 @@ def build_control_router(
         authorization: str | None = Header(default=None),
         x_correlation_id: str | None = Header(default=None),
     ) -> IncidentDTO:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         _require_permission(principal, "incidents:create")
         session_factory = request.app.state.session_factory
         cid = _correlation(x_correlation_id)
@@ -252,7 +252,7 @@ def build_control_router(
         limit: int = Query(default=50, ge=1, le=200),
         authorization: str | None = Header(default=None),
     ) -> list[IncidentDTO]:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         _require_permission(principal, "incidents:read")
         session_factory = request.app.state.session_factory
         async with session_factory() as session:
@@ -265,7 +265,7 @@ def build_control_router(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> IncidentDTO:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         _require_permission(principal, "incidents:read")
         session_factory = request.app.state.session_factory
         async with session_factory() as session:
@@ -286,7 +286,7 @@ def build_control_router(
         authorization: str | None = Header(default=None),
         x_correlation_id: str | None = Header(default=None),
     ) -> BudgetUsageResponse:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         _require_permission(principal, "incidents:report_usage")
         session_factory = request.app.state.session_factory
         cid = _correlation(x_correlation_id)
@@ -348,7 +348,7 @@ def build_control_router(
         limit: int = Query(default=50, ge=1, le=200),
         authorization: str | None = Header(default=None),
     ) -> list[ApprovalDTO]:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         _require_permission(principal, "approvals:read")
         session_factory = request.app.state.session_factory
         async with session_factory() as session:
@@ -363,7 +363,7 @@ def build_control_router(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> ApprovalDTO:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         _require_permission(principal, "approvals:read")
         session_factory = request.app.state.session_factory
         async with session_factory() as session:
@@ -384,7 +384,7 @@ def build_control_router(
         authorization: str | None = Header(default=None),
         x_correlation_id: str | None = Header(default=None),
     ) -> ApprovalDTO:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         if not policy.can_approve(principal):
             raise GuardrailError(
                 ErrorCode.FORBIDDEN,
@@ -430,7 +430,7 @@ def build_control_router(
         authorization: str | None = Header(default=None),
         x_correlation_id: str | None = Header(default=None),
     ) -> ApprovalDTO:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         if not policy.can_reject(principal):
             raise GuardrailError(
                 ErrorCode.FORBIDDEN,
@@ -474,7 +474,7 @@ def build_control_router(
         limit: int = Query(default=100, ge=1, le=500),
         authorization: str | None = Header(default=None),
     ) -> list[ToolCallAuditRecord]:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         if not policy.can_read_audit(principal):
             raise GuardrailError(
                 ErrorCode.FORBIDDEN,
@@ -491,7 +491,7 @@ def build_control_router(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> AuditVerifyResponse:
-        principal = _authenticate(authorization)
+        principal = await _authenticate(authorization)
         if not policy.can_verify_audit(principal):
             raise GuardrailError(
                 ErrorCode.FORBIDDEN,

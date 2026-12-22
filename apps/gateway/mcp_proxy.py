@@ -17,7 +17,7 @@ from apps.gateway.downstream.client import DownstreamClientManager
 from apps.gateway.downstream.registry import DownstreamToolEntry
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.policy import PolicyEngine
-from apps.gateway.rate_limit import RateLimiter
+from apps.gateway.rate_limit import AsyncRateLimiter
 from apps.shared.canonical import CanonicalizationError, compute_args_fingerprint
 from apps.shared.contracts import ErrorCode, GuardrailError
 from apps.shared.db.models import Approval, IdempotencyLedger
@@ -135,13 +135,19 @@ def create_mcp_server(
     downstream: DownstreamClientManager,
     policy: PolicyEngine,
     session_factory: async_sessionmaker[AsyncSession],
-    rate_limiter: RateLimiter,
+    rate_limiter: AsyncRateLimiter,
     metrics: GatewayMetrics,
+    idempotency_lease_seconds: int | None = None,
     utc_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     monotonic_clock: Callable[[], float] = time.monotonic,
 ) -> Server[Any, Any]:
     """Create the low-level MCP Server enforcing deterministic guardrails on all tool calls."""
     server: Server[Any, Any] = Server("mcp-guardrail-gateway")
+    effective_lease_seconds = (
+        idempotency_lease_seconds
+        if idempotency_lease_seconds is not None
+        else policy.defaults.idempotency_in_progress_lease_seconds
+    )
 
     async def handle_list_tools(_req: types.ListToolsRequest) -> types.ServerResult:
         ctx: RequestContext | None = request_context_var.get()
@@ -382,7 +388,10 @@ def create_mcp_server(
                             {"idempotency_key": idempotency_key},
                         )
 
-                    if existing_idem.status == "in_progress":
+                    if existing_idem.status == "in_progress" and (
+                        existing_idem.lease_expires_at is None
+                        or existing_idem.lease_expires_at > now
+                    ):
                         return _error_result(
                             ErrorCode.IDEMPOTENCY_IN_PROGRESS,
                             "Request with this Idempotency-Key is currently in progress",
@@ -572,6 +581,7 @@ def create_mcp_server(
                     tool_name=tool_name,
                     args_hash=args_hash,
                     ttl_seconds=policy.defaults.idempotency_ttl_seconds,
+                    lease_seconds=effective_lease_seconds,
                     now=now,
                 )
                 if claim_status == "conflict":
@@ -674,6 +684,7 @@ def create_mcp_server(
                             "source": tool_name,
                             "matched_patterns": scan_result.matched_patterns,
                             "risk_score": scan_result.risk_score,
+                            "classifier_score": scan_result.classifier_score,
                             "delimiters_neutralized": scan_result.delimiters_neutralized,
                         },
                         now=utc_clock(),
@@ -688,6 +699,7 @@ def create_mcp_server(
                         "injection_detected": scan_result.suspicious,
                         "injection_signals": scan_result.matched_patterns,
                         "risk_score": scan_result.risk_score,
+                        "classifier_score": scan_result.classifier_score,
                         "delimiters_neutralized": scan_result.delimiters_neutralized,
                     }
                 else:

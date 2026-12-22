@@ -16,10 +16,10 @@ from mcp.client.streamable_http import streamablehttp_client
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from apps.gateway.app import create_gateway_app
-from apps.gateway.auth import create_access_token
+from apps.gateway.auth import JWTAuthenticator, create_access_token
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.policy import PolicyEngine
-from apps.gateway.rate_limit import RateLimiter
+from apps.gateway.rate_limit import AsyncRateLimiter
 from apps.mcp_servers.github_server import GitHubStore
 from apps.mcp_servers.github_server import create_app as create_github_app
 from apps.mcp_servers.logs_server import LogsStore
@@ -162,7 +162,9 @@ class GatewayTestEnv:
 async def build_gateway_test_env(
     *,
     policy_engine: PolicyEngine | None = None,
-    rate_limiter: RateLimiter | None = None,
+    rate_limiter: AsyncRateLimiter | None = None,
+    authenticator: JWTAuthenticator | None = None,
+    settings_override: GatewaySettings | None = None,
     max_request_bytes: int = 262144,
     extra_downstream_configs: Callable[
         [LogsStore, GitHubStore, async_sessionmaker[AsyncSession]],
@@ -179,10 +181,14 @@ async def build_gateway_test_env(
     logs_store = LogsStore()
     github_store = GitHubStore()
 
-    settings = GatewaySettings(
-        ENVIRONMENT="test",
-        JWT_SECRET=TEST_JWT_SECRET,
-        MAX_REQUEST_BYTES=max_request_bytes,
+    settings = (
+        settings_override
+        if settings_override is not None
+        else GatewaySettings(
+            ENVIRONMENT="test",
+            JWT_SECRET=TEST_JWT_SECRET,
+            MAX_REQUEST_BYTES=max_request_bytes,
+        )
     )
 
     async with AsyncExitStack() as stack:
@@ -226,6 +232,7 @@ async def build_gateway_test_env(
             downstream_configs=configs,
             policy=policy_engine,
             rate_limiter=rate_limiter,
+            authenticator=authenticator,
             utc_clock=clock.utc_now,
             monotonic_clock=clock.monotonic_now,
         )

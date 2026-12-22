@@ -83,6 +83,7 @@ class IdempotencyLedger(Base):
             "idempotency_key",
             name="uq_idempotency_tenant_key",
         ),
+        sa.Index("ix_idempotency_ledger_status_lease", "status", "lease_expires_at"),
     )
 
     id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
@@ -93,6 +94,9 @@ class IdempotencyLedger(Base):
     status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="in_progress")
     response_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
     error_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime, nullable=True, index=True
+    )
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(

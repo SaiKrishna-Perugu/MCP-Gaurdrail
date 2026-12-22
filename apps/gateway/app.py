@@ -19,6 +19,7 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from apps.gateway.auth import (
+    _SYMMETRIC_ALGORITHMS,
     JWTAuthenticator,
     RequestContext,
     extract_bearer_token,
@@ -29,7 +30,7 @@ from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.mcp_proxy import create_mcp_server
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.policy import PolicyEngine
-from apps.gateway.rate_limit import RateLimiter
+from apps.gateway.rate_limit import AsyncRateLimiter, build_rate_limiter
 from apps.gateway.routes_control import build_control_router
 from apps.mcp_servers.auth_middleware import resolve_service_token
 from apps.shared.config import GatewaySettings, get_settings
@@ -166,7 +167,7 @@ class _McpGuardMiddleware:
 
         try:
             token = extract_bearer_token(headers.get("authorization"))
-            principal = self._authenticator.verify_token(token)
+            principal = await self._authenticator.averify_token(token)
         except GuardrailError as exc:
             await _send_json_error(
                 scope,
@@ -244,33 +245,56 @@ class _McpGuardMiddleware:
             request_context_var.reset(ctx_token)
 
 
+def _build_authenticator(cfg: GatewaySettings) -> JWTAuthenticator:
+    if cfg.JWT_ALGORITHM in _SYMMETRIC_ALGORITHMS:
+        return JWTAuthenticator(
+            secret=cfg.require_jwt_secret(),
+            algorithm=cfg.JWT_ALGORITHM,
+            issuer=cfg.JWT_ISSUER,
+            audience=cfg.JWT_AUDIENCE,
+        )
+    return JWTAuthenticator(
+        public_key=cfg.JWT_PUBLIC_KEY,
+        jwks_url=cfg.JWT_JWKS_URL,
+        jwks_cache_ttl_seconds=cfg.JWT_JWKS_CACHE_TTL_SECONDS,
+        algorithm=cfg.JWT_ALGORITHM,
+        issuer=cfg.JWT_ISSUER,
+        audience=cfg.JWT_AUDIENCE,
+    )
+
+
 def create_gateway_app(
     *,
     settings: GatewaySettings | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     downstream_configs: list[DownstreamServerConfig] | None = None,
     policy: PolicyEngine | None = None,
-    rate_limiter: RateLimiter | None = None,
+    rate_limiter: AsyncRateLimiter | None = None,
+    authenticator: JWTAuthenticator | None = None,
     metrics: GatewayMetrics | None = None,
     utc_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     monotonic_clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     """Create the FastAPI MCP Policy Gateway + Control Plane application."""
     cfg = settings if settings is not None else get_settings()
-    jwt_secret = cfg.require_jwt_secret()
 
-    authenticator = JWTAuthenticator(
-        secret=jwt_secret,
-        algorithm=cfg.JWT_ALGORITHM,
-        issuer=cfg.JWT_ISSUER,
-        audience=cfg.JWT_AUDIENCE,
-    )
+    active_authenticator = authenticator if authenticator is not None else _build_authenticator(cfg)
     active_policy = policy if policy is not None else PolicyEngine.from_yaml_file(cfg.POLICY_PATH)
     active_metrics = metrics if metrics is not None else GatewayMetrics()
-    active_rate_limiter = (
+    owned_rate_limiter = rate_limiter is None
+    active_rate_limiter: AsyncRateLimiter = (
         rate_limiter
         if rate_limiter is not None
-        else RateLimiter(limit=active_policy.defaults.rate_limit_rpm, clock=monotonic_clock)
+        else build_rate_limiter(
+            cfg,
+            limit=active_policy.defaults.rate_limit_rpm,
+            monotonic_clock=monotonic_clock,
+        )
+    )
+    effective_lease_seconds = (
+        cfg.IDEMPOTENCY_IN_PROGRESS_LEASE_SECONDS
+        if cfg.IDEMPOTENCY_IN_PROGRESS_LEASE_SECONDS is not None
+        else active_policy.defaults.idempotency_in_progress_lease_seconds
     )
 
     owned_engine: AsyncEngine | None = None
@@ -295,6 +319,7 @@ def create_gateway_app(
         session_factory=active_session_factory,
         rate_limiter=active_rate_limiter,
         metrics=active_metrics,
+        idempotency_lease_seconds=effective_lease_seconds,
         utc_clock=utc_clock,
         monotonic_clock=monotonic_clock,
     )
@@ -322,6 +347,8 @@ def create_gateway_app(
             async with session_manager.run():
                 yield
         finally:
+            if owned_rate_limiter:
+                await active_rate_limiter.aclose()
             if owned_engine is not None:
                 await owned_engine.dispose()
             if tracing_enabled:
@@ -336,7 +363,7 @@ def create_gateway_app(
     app.state.downstream = downstream
     app.state.policy = active_policy
     app.state.metrics = active_metrics
-    app.state.authenticator = authenticator
+    app.state.authenticator = active_authenticator
     app.state.rate_limiter = active_rate_limiter
 
     @app.exception_handler(GuardrailError)
@@ -354,7 +381,7 @@ def create_gateway_app(
 
     app.add_middleware(
         _McpGuardMiddleware,
-        authenticator=authenticator,
+        authenticator=active_authenticator,
         session_manager=session_manager,
         max_request_bytes=cfg.MAX_REQUEST_BYTES,
     )
@@ -367,7 +394,7 @@ def create_gateway_app(
     )
 
     control_router = build_control_router(
-        authenticator=authenticator,
+        authenticator=active_authenticator,
         policy=active_policy,
         metrics=active_metrics,
         utc_clock=utc_clock,

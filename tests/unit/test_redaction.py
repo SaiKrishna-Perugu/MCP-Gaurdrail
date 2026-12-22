@@ -96,3 +96,86 @@ def test_redacts_stringified_nested_json_preserving_valid_json() -> None:
     parsed_inner = json.loads(parsed_outer["nested"])
     assert parsed_inner["token"] == "[REDACTED:SENSITIVE_KEY]"
     assert parsed_inner["ok"] is True
+
+
+def _make_verhoeff_aadhaar(first_11: str) -> str:
+    d_tbl = (
+        (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+        (1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
+        (2, 3, 4, 0, 1, 7, 8, 9, 5, 6),
+        (3, 4, 0, 1, 2, 8, 9, 5, 6, 7),
+        (4, 0, 1, 2, 3, 9, 5, 6, 7, 8),
+        (5, 9, 8, 7, 6, 0, 4, 3, 2, 1),
+        (6, 5, 9, 8, 7, 1, 0, 4, 3, 2),
+        (7, 6, 5, 9, 8, 2, 1, 0, 4, 3),
+        (8, 7, 6, 5, 9, 3, 2, 1, 0, 4),
+        (9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+    )
+    p_tbl = (
+        (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+        (1, 5, 7, 6, 2, 8, 3, 0, 9, 4),
+        (5, 8, 0, 3, 7, 9, 6, 1, 4, 2),
+        (8, 9, 1, 6, 0, 4, 3, 5, 2, 7),
+        (9, 4, 5, 3, 1, 2, 6, 8, 7, 0),
+        (4, 2, 8, 6, 5, 7, 3, 9, 0, 1),
+        (2, 7, 9, 3, 8, 0, 6, 4, 1, 5),
+        (7, 0, 4, 6, 9, 1, 3, 2, 5, 8),
+    )
+    inv_tbl = (0, 4, 3, 2, 1, 5, 6, 7, 8, 9)
+    c = 0
+    for idx, ch in enumerate(reversed(first_11)):
+        c = d_tbl[c][p_tbl[(idx + 1) % 8][int(ch)]]
+    return f"{first_11}{inv_tbl[c]}"
+
+
+def test_redacts_password_phrases_respecting_stopwords_and_redacted_tokens() -> None:
+    payload = {
+        "secret_phrase": "User login failed because password is hunter2 in payload",
+        "eq_phrase": "config password=mySecret99!",
+        "stopword_req": "Validation failed: password is required.",
+        "stopword_inv": "Auth error: password is invalid or expired",
+        "stopword_miss": "password is missing and password is empty",
+        "already": "password is [REDACTED:SENSITIVE_KEY]",
+    }
+    redacted, summary = redact_value(payload)
+
+    assert redacted["secret_phrase"] == (
+        "User login failed because password is [REDACTED:PASSWORD_PHRASE] in payload"
+    )
+    assert redacted["eq_phrase"] == "config password=[REDACTED:PASSWORD_PHRASE]!"
+    assert redacted["stopword_req"] == payload["stopword_req"]
+    assert redacted["stopword_inv"] == payload["stopword_inv"]
+    assert redacted["stopword_miss"] == payload["stopword_miss"]
+    assert redacted["already"] == payload["already"]
+    assert "PASSWORD_PHRASE" in summary.categories
+    assert summary.patterns_redacted == 2
+
+
+def test_redacts_indian_pan_and_verhoeff_valid_aadhaar_only() -> None:
+    valid_aadhaar = _make_verhoeff_aadhaar("23456789012")
+    invalid_last = str((int(valid_aadhaar[-1]) + 1) % 10)
+    invalid_aadhaar = f"{valid_aadhaar[:-1]}{invalid_last}"
+    spaced_valid = f"{valid_aadhaar[:4]} {valid_aadhaar[4:8]} {valid_aadhaar[8:]}"
+    hyphen_valid = f"{valid_aadhaar[:4]}-{valid_aadhaar[4:8]}-{valid_aadhaar[8:]}"
+
+    payload = {
+        "pan": "Customer PAN ABCDE1234F verified",
+        "aadhaar_plain": f"uid={valid_aadhaar}",
+        "aadhaar_spaced": f"uid={spaced_valid}",
+        "aadhaar_hyphen": f"uid={hyphen_valid}",
+        "aadhaar_invalid": f"build_id={invalid_aadhaar}",
+        "leading_zero_or_one": "1234 5678 9012",
+        "cc_with_spaces": "4532 0151 1283 0366",
+    }
+    redacted, summary = redact_value(payload)
+
+    assert redacted["pan"] == "Customer PAN [REDACTED:IN_PAN] verified"
+    assert redacted["aadhaar_plain"] == "uid=[REDACTED:IN_AADHAAR]"
+    assert redacted["aadhaar_spaced"] == "uid=[REDACTED:IN_AADHAAR]"
+    assert redacted["aadhaar_hyphen"] == "uid=[REDACTED:IN_AADHAAR]"
+    assert redacted["aadhaar_invalid"] == f"build_id={invalid_aadhaar}"
+    assert redacted["leading_zero_or_one"] == "1234 5678 9012"
+    assert redacted["cc_with_spaces"] == "[REDACTED:CREDIT_CARD]"
+    assert "IN_PAN" in summary.categories
+    assert "IN_AADHAAR" in summary.categories
+    assert "CREDIT_CARD" in summary.categories
