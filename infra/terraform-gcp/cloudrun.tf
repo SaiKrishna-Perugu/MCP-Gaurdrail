@@ -569,15 +569,15 @@ resource "google_cloud_run_v2_service" "gateway" {
       }
       env {
         name  = "MCP_LOGS_URL"
-        value = "${google_cloud_run_v2_service.logs_server[0].uri}/mcp"
+        value = "https://${local.logs_host}/mcp"
       }
       env {
         name  = "MCP_GITHUB_URL"
-        value = "${google_cloud_run_v2_service.github_server[0].uri}/mcp"
+        value = "https://${local.github_host}/mcp"
       }
       env {
         name  = "MCP_RUNBOOKS_URL"
-        value = "${google_cloud_run_v2_service.runbooks_server[0].uri}/mcp"
+        value = "https://${local.runbooks_host}/mcp"
       }
 
       env {
@@ -635,6 +635,9 @@ resource "google_cloud_run_v2_service" "gateway" {
     google_cloud_run_v2_service.logs_server,
     google_cloud_run_v2_service.github_server,
     google_cloud_run_v2_service.runbooks_server,
+    google_cloud_run_v2_service_iam_member.gateway_invokes_logs,
+    google_cloud_run_v2_service_iam_member.gateway_invokes_github,
+    google_cloud_run_v2_service_iam_member.gateway_invokes_runbooks,
   ]
 }
 
@@ -747,21 +750,15 @@ resource "google_cloud_run_v2_job" "agent_worker" {
             }
           }
         }
-        env {
-          name = "ANTHROPIC_API_KEY"
-          value_source {
-            secret_key_ref {
-              secret  = google_secret_manager_secret.anthropic_api_key.secret_id
-              version = "latest"
-            }
-          }
-        }
-        env {
-          name = "GEMINI_API_KEY"
-          value_source {
-            secret_key_ref {
-              secret  = google_secret_manager_secret.gemini_api_key.secret_id
-              version = "latest"
+        dynamic "env" {
+          for_each = contains([var.llm_primary_provider, var.llm_fallback_provider], "anthropic") ? [1] : []
+          content {
+            name = "ANTHROPIC_API_KEY"
+            value_source {
+              secret_key_ref {
+                secret  = google_secret_manager_secret.anthropic_api_key.secret_id
+                version = "latest"
+              }
             }
           }
         }

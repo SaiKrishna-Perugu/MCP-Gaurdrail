@@ -13,3 +13,8 @@ evals/results.json
 dist/
 build/
 *.egg-info/
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+terraform.tfvars

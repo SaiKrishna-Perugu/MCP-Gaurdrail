@@ -211,6 +211,73 @@ def push_secret_version(
         ) from None
 
 
+def ensure_cloudsql_user(
+    *,
+    instance: str,
+    user: str,
+    password: str,
+    project_id: str,
+    gcloud_bin: str | None = None,
+) -> None:
+    """Create or update a Cloud SQL PostgreSQL user password with zero stdout leakage."""
+    bin_path = gcloud_bin or _resolve_gcloud_bin()
+    safe_instance = _validate_identifier(instance, "cloudsql_instance")
+    safe_user = _validate_sql_identifier(user, "db_user")
+    safe_project = _validate_identifier(project_id, "project_id")
+    create_proc = subprocess.run(  # noqa: S603
+        [
+            bin_path,
+            "sql",
+            "users",
+            "create",
+            safe_user,
+            "--instance",
+            safe_instance,
+            "--project",
+            safe_project,
+            "--password",
+            password,
+            "--quiet",
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if create_proc.returncode == 0:
+        return
+    if "already exists" not in (create_proc.stderr or "").lower():
+        raise RuntimeError(
+            f"Failed to create Cloud SQL user {safe_user!r} on {safe_instance!r} "
+            f"(exit={create_proc.returncode})"
+        )
+    update_proc = subprocess.run(  # noqa: S603
+        [
+            bin_path,
+            "sql",
+            "users",
+            "set-password",
+            safe_user,
+            "--instance",
+            safe_instance,
+            "--project",
+            safe_project,
+            "--password",
+            password,
+            "--quiet",
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if update_proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to update Cloud SQL user {safe_user!r} on {safe_instance!r} "
+            f"(exit={update_proc.returncode})"
+        )
+
+
 def bootstrap_secrets(
     *,
     project_id: str,
@@ -219,6 +286,8 @@ def bootstrap_secrets(
     checkpoint_db_host: str,
     gateway_db_user: str = "mcp_gateway",
     checkpoint_db_user: str = "mcp_checkpoint",
+    cloudsql_instance: str | None = None,
+    checkpoint_cloudsql_instance: str | None = None,
     jwt_issuer: str = "mcp-guardrail",
     jwt_audience: str = "mcp-guardrail-gateway",
     skip_existing: bool = False,
@@ -239,6 +308,29 @@ def bootstrap_secrets(
         jwt_audience=jwt_audience,
         environ=environ,
     )
+
+    if cloudsql_instance and not dry_run:
+        gw_dsn = payloads[f"{_validate_identifier(prefix, 'prefix')}-gateway-database-url"]
+        cp_dsn = payloads[f"{_validate_identifier(prefix, 'prefix')}-checkpoint-database-url"]
+        from urllib.parse import unquote_plus, urlsplit
+
+        gw_pass = unquote_plus(urlsplit(gw_dsn).password or "")
+        cp_pass = unquote_plus(urlsplit(cp_dsn).password or "")
+        ensure_cloudsql_user(
+            instance=cloudsql_instance,
+            user=gateway_db_user,
+            password=gw_pass,
+            project_id=safe_project,
+        )
+        print(f"[ok] Provisioned Cloud SQL user: {gateway_db_user} on {cloudsql_instance}")
+        cp_inst = checkpoint_cloudsql_instance or cloudsql_instance
+        ensure_cloudsql_user(
+            instance=cp_inst,
+            user=checkpoint_db_user,
+            password=cp_pass,
+            project_id=safe_project,
+        )
+        print(f"[ok] Provisioned Cloud SQL user: {checkpoint_db_user} on {cp_inst}")
 
     active_push = push_fn or (
         lambda name, val, proj: push_secret_version(name, val, project_id=proj)
@@ -284,6 +376,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--gateway-db-user", default="mcp_gateway")
     parser.add_argument("--checkpoint-db-user", default="mcp_checkpoint")
+    parser.add_argument(
+        "--cloudsql-instance",
+        default=None,
+        help="Optional Cloud SQL instance name to create/update DB users with matching passwords.",
+    )
+    parser.add_argument(
+        "--checkpoint-cloudsql-instance",
+        default=None,
+        help="Optional separate checkpoint Cloud SQL instance name.",
+    )
     parser.add_argument("--jwt-issuer", default="mcp-guardrail")
     parser.add_argument("--jwt-audience", default="mcp-guardrail-gateway")
     parser.add_argument("--skip-existing", action="store_true")
@@ -310,6 +412,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_db_host=checkpoint_host,
         gateway_db_user=args.gateway_db_user,
         checkpoint_db_user=args.checkpoint_db_user,
+        cloudsql_instance=args.cloudsql_instance,
+        checkpoint_cloudsql_instance=args.checkpoint_cloudsql_instance,
         jwt_issuer=args.jwt_issuer,
         jwt_audience=args.jwt_audience,
         skip_existing=args.skip_existing,

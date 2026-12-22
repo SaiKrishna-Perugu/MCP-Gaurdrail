@@ -10,16 +10,14 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock LICENSE ./
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --no-install-project --no-cache
 
 COPY alembic.ini ./
 COPY apps ./apps
 COPY policies ./policies
 COPY evals ./evals
 
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+RUN uv sync --frozen --no-dev --no-cache
 
 # ---- Runtime stage: minimal non-root image ----
 FROM python:3.12-slim-bookworm AS runtime
