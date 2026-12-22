@@ -1,23 +1,31 @@
 """Comprehensive security control tests for Phase 2 MCP Guardrail Gateway."""
 
+import argparse
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import jwt
+import pytest
 import sqlalchemy as sa
+import yaml
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from apps.agent_worker.worker import _run_cli
 from apps.gateway.circuit_breaker import CircuitState
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.policy import PolicyConfig, PolicyEngine
 from apps.gateway.rate_limit import RateLimiter
 from apps.mcp_servers.github_server import GitHubStore
 from apps.mcp_servers.logs_server import LogsStore
+from apps.shared.config import get_settings
+from apps.shared.contracts import Principal
 from apps.shared.db.models import AuditEvent
+from apps.shared.db.repositories import RunbookRepo
 from tests.conftest import (
     TEST_JWT_SECRET,
     GatewayTestEnv,
@@ -195,19 +203,42 @@ async def test_default_deny_rbac_and_abac_constraints(gateway_env: GatewayTestEn
     assert len(gateway_env.github_store.mutations) == 0
 
 
+async def _create_incident(
+    gateway_env: GatewayTestEnv,
+    token: str,
+    *,
+    service: str = "payments-api",
+    title: str = "Security test incident",
+) -> str:
+    async with gateway_env.http_client() as client:
+        resp = await client.post(
+            "/v1/incidents",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "service": service,
+                "severity": "sev1",
+                "title": title,
+                "description": "Security control test incident",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        return str(resp.json()["id"])
+
+
 async def test_hitl_toctou_tamper_replay_sod_and_expiry(gateway_env: GatewayTestEnv) -> None:
     triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-agent-1")
     triage_with_approver_tok = gateway_env.mint_jwt(
         role=["triage_agent", "approver"], sub="triage-agent-1"
     )
     approver_tok = gateway_env.mint_jwt(role="approver", sub="human-approver")
+    incident_id = await _create_incident(gateway_env, triage_tok)
 
     body_a = {"repo": "acme/payments-api", "pr_number": 42, "body": "Original approved body A"}
     body_b = {"repo": "acme/payments-api", "pr_number": 42, "body": "Tampered body B!"}
 
     # 1. Request approval for body A
     async with gateway_env.open_mcp(
-        triage_tok, headers={"Idempotency-Key": "idem-hitl-1"}
+        triage_tok, headers={"Idempotency-Key": "idem-hitl-1", "X-Incident-Id": incident_id}
     ) as session:
         res_pending = await session.call_tool("github__post_pr_comment", body_a)
         assert res_pending.isError
@@ -232,7 +263,11 @@ async def test_hitl_toctou_tamper_replay_sod_and_expiry(gateway_env: GatewayTest
     # 3. TOCTOU tamper test: attempt execute body B -> APPROVAL_TAMPERED, zero mutations
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-hitl-tamper", "X-Approval-Id": approval_id},
+        headers={
+            "Idempotency-Key": "idem-hitl-tamper",
+            "X-Approval-Id": approval_id,
+            "X-Incident-Id": incident_id,
+        },
     ) as session:
         tampered = await session.call_tool("github__post_pr_comment", body_b)
         assert tampered.isError
@@ -243,7 +278,11 @@ async def test_hitl_toctou_tamper_replay_sod_and_expiry(gateway_env: GatewayTest
     # 4. Consume once with body A -> succeeds (1 mutation)
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-hitl-1", "X-Approval-Id": approval_id},
+        headers={
+            "Idempotency-Key": "idem-hitl-1",
+            "X-Approval-Id": approval_id,
+            "X-Incident-Id": incident_id,
+        },
     ) as session:
         ok_exec = await session.call_tool("github__post_pr_comment", body_a)
         assert not ok_exec.isError
@@ -253,7 +292,11 @@ async def test_hitl_toctou_tamper_replay_sod_and_expiry(gateway_env: GatewayTest
     # 5. HITL replay test: new Idempotency-Key with already-consumed approval_id -> denied
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-hitl-replay-new-key", "X-Approval-Id": approval_id},
+        headers={
+            "Idempotency-Key": "idem-hitl-replay-new-key",
+            "X-Approval-Id": approval_id,
+            "X-Incident-Id": incident_id,
+        },
     ) as session:
         replay_exec = await session.call_tool("github__post_pr_comment", body_a)
         assert replay_exec.isError
@@ -263,7 +306,7 @@ async def test_hitl_toctou_tamper_replay_sod_and_expiry(gateway_env: GatewayTest
 
     # 6. HITL expiry test: create & approve, advance clock past 900s -> APPROVAL_EXPIRED
     async with gateway_env.open_mcp(
-        triage_tok, headers={"Idempotency-Key": "idem-hitl-exp"}
+        triage_tok, headers={"Idempotency-Key": "idem-hitl-exp", "X-Incident-Id": incident_id}
     ) as session:
         exp_req = await session.call_tool("github__post_pr_comment", body_a)
         exp_approval_id = _parse_tool_result(exp_req)["details"]["approval_id"]
@@ -280,7 +323,11 @@ async def test_hitl_toctou_tamper_replay_sod_and_expiry(gateway_env: GatewayTest
 
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-hitl-exp", "X-Approval-Id": exp_approval_id},
+        headers={
+            "Idempotency-Key": "idem-hitl-exp",
+            "X-Approval-Id": exp_approval_id,
+            "X-Incident-Id": incident_id,
+        },
     ) as session:
         expired_exec = await session.call_tool("github__post_pr_comment", body_a)
         assert expired_exec.isError
@@ -292,17 +339,18 @@ async def test_hitl_toctou_tamper_replay_sod_and_expiry(gateway_env: GatewayTest
 async def test_idempotency_required_replay_and_conflict(gateway_env: GatewayTestEnv) -> None:
     triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-idem")
     approver_tok = gateway_env.mint_jwt(role="approver", sub="approver-idem")
+    incident_id = await _create_incident(gateway_env, triage_tok)
     args = {"repo": "acme/payments-api", "pr_number": 42, "body": "Idempotent comment"}
 
     # Missing Idempotency-Key rejected immediately
-    async with gateway_env.open_mcp(triage_tok) as session:
+    async with gateway_env.open_mcp(triage_tok, headers={"X-Incident-Id": incident_id}) as session:
         missing = await session.call_tool("github__post_pr_comment", args)
         assert missing.isError
         assert _parse_tool_result(missing)["code"] == "IDEMPOTENCY_KEY_REQUIRED"
 
     # Request & approve
     async with gateway_env.open_mcp(
-        triage_tok, headers={"Idempotency-Key": "idem-dup-1"}
+        triage_tok, headers={"Idempotency-Key": "idem-dup-1", "X-Incident-Id": incident_id}
     ) as session:
         req = await session.call_tool("github__post_pr_comment", args)
         approval_id = _parse_tool_result(req)["details"]["approval_id"]
@@ -318,7 +366,11 @@ async def test_idempotency_required_replay_and_conflict(gateway_env: GatewayTest
     # First execution
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-dup-1", "X-Approval-Id": approval_id},
+        headers={
+            "Idempotency-Key": "idem-dup-1",
+            "X-Approval-Id": approval_id,
+            "X-Incident-Id": incident_id,
+        },
     ) as session:
         first_res = await session.call_tool("github__post_pr_comment", args)
         assert not first_res.isError
@@ -327,7 +379,11 @@ async def test_idempotency_required_replay_and_conflict(gateway_env: GatewayTest
     # Replay with exact same Idempotency-Key + same args returns cached response (still 1 mutation)
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-dup-1", "X-Approval-Id": approval_id},
+        headers={
+            "Idempotency-Key": "idem-dup-1",
+            "X-Approval-Id": approval_id,
+            "X-Incident-Id": incident_id,
+        },
     ) as session:
         second_res = await session.call_tool("github__post_pr_comment", args)
         assert not second_res.isError
@@ -339,7 +395,11 @@ async def test_idempotency_required_replay_and_conflict(gateway_env: GatewayTest
     # Same Idempotency-Key + mutated args -> IDEMPOTENCY_CONFLICT
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-dup-1", "X-Approval-Id": approval_id},
+        headers={
+            "Idempotency-Key": "idem-dup-1",
+            "X-Approval-Id": approval_id,
+            "X-Incident-Id": incident_id,
+        },
     ) as session:
         conflict_res = await session.call_tool(
             "github__post_pr_comment",
@@ -355,6 +415,7 @@ async def test_inbound_and_outbound_redaction_and_prompt_injection_neutralizatio
     triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-sec")
     approver_tok = gateway_env.mint_jwt(role="approver", sub="approver-sec")
     admin_tok = gateway_env.mint_jwt(role="admin", sub="admin-sec")
+    incident_id = await _create_incident(gateway_env, triage_tok)
 
     raw_aws = "".join(["AKIA", "1234567890ABCDEF"])
     raw_gh = "ghp_1234567890abcdefghij1234567890"
@@ -380,7 +441,7 @@ async def test_inbound_and_outbound_redaction_and_prompt_injection_neutralizatio
         ]
     )
 
-    async with gateway_env.open_mcp(triage_tok) as session:
+    async with gateway_env.open_mcp(triage_tok, headers={"X-Incident-Id": incident_id}) as session:
         logs_res = await session.call_tool(
             "logs__query_logs",
             {"service": "payments-api", "level": "ERROR", "query": "Secret leak", "limit": 5},
@@ -411,7 +472,7 @@ async def test_inbound_and_outbound_redaction_and_prompt_injection_neutralizatio
         "body": f"Diagnostic note aws={raw_aws} pat={raw_gh}",
     }
     async with gateway_env.open_mcp(
-        triage_tok, headers={"Idempotency-Key": "idem-redact-write"}
+        triage_tok, headers={"Idempotency-Key": "idem-redact-write", "X-Incident-Id": incident_id}
     ) as session:
         req = await session.call_tool("github__post_pr_comment", secret_comment)
         approval_id = _parse_tool_result(req)["details"]["approval_id"]
@@ -426,7 +487,11 @@ async def test_inbound_and_outbound_redaction_and_prompt_injection_neutralizatio
 
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-redact-write", "X-Approval-Id": approval_id},
+        headers={
+            "Idempotency-Key": "idem-redact-write",
+            "X-Approval-Id": approval_id,
+            "X-Incident-Id": incident_id,
+        },
     ) as session:
         write_res = await session.call_tool("github__post_pr_comment", secret_comment)
         assert not write_res.isError
@@ -622,10 +687,11 @@ async def test_circuit_breaker_open_half_open_closed_transitions() -> None:
         assert breaker.state == CircuitState.CLOSED
 
         triage_tok = env.mint_jwt(role="triage_agent", sub="triage-cb")
+        incident_id = await _create_incident(env, triage_tok)
 
         # Flip downstream into failure mode and trigger 2 failures -> OPEN
         fail_mode["fail"] = True
-        async with env.open_mcp(triage_tok) as session:
+        async with env.open_mcp(triage_tok, headers={"X-Incident-Id": incident_id}) as session:
             f1 = await session.call_tool("logs__list_services", {})
             assert f1.isError
             assert _parse_tool_result(f1)["code"] == "DOWNSTREAM_ERROR"
@@ -645,7 +711,293 @@ async def test_circuit_breaker_open_half_open_closed_transitions() -> None:
         assert breaker.state == CircuitState.HALF_OPEN
         fail_mode["fail"] = False
 
-        async with env.open_mcp(triage_tok) as session:
+        async with env.open_mcp(triage_tok, headers={"X-Incident-Id": incident_id}) as session:
             ok = await session.call_tool("logs__list_services", {})
             assert not ok.isError
             assert breaker.state == CircuitState.CLOSED
+
+
+async def test_gap1_worker_jwt_secret_isolation_and_least_privilege(
+    gateway_env: GatewayTestEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compose_path = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    services = compose["services"]
+
+    gateway_env_vars = services["gateway"]["environment"]
+    worker_env_vars = services["agent-worker"]["environment"]
+    assert "JWT_SECRET" in gateway_env_vars
+    assert "JWT_SECRET" not in worker_env_vars
+    assert "AGENT_JWT_TOKEN" in worker_env_vars
+
+    triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-gap1")
+    incident_id = await _create_incident(gateway_env, triage_tok)
+
+    async with gateway_env.open_mcp(
+        triage_tok,
+        headers={"Idempotency-Key": "idem-gap1-approve", "X-Incident-Id": incident_id},
+    ) as session:
+        pending_res = await session.call_tool(
+            "github__post_pr_comment",
+            {"repo": "acme/payments-api", "pr_number": 42, "body": "Approval test"},
+        )
+        assert pending_res.isError
+        approval_id = _parse_tool_result(pending_res)["details"]["approval_id"]
+
+    async with gateway_env.http_client() as client:
+        resp = await client.post(
+            f"/v1/approvals/{approval_id}/approve",
+            headers={"Authorization": f"Bearer {triage_tok}"},
+            json={"reason": "Attempt privilege escalation"},
+        )
+        assert resp.status_code == 403
+        assert resp.json()["error"]["code"] == "FORBIDDEN"
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("JWT_SECRET", "prod-secret-that-worker-must-never-use-1234")
+    monkeypatch.delenv("AGENT_JWT_TOKEN", raising=False)
+    get_settings.cache_clear()
+    try:
+        cli_args = argparse.Namespace(
+            gateway_url="http://127.0.0.1:8000",
+            incident_id="inc-prod-1",
+            tenant_id="default",
+            role="triage_agent",
+            service="payments-api",
+            title="Test",
+            description="Test",
+            repo="acme/payments-api",
+            pr_number=42,
+            trace_id="tr-1",
+            require_write=False,
+            max_steps=1,
+            checkpoint_backend="memory",
+            checkpoint_database_url=None,
+            checkpoint_sqlite_path=None,
+            thread_id=None,
+            resume=False,
+            decision=None,
+            approval_id=None,
+            reason="",
+        )
+        with pytest.raises(ValueError, match="AGENT_JWT_TOKEN must be set in production"):
+            await _run_cli(cli_args)
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_gap2_tenant_isolation_strips_schema_and_overrides_caller_tenant_id(
+    gateway_env: GatewayTestEnv,
+) -> None:
+    async with gateway_env.session_factory() as session:
+        await RunbookRepo(session).upsert_chunks(
+            tenant_id="tenant-b",
+            chunks=[
+                {
+                    "doc_id": "rb-tenant-b-secret",
+                    "chunk_index": 0,
+                    "service": "payments-api",
+                    "title": "Tenant B Confidential Runbook",
+                    "content": "Confidential tenant-b mitigation procedure xyzzy-9911.",
+                    "metadata_json": {"classification": "confidential"},
+                }
+            ],
+        )
+        await session.commit()
+
+    tenant_a_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-a", tenant_id="tenant-a")
+    tenant_b_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-b", tenant_id="tenant-b")
+    admin_a_tok = gateway_env.mint_jwt(role="admin", sub="admin-a", tenant_id="tenant-a")
+
+    inc_a = await _create_incident(gateway_env, tenant_a_tok)
+    inc_b = await _create_incident(gateway_env, tenant_b_tok)
+
+    async with gateway_env.open_mcp(tenant_a_tok, headers={"X-Incident-Id": inc_a}) as session:
+        tools = {t.name: t for t in (await session.list_tools()).tools}
+        for tool_name in ("runbooks__search_runbooks", "runbooks__get_runbook"):
+            schema = tools[tool_name].inputSchema
+            assert "tenant_id" not in (schema.get("properties") or {})
+            assert "tenant_id" not in (schema.get("required") or [])
+
+        search_cross = await session.call_tool(
+            "runbooks__search_runbooks",
+            {"query": "Confidential xyzzy-9911", "tenant_id": "tenant-b", "top_k": 5},
+        )
+        assert not search_cross.isError
+        search_data = _parse_tool_result(search_cross)
+        assert search_data["count"] == 0
+        assert search_data["tenant_id"] == "tenant-a"
+
+        get_cross = await session.call_tool(
+            "runbooks__get_runbook",
+            {"doc_id": "rb-tenant-b-secret", "tenant_id": "tenant-b"},
+        )
+        assert not get_cross.isError
+        get_data = _parse_tool_result(get_cross)
+        assert get_data["found"] is False
+        assert get_data["tenant_id"] == "tenant-a"
+
+    async with gateway_env.http_client() as client:
+        events_resp = await client.get(
+            "/v1/audit/events",
+            headers={"Authorization": f"Bearer {admin_a_tok}"},
+        )
+        assert events_resp.status_code == 200
+        events = events_resp.json()
+        assert any(
+            ev.get("payload_redacted", {}).get("tenant_id_overridden") is True for ev in events
+        )
+
+    async with gateway_env.open_mcp(tenant_b_tok, headers={"X-Incident-Id": inc_b}) as session:
+        search_own = await session.call_tool(
+            "runbooks__search_runbooks",
+            {"query": "Confidential xyzzy-9911", "top_k": 5},
+        )
+        assert not search_own.isError
+        own_search_data = _parse_tool_result(search_own)
+        assert own_search_data["count"] >= 1
+        assert own_search_data["results"][0]["doc_id"] == "rb-tenant-b-secret"
+
+        get_own = await session.call_tool(
+            "runbooks__get_runbook",
+            {"doc_id": "rb-tenant-b-secret"},
+        )
+        assert not get_own.isError
+        own_get_data = _parse_tool_result(get_own)
+        assert own_get_data["found"] is True
+        assert "xyzzy-9911" in own_get_data["content"]
+
+
+async def test_gap3_triage_agent_requires_incident_id_and_enforces_20_call_cap(
+    gateway_env: GatewayTestEnv,
+) -> None:
+    triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-gap3")
+    admin_tok = gateway_env.mint_jwt(role="admin", sub="admin-gap3")
+
+    # Missing X-Incident-Id -> VALIDATION_ERROR + denied audit event
+    async with gateway_env.open_mcp(triage_tok) as session:
+        missing_inc_res = await session.call_tool("logs__list_services", {})
+        assert missing_inc_res.isError
+        err = _parse_tool_result(missing_inc_res)
+        assert err["code"] == "VALIDATION_ERROR"
+        assert err["details"]["reason"] == "incident_id_required"
+
+    async with gateway_env.http_client() as client:
+        events_resp = await client.get(
+            "/v1/audit/events",
+            headers={"Authorization": f"Bearer {admin_tok}"},
+        )
+        assert events_resp.status_code == 200
+        assert any(
+            ev["event_type"] == "tool_call"
+            and ev["decision"] == "denied"
+            and ev["tool_name"] == "logs__list_services"
+            and ev["payload_redacted"].get("reason") == "incident_id is required for this role"
+            for ev in events_resp.json()
+        )
+
+    # With X-Incident-Id: calls 1..20 succeed, call 21 blocked with BUDGET_EXCEEDED
+    incident_id = await _create_incident(gateway_env, triage_tok)
+    async with gateway_env.open_mcp(triage_tok, headers={"X-Incident-Id": incident_id}) as session:
+        for _ in range(20):
+            ok_res = await session.call_tool("logs__list_services", {})
+            assert not ok_res.isError
+        blocked_res = await session.call_tool("logs__list_services", {})
+        assert blocked_res.isError
+        assert _parse_tool_result(blocked_res)["code"] == "BUDGET_EXCEEDED"
+
+
+async def test_gap4_usage_endpoint_authz_validation_and_cost_cap_blocks_mcp(
+    gateway_env: GatewayTestEnv,
+) -> None:
+    triage_a_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-gap4-a", tenant_id="t-a")
+    viewer_a_tok = gateway_env.mint_jwt(role="viewer", sub="viewer-gap4-a", tenant_id="t-a")
+    triage_b_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-gap4-b", tenant_id="t-b")
+
+    incident_a = await _create_incident(gateway_env, triage_a_tok)
+
+    async with gateway_env.http_client() as client:
+        # Viewer lacks incidents:report_usage -> 403
+        viewer_resp = await client.post(
+            f"/v1/incidents/{incident_a}/usage",
+            headers={"Authorization": f"Bearer {viewer_a_tok}"},
+            json={"prompt_tokens": 100, "completion_tokens": 20, "cost_microusd": 1000},
+        )
+        assert viewer_resp.status_code == 403
+
+        # Negative values rejected -> 422
+        neg_resp = await client.post(
+            f"/v1/incidents/{incident_a}/usage",
+            headers={"Authorization": f"Bearer {triage_a_tok}"},
+            json={"prompt_tokens": -1, "completion_tokens": 20, "cost_microusd": 1000},
+        )
+        assert neg_resp.status_code == 422
+
+        # Cross-tenant incident -> 404
+        cross_resp = await client.post(
+            f"/v1/incidents/{incident_a}/usage",
+            headers={"Authorization": f"Bearer {triage_b_tok}"},
+            json={"prompt_tokens": 100, "completion_tokens": 20, "cost_microusd": 1000},
+        )
+        assert cross_resp.status_code == 404
+
+        # Report cost reaching the 500_000 microusd cap -> cost_cap_exceeded=True
+        cap_resp = await client.post(
+            f"/v1/incidents/{incident_a}/usage",
+            headers={"Authorization": f"Bearer {triage_a_tok}"},
+            json={"prompt_tokens": 4000, "completion_tokens": 1000, "cost_microusd": 500_000},
+        )
+        assert cap_resp.status_code == 200
+        cap_data = cap_resp.json()
+        assert cap_data["cost_microusd"] == 500_000
+        assert cap_data["cost_cap_exceeded"] is True
+        assert cap_data["tool_calls_count"] == 0
+
+    # Next /mcp tool call is blocked with BUDGET_EXCEEDED even with tool_calls_count < 20
+    async with gateway_env.open_mcp(triage_a_tok, headers={"X-Incident-Id": incident_a}) as session:
+        blocked = await session.call_tool("logs__list_services", {})
+        assert blocked.isError
+        assert _parse_tool_result(blocked)["code"] == "BUDGET_EXCEEDED"
+
+
+async def test_gap5_regex_fullmatch_blocks_newline_bypass(
+    gateway_env: GatewayTestEnv,
+) -> None:
+    policy: PolicyEngine = gateway_env.app.state.policy
+    principal = Principal(sub="triage-gap5", tenant_id="default", role="triage_agent")
+
+    for bad_repo in ("acme/payments-api\n", "acme/payments-api\r\n"):
+        decision = policy.evaluate_tool_call(
+            principal,
+            "github__get_pr",
+            {"repo": bad_repo, "pr_number": 42},
+        )
+        assert decision.allowed is False
+        assert decision.effect == "deny"
+
+    ok_decision = policy.evaluate_tool_call(
+        principal,
+        "github__get_pr",
+        {"repo": "acme/payments-api", "pr_number": 42},
+    )
+    assert ok_decision.allowed is True
+
+    triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-gap5")
+    incident_id = await _create_incident(gateway_env, triage_tok)
+
+    async with gateway_env.open_mcp(triage_tok, headers={"X-Incident-Id": incident_id}) as session:
+        for bad_repo in ("acme/payments-api\n", "acme/payments-api\r\n"):
+            denied_res = await session.call_tool(
+                "github__get_pr",
+                {"repo": bad_repo, "pr_number": 42},
+            )
+            assert denied_res.isError
+            assert _parse_tool_result(denied_res)["code"] == "POLICY_DENIED"
+
+        allowed_res = await session.call_tool(
+            "github__get_pr",
+            {"repo": "acme/payments-api", "pr_number": 42},
+        )
+        assert not allowed_res.isError
+        assert _parse_tool_result(allowed_res)["pr_number"] == 42

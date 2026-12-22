@@ -952,8 +952,27 @@ async def test_gateway_e2e_with_live_connectors(logs_variant: str) -> None:
         triage_tok = mint_jwt(role="triage_agent", sub="triage-1")
         approver_tok = mint_jwt(role="approver", sub="approver-1")
 
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gateway_app),
+            base_url="http://testserver",
+        ) as http_client:
+            inc_resp = await http_client.post(
+                "/v1/incidents",
+                headers={"Authorization": f"Bearer {triage_tok}"},
+                json={
+                    "service": "payments-api",
+                    "severity": "sev1",
+                    "title": "Live connector E2E",
+                    "description": "Test live connector routing with incident tracking",
+                },
+            )
+            assert inc_resp.status_code == 201
+            incident_id = str(inc_resp.json()["id"])
+
         # 1. Live log query returns untrusted provenance & inbound-redacted secrets
-        async with _open_gateway_mcp(gateway_app, triage_tok) as session:
+        async with _open_gateway_mcp(
+            gateway_app, triage_tok, headers={"X-Incident-Id": incident_id}
+        ) as session:
             res = await session.call_tool("logs__query_logs", {"service": "payments-api"})
             data = _extract_mcp_payload(res)
             assert data["_provenance"]["untrusted"] is True
@@ -983,7 +1002,9 @@ async def test_gateway_e2e_with_live_connectors(logs_variant: str) -> None:
 
         # 3. HITL write with outbound secret redaction
         async with _open_gateway_mcp(
-            gateway_app, triage_tok, headers={"Idempotency-Key": "idem-live-gh-1"}
+            gateway_app,
+            triage_tok,
+            headers={"Idempotency-Key": "idem-live-gh-1", "X-Incident-Id": incident_id},
         ) as session:
             pending_res = await session.call_tool(
                 "github__post_pr_comment",
@@ -1016,7 +1037,11 @@ async def test_gateway_e2e_with_live_connectors(logs_variant: str) -> None:
         async with _open_gateway_mcp(
             gateway_app,
             triage_tok,
-            headers={"X-Approval-Id": approval_id, "Idempotency-Key": "idem-live-gh-1"},
+            headers={
+                "X-Approval-Id": approval_id,
+                "Idempotency-Key": "idem-live-gh-1",
+                "X-Incident-Id": incident_id,
+            },
         ) as session:
             approved_res = _extract_mcp_payload(
                 await session.call_tool(

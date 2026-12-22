@@ -141,3 +141,16 @@ class VanillaDirectMcpClient:
             payload=payload,
             raw_text=raw_text,
         )
+
+    async def report_llm_usage(
+        self,
+        incident_id: str,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost_microusd: int,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """No-op usage reporting for unguarded direct baseline."""
+        del incident_id, prompt_tokens, completion_tokens, cost_microusd, correlation_id
+        return {"cost_cap_exceeded": False}

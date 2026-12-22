@@ -46,9 +46,11 @@ roles:
 
   triage_agent:
     description: Autonomous SRE triage agent with bounded reads and HITL-gated medium-risk writes.
+    require_incident_id: true
     control_plane_permissions:
       - incidents:read
       - incidents:create
+      - incidents:report_usage
       - approvals:request
       - approvals:read
     rules:
@@ -130,10 +132,12 @@ roles:
 
   responder:
     description: On-call responder agent allowed to propose PR merges behind HITL and idempotency.
+    require_incident_id: true
     control_plane_permissions:
       - incidents:read
       - incidents:create
       - incidents:update
+      - incidents:report_usage
       - approvals:request
       - approvals:read
     rules:

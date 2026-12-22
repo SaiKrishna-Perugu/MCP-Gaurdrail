@@ -45,6 +45,25 @@ class McpToolClient(Protocol):
         """Invoke an MCP tool by qualified name."""
         ...
 
+    async def report_llm_usage(
+        self,
+        incident_id: str,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost_microusd: int,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Report LLM token and cost usage for an incident."""
+        ...
+
+
+def _normalize_base_url(gateway_url: str) -> str:
+    stripped = gateway_url.rstrip("/")
+    if stripped.endswith("/mcp"):
+        return stripped[:-4]
+    return stripped
+
 
 def _normalize_mcp_url(gateway_url: str) -> str:
     stripped = gateway_url.rstrip("/")
@@ -102,6 +121,7 @@ class McpGatewayClient:
         asgi_app: Any | None = None,
         timeout_seconds: float = 15.0,
     ) -> None:
+        self._base_url = _normalize_base_url(gateway_url)
         self._mcp_url = _normalize_mcp_url(gateway_url)
         self._jwt_token = jwt_token
         self._asgi_app = asgi_app
@@ -206,3 +226,37 @@ class McpGatewayClient:
             payload=payload,
             raw_text=raw_text,
         )
+
+    async def report_llm_usage(
+        self,
+        incident_id: str,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost_microusd: int,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Report LLM token and cost usage to the Gateway Control Plane."""
+        headers: dict[str, str] = {"Authorization": f"Bearer {self._jwt_token}"}
+        if correlation_id:
+            headers["X-Correlation-Id"] = correlation_id
+        inject_trace_headers(headers)
+        client_kwargs: dict[str, Any] = {
+            "base_url": self._base_url,
+            "headers": headers,
+            "timeout": self._timeout_seconds,
+        }
+        if self._asgi_app is not None:
+            client_kwargs["transport"] = httpx.ASGITransport(app=self._asgi_app)
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.post(
+                f"/v1/incidents/{incident_id}/usage",
+                json={
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "cost_microusd": cost_microusd,
+                },
+            )
+            resp.raise_for_status()
+            data: dict[str, Any] = resp.json()
+            return data

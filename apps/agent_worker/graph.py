@@ -100,6 +100,49 @@ def build_triage_graph(
         )
         new_cost = total_cost + decision.usage.cost_microusd
 
+        incident_id_raw = state.get("incident_id")
+        incident_id_str = str(incident_id_raw).strip() if incident_id_raw else ""
+        if incident_id_str and (
+            decision.usage.prompt_tokens > 0
+            or decision.usage.completion_tokens > 0
+            or decision.usage.cost_microusd > 0
+        ):
+            try:
+                usage_resp = await mcp_client.report_llm_usage(
+                    incident_id_str,
+                    prompt_tokens=decision.usage.prompt_tokens,
+                    completion_tokens=decision.usage.completion_tokens,
+                    cost_microusd=decision.usage.cost_microusd,
+                    correlation_id=state.get("correlation_id"),
+                )
+            except Exception as exc:
+                logger.error(
+                    "reason_step_usage_report_failed",
+                    incident_id=incident_id_str,
+                    step=new_step,
+                    error=str(exc),
+                )
+                return {
+                    "step_count": new_step,
+                    "total_prompt_tokens": new_prompt,
+                    "total_completion_tokens": new_completion,
+                    "total_cost_microusd": new_cost,
+                    "final_status": "failed",
+                    "error_message": f"Failed to report LLM usage to gateway: {exc}",
+                    "pending_action": None,
+                    "pending_approval": None,
+                }
+            if usage_resp.get("cost_cap_exceeded") is True:
+                return {
+                    "step_count": new_step,
+                    "total_prompt_tokens": new_prompt,
+                    "total_completion_tokens": new_completion,
+                    "total_cost_microusd": new_cost,
+                    "final_status": "budget_exceeded",
+                    "pending_action": None,
+                    "pending_approval": None,
+                }
+
         if decision.action == "finalize" or not decision.tool_name:
             report_dict = decision.report.model_dump() if decision.report is not None else None
             return {
@@ -113,7 +156,7 @@ def build_triage_graph(
                 "pending_approval": None,
             }
 
-        incident_id = str(state.get("incident_id", "inc"))
+        incident_id = incident_id_str or "inc"
         pending = PendingAction(
             tool_name=decision.tool_name,
             arguments=dict(decision.arguments),

@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import sqlalchemy as sa
 from anthropic.types import TextBlock, ToolUseBlock, Usage
 from google.genai import errors as gerrors
 
@@ -25,6 +26,7 @@ from apps.agent_worker import (
 )
 from apps.gateway.circuit_breaker import CircuitState
 from apps.shared.config import GatewaySettings
+from apps.shared.db.models import BudgetUsage
 from tests.conftest import GatewayTestEnv, MutableClock
 
 
@@ -919,3 +921,74 @@ async def test_gemini_concurrent_not_found_fallback_serialized_by_lock(
     assert created_locations == ["us-central1", "global"]
     assert adapter._location == "global"
     assert adapter.model_name == "gemini-3.8-flash"
+
+
+async def test_worker_reports_llm_usage_and_halts_on_gateway_cost_cap(
+    gateway_env: GatewayTestEnv,
+) -> None:
+    """Verify worker persists LLM token/cost usage to Gateway budget_usage and halts at cap."""
+    triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-cost-worker")
+    incident_id = await _create_incident(gateway_env, triage_tok)
+
+    class _CostedLoopAdapter:
+        provider_name = "costed-sim"
+        model_name = "costed-sim-v1"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def decide(self, _state: TriageState) -> LLMDecision:
+            self.calls += 1
+            return LLMDecision(
+                action="call_tool",
+                tool_name="logs__list_services",
+                arguments={},
+                rationale=f"Costed step {self.calls}",
+                usage=TokenUsage(
+                    prompt_tokens=1_200,
+                    completion_tokens=300,
+                    cost_microusd=260_000,
+                ),
+            )
+
+    adapter = _CostedLoopAdapter()
+    router = ResilientLLMRouter(primary=adapter)
+    client = McpGatewayClient(
+        gateway_url="http://testserver/mcp",
+        jwt_token=triage_tok,
+        asgi_app=gateway_env.app,
+    )
+    worker = TriageAgentWorker(mcp_client=client, llm_router=router)
+
+    result = await worker.start_triage(
+        TriageInput(
+            incident_id=incident_id,
+            title="Cost budget cap test",
+            description="Verify Gateway-side LLM cost accumulation and halt",
+            service="payments-api",
+            max_steps=8,
+            max_cost_microusd=10_000_000,
+        )
+    )
+
+    assert result.status == "budget_exceeded"
+    assert adapter.calls == 2
+    assert result.steps_taken == 2
+    assert result.total_prompt_tokens == 2_400
+    assert result.total_completion_tokens == 600
+    assert result.total_cost_microusd == 520_000
+    assert result.report is not None
+
+    async with gateway_env.session_factory() as session:
+        usage = (
+            await session.execute(
+                sa.select(BudgetUsage).where(
+                    BudgetUsage.tenant_id == "default",
+                    BudgetUsage.incident_id == incident_id,
+                )
+            )
+        ).scalar_one()
+        assert usage.llm_input_tokens == 2_400
+        assert usage.llm_output_tokens == 600
+        assert usage.cost_microusd == 520_000
+        assert usage.tool_calls_count == 1

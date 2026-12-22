@@ -220,14 +220,23 @@ async def _run_cli(args: argparse.Namespace) -> None:
             otlp_endpoint=settings.OTEL_EXPORTER_OTLP_ENDPOINT,
         )
     try:
-        token = os.getenv("AGENT_JWT_TOKEN")
+        token = (os.getenv("AGENT_JWT_TOKEN") or "").strip()
         if not token:
-            secret = settings.require_jwt_secret()
+            if settings.ENVIRONMENT.strip().lower() == "production":
+                raise ValueError(
+                    "AGENT_JWT_TOKEN must be set in production; "
+                    "workers must never mint tokens from JWT_SECRET"
+                )
+            if not settings.JWT_SECRET:
+                raise ValueError(
+                    "AGENT_JWT_TOKEN must be set (or JWT_SECRET for local development "
+                    "token minting only)"
+                )
             token = create_access_token(
                 sub="triage-agent-cli",
                 tenant_id=args.tenant_id,
                 roles=[args.role],
-                secret=secret,
+                secret=settings.JWT_SECRET,
                 algorithm=settings.JWT_ALGORITHM,
                 issuer=settings.JWT_ISSUER,
                 audience=settings.JWT_AUDIENCE,

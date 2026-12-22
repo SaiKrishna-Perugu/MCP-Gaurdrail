@@ -73,8 +73,21 @@ async def test_mcp_end_to_end_read_routing_across_all_three_servers(
     gateway_env: GatewayTestEnv,
 ) -> None:
     triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-1")
+    async with gateway_env.http_client() as client:
+        inc_resp = await client.post(
+            "/v1/incidents",
+            headers={"Authorization": f"Bearer {triage_tok}"},
+            json={
+                "service": "payments-api",
+                "severity": "sev1",
+                "title": "Read routing test",
+                "description": "End-to-end read routing",
+            },
+        )
+        assert inc_resp.status_code == 201
+        incident_id = str(inc_resp.json()["id"])
 
-    async with gateway_env.open_mcp(triage_tok) as session:
+    async with gateway_env.open_mcp(triage_tok, headers={"X-Incident-Id": incident_id}) as session:
         logs_res = await session.call_tool(
             "logs__query_logs",
             {"service": "payments-api", "level": "ERROR", "limit": 5},
@@ -211,7 +224,7 @@ async def test_control_plane_incidents_hitl_approval_audit_health_and_metrics(
     # Rejection path test
     async with gateway_env.open_mcp(
         triage_tok,
-        headers={"Idempotency-Key": "idem-int-2"},
+        headers={"Idempotency-Key": "idem-int-2", "X-Incident-Id": incident_id},
     ) as session:
         rej_req = await session.call_tool("github__post_pr_comment", comment_args)
         assert rej_req.isError

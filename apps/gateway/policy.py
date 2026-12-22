@@ -75,7 +75,7 @@ class ArgConstraint(BaseModel):
             return f"Argument '{arg_name}' length {len(value)} exceeds max_length {self.max_length}"
 
         if isinstance(value, str):
-            if self.regex is not None and re.search(self.regex, value) is None:
+            if self.regex is not None and re.fullmatch(self.regex, value) is None:
                 return f"Argument '{arg_name}' does not match required pattern {self.regex!r}"
             if self.forbidden_patterns:
                 for pat in self.forbidden_patterns:
@@ -133,6 +133,7 @@ class RoleConfig(BaseModel):
     """Role definition with control-plane permissions and tool rules."""
 
     description: str = ""
+    require_incident_id: bool = False
     control_plane_permissions: list[str] = Field(default_factory=list)
     constraints: RoleConstraints = Field(default_factory=RoleConstraints)
     rules: list[PolicyRule] = Field(default_factory=list)
@@ -217,6 +218,10 @@ class PolicyEngine:
         if not role_configs:
             return True
         return any(cfg.constraints.forbid_self_approval for cfg in role_configs)
+
+    def requires_incident_id(self, principal: Principal) -> bool:
+        """Return True if any role held by principal requires an incident_id on tool calls."""
+        return any(cfg.require_incident_id for cfg in self._role_configs(principal))
 
     def is_tool_visible(self, principal: Principal, tool_name: str) -> bool:
         """Return True if tool_name should appear in tools/list for this principal."""

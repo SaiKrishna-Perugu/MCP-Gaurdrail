@@ -745,7 +745,7 @@ class BudgetRepo:
                 BudgetUsage.tenant_id == tenant_id,
                 BudgetUsage.incident_id == incident_id,
                 BudgetUsage.tool_calls_count < max_tool_calls,
-                BudgetUsage.cost_microusd <= max_cost_microusd,
+                BudgetUsage.cost_microusd < max_cost_microusd,
             )
             .values(
                 tool_calls_count=BudgetUsage.tool_calls_count + 1,
@@ -781,23 +781,46 @@ class BudgetRepo:
         max_cost_microusd: int | None = None,
         now: datetime | None = None,
     ) -> BudgetUsage:
+        if input_tokens < 0 or output_tokens < 0 or cost_microusd < 0:
+            raise GuardrailError(
+                ErrorCode.VALIDATION_ERROR,
+                (
+                    "LLM usage metrics (input_tokens, output_tokens, cost_microusd) "
+                    "must be non-negative"
+                ),
+                status_code=400,
+            )
         current = _utc_now(now)
-        usage = await self.get_or_create_usage(tenant_id, incident_id)
-        if (
-            max_cost_microusd is not None
-            and usage.cost_microusd + cost_microusd > max_cost_microusd
+        await self.get_or_create_usage(tenant_id, incident_id)
+        stmt = sa.update(BudgetUsage).where(
+            BudgetUsage.tenant_id == tenant_id,
+            BudgetUsage.incident_id == incident_id,
+        )
+        if max_cost_microusd is not None:
+            stmt = stmt.where(BudgetUsage.cost_microusd + cost_microusd <= max_cost_microusd)
+        stmt = stmt.values(
+            llm_input_tokens=BudgetUsage.llm_input_tokens + input_tokens,
+            llm_output_tokens=BudgetUsage.llm_output_tokens + output_tokens,
+            cost_microusd=BudgetUsage.cost_microusd + cost_microusd,
+            updated_at=current,
+        )
+        result = await self.session.execute(stmt)
+        if max_cost_microusd is not None and not (
+            isinstance(result, CursorResult) and result.rowcount == 1
         ):
             raise GuardrailError(
                 ErrorCode.BUDGET_EXCEEDED,
                 f"LLM cost budget exceeded for incident {incident_id}",
                 status_code=429,
             )
-        usage.llm_input_tokens += input_tokens
-        usage.llm_output_tokens += output_tokens
-        usage.cost_microusd += cost_microusd
-        usage.updated_at = current
-        await self.session.flush()
-        return usage
+        select_stmt = sa.select(BudgetUsage).where(
+            BudgetUsage.tenant_id == tenant_id,
+            BudgetUsage.incident_id == incident_id,
+        )
+        usage = (await self.session.execute(select_stmt)).scalar_one()
+        self.session.expire(usage)
+        refreshed = (await self.session.execute(select_stmt)).scalar_one()
+        return refreshed
 
 
 class RunbookRepo:

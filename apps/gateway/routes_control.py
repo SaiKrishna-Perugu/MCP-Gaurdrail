@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Header, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from apps.gateway.auth import JWTAuthenticator, extract_bearer_token
 from apps.gateway.metrics import GatewayMetrics
@@ -21,7 +21,7 @@ from apps.shared.contracts import (
     ToolCallAuditRecord,
 )
 from apps.shared.db.models import Approval, AuditEvent, Incident
-from apps.shared.db.repositories import ApprovalRepo, AuditRepo, IncidentRepo
+from apps.shared.db.repositories import ApprovalRepo, AuditRepo, BudgetRepo, IncidentRepo
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _ALLOWED_STATIC_FILES: dict[str, tuple[str, str]] = {
@@ -75,6 +75,28 @@ class AuditVerifyResponse(BaseModel):
     checked_count: int
     broken_seq: int | None = None
     tenant_id: str
+
+
+class ReportUsageRequest(BaseModel):
+    """Request body for reporting LLM token and cost usage on an incident."""
+
+    prompt_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    cost_microusd: int = Field(ge=0)
+
+
+class BudgetUsageResponse(BaseModel):
+    """Per-incident tool call and LLM cost budget usage summary."""
+
+    incident_id: str
+    tenant_id: str
+    tool_calls_count: int
+    llm_input_tokens: int
+    llm_output_tokens: int
+    cost_microusd: int
+    max_tool_calls: int
+    max_cost_microusd: int
+    cost_cap_exceeded: bool
 
 
 def _to_incident_dto(inc: Incident) -> IncidentDTO:
@@ -255,6 +277,69 @@ def build_control_router(
                     status_code=404,
                 )
             return _to_incident_dto(item)
+
+    @router.post("/v1/incidents/{incident_id}/usage", response_model=BudgetUsageResponse)
+    async def report_incident_usage(
+        incident_id: str,
+        body: ReportUsageRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+    ) -> BudgetUsageResponse:
+        principal = _authenticate(authorization)
+        _require_permission(principal, "incidents:report_usage")
+        session_factory = request.app.state.session_factory
+        cid = _correlation(x_correlation_id)
+        now = utc_clock()
+
+        async with session_factory() as session:
+            incident = await IncidentRepo(session).get(incident_id, principal.tenant_id)
+            if incident is None:
+                raise GuardrailError(
+                    ErrorCode.NOT_FOUND,
+                    f"Incident '{incident_id}' not found",
+                    status_code=404,
+                )
+            usage = await BudgetRepo(session).record_llm_usage(
+                tenant_id=principal.tenant_id,
+                incident_id=incident_id,
+                input_tokens=body.prompt_tokens,
+                output_tokens=body.completion_tokens,
+                cost_microusd=body.cost_microusd,
+                max_cost_microusd=None,
+                now=now,
+            )
+            max_tool_calls = policy.defaults.max_tool_calls_per_incident
+            max_cost_microusd = policy.defaults.max_cost_microusd_per_incident
+            cost_cap_exceeded = usage.cost_microusd >= max_cost_microusd
+            if cost_cap_exceeded:
+                await AuditRepo(session).append_event(
+                    tenant_id=principal.tenant_id,
+                    event_type="budget_exceeded",
+                    actor_sub=principal.sub,
+                    correlation_id=cid,
+                    decision="budget_exceeded",
+                    payload={
+                        "incident_id": incident_id,
+                        "cost_microusd": usage.cost_microusd,
+                        "max_cost_microusd": max_cost_microusd,
+                        "llm_input_tokens": usage.llm_input_tokens,
+                        "llm_output_tokens": usage.llm_output_tokens,
+                    },
+                    now=now,
+                )
+            await session.commit()
+            return BudgetUsageResponse(
+                incident_id=incident_id,
+                tenant_id=principal.tenant_id,
+                tool_calls_count=usage.tool_calls_count,
+                llm_input_tokens=usage.llm_input_tokens,
+                llm_output_tokens=usage.llm_output_tokens,
+                cost_microusd=usage.cost_microusd,
+                max_tool_calls=max_tool_calls,
+                max_cost_microusd=max_cost_microusd,
+                cost_cap_exceeded=cost_cap_exceeded,
+            )
 
     @router.get("/v1/approvals", response_model=list[ApprovalDTO])
     async def list_approvals(

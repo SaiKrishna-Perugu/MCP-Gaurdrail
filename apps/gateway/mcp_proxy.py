@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.gateway.auth import RequestContext, request_context_var
 from apps.gateway.downstream.client import DownstreamClientManager
+from apps.gateway.downstream.registry import DownstreamToolEntry
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import RateLimiter
@@ -42,6 +43,26 @@ def _is_untrusted_read_tool(tool_name: str) -> bool:
         or tool_name.startswith("github__list_")
         or tool_name.startswith("runbooks__")
     )
+
+
+def _strip_tenant_id_from_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of JSON Schema with caller-controllable 'tenant_id' removed."""
+    copied = dict(schema)
+    raw_props = copied.get("properties")
+    if isinstance(raw_props, dict) and "tenant_id" in raw_props:
+        new_props = dict(raw_props)
+        new_props.pop("tenant_id", None)
+        copied["properties"] = new_props
+    raw_required = copied.get("required")
+    if isinstance(raw_required, list) and "tenant_id" in raw_required:
+        copied["required"] = [item for item in raw_required if item != "tenant_id"]
+    return copied
+
+
+def _tool_accepts_tenant_id(tool_entry: DownstreamToolEntry) -> bool:
+    """Return True if downstream tool input schema declares a 'tenant_id' property."""
+    props = tool_entry.input_schema.get("properties")
+    return isinstance(props, dict) and "tenant_id" in props
 
 
 def _meta_str(meta: types.RequestParams.Meta | None, key: str) -> str | None:
@@ -131,7 +152,7 @@ def create_mcp_server(
                 status_code=401,
             )
         visible = [
-            tool
+            tool.model_copy(update={"inputSchema": _strip_tenant_id_from_schema(tool.inputSchema)})
             for tool in downstream.list_all_tools()
             if policy.is_tool_visible(ctx.principal, tool.name)
         ]
@@ -146,6 +167,10 @@ def create_mcp_server(
         correlation_id = ctx.correlation_id
         tool_name = req.params.name
         arguments: dict[str, Any] = dict(req.params.arguments or {})
+        caller_tenant_id = arguments.pop("tenant_id", None)
+        tenant_id_overridden = (
+            caller_tenant_id is not None and caller_tenant_id != principal.tenant_id
+        )
 
         approval_id = ctx.approval_id or _meta_str(req.params.meta, "approval_id")
         idempotency_key = ctx.idempotency_key or _meta_str(req.params.meta, "idempotency_key")
@@ -206,6 +231,35 @@ def create_mcp_server(
                 {"rule_id": decision.rule_id, "tool_name": tool_name},
             )
 
+        # Step 2.5: Require incident_id when caller's role mandates incident-scoped tracking
+        if policy.requires_incident_id(principal) and not incident_id:
+            metrics.tool_calls_total.labels(
+                tool_name=tool_name,
+                decision="incident_id_required",
+                tenant_id=principal.tenant_id,
+            ).inc()
+            async with session_factory() as session:
+                await AuditRepo(session).append_event(
+                    tenant_id=principal.tenant_id,
+                    event_type="tool_call",
+                    actor_sub=principal.sub,
+                    correlation_id=correlation_id,
+                    tool_name=tool_name,
+                    decision="denied",
+                    policy_rule_id=decision.rule_id,
+                    payload={"reason": "incident_id is required for this role"},
+                    now=utc_clock(),
+                )
+                await session.commit()
+            return _error_result(
+                ErrorCode.VALIDATION_ERROR,
+                (
+                    f"Role requires X-Incident-Id header or _meta.incident_id "
+                    f"before calling '{tool_name}'"
+                ),
+                {"tool_name": tool_name, "reason": "incident_id_required"},
+            )
+
         # Step 3: Downstream tool resolution & JSON Schema validation
         tool_entry = downstream.get_tool(tool_name)
         if tool_entry is None:
@@ -214,6 +268,9 @@ def create_mcp_server(
                 f"Tool '{tool_name}' is not registered on any downstream server",
                 {"tool_name": tool_name},
             )
+
+        if _tool_accepts_tenant_id(tool_entry):
+            arguments["tenant_id"] = principal.tenant_id
 
         try:
             jsonschema.validate(instance=arguments, schema=tool_entry.input_schema)
@@ -544,7 +601,9 @@ def create_mcp_server(
 
             # Step 8: Outbound Redaction (write tools) & Downstream Execution
             is_read = _is_untrusted_read_tool(tool_name)
-            outbound_args = arguments if is_read else args_redacted
+            outbound_args = dict(arguments) if is_read else dict(args_redacted)
+            if _tool_accepts_tenant_id(tool_entry):
+                outbound_args["tenant_id"] = principal.tenant_id
             if not is_read:
                 _record_redaction_metrics(metrics, outbound_summary, direction="outbound")
 
@@ -646,6 +705,16 @@ def create_mcp_server(
                     now=utc_clock(),
                 )
 
+            audit_payload: dict[str, Any] = {
+                "args_redacted": args_redacted,
+                "incident_id": incident_id,
+                "approval_id": approval_id,
+                "outbound_redactions": outbound_summary.redacted_count,
+                "inbound_redactions": inbound_summary.redacted_count,
+            }
+            if tenant_id_overridden:
+                audit_payload["tenant_id_overridden"] = True
+
             await audit_repo.append_event(
                 tenant_id=principal.tenant_id,
                 event_type="tool_call",
@@ -655,13 +724,7 @@ def create_mcp_server(
                 args_hash=args_hash,
                 decision="allowed",
                 policy_rule_id=decision.rule_id,
-                payload={
-                    "args_redacted": args_redacted,
-                    "incident_id": incident_id,
-                    "approval_id": approval_id,
-                    "outbound_redactions": outbound_summary.redacted_count,
-                    "inbound_redactions": inbound_summary.redacted_count,
-                },
+                payload=audit_payload,
                 now=utc_clock(),
             )
             await session.commit()

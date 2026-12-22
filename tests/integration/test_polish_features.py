@@ -261,7 +261,23 @@ async def test_gateway_emits_mcp_tool_span_and_records_exception(
 
     try:
         triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-otel-1")
-        async with gateway_env.open_mcp(triage_tok) as session:
+        async with gateway_env.http_client() as client:
+            inc_resp = await client.post(
+                "/v1/incidents",
+                headers={"Authorization": f"Bearer {triage_tok}"},
+                json={
+                    "service": "payments-api",
+                    "severity": "sev1",
+                    "title": "OTel span test",
+                    "description": "Verify MCP tool span attributes",
+                },
+            )
+            assert inc_resp.status_code == 201
+            incident_id = str(inc_resp.json()["id"])
+
+        async with gateway_env.open_mcp(
+            triage_tok, headers={"X-Incident-Id": incident_id}
+        ) as session:
             result = await session.call_tool(
                 "logs__query_logs",
                 {"service": "payments-api", "level": "ERROR", "limit": 3},
@@ -317,6 +333,20 @@ async def test_w3c_traceparent_propagation_round_trip_and_gateway(
 
         exporter.clear()
         triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-trace-1")
+        async with gateway_env.http_client() as client:
+            inc_resp = await client.post(
+                "/v1/incidents",
+                headers={"Authorization": f"Bearer {triage_tok}"},
+                json={
+                    "service": "payments-api",
+                    "severity": "sev1",
+                    "title": "Traceparent propagation test",
+                    "description": "Verify W3C traceparent propagation",
+                },
+            )
+            assert inc_resp.status_code == 201
+            incident_id = str(inc_resp.json()["id"])
+
         mcp_client = McpGatewayClient(
             gateway_url="http://testserver/mcp",
             jwt_token=triage_tok,
@@ -328,6 +358,7 @@ async def test_w3c_traceparent_propagation_round_trip_and_gateway(
             resp = await mcp_client.call_tool(
                 "logs__query_logs",
                 {"service": "payments-api", "level": "ERROR", "limit": 2},
+                incident_id=incident_id,
             )
             assert not resp.is_error
 

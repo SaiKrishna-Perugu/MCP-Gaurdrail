@@ -285,7 +285,7 @@ services:
       CHECKPOINT_BACKEND: ${CHECKPOINT_BACKEND:-postgres}
       CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL:-postgresql://${CHECKPOINT_POSTGRES_USER:-mcp_checkpoint}:${CHECKPOINT_POSTGRES_PASSWORD:-local-dev-checkpoint-password-change-me}@checkpoint-postgres:5432/${CHECKPOINT_POSTGRES_DB:-mcp_checkpoint}}
       CHECKPOINT_SQLITE_PATH: ${CHECKPOINT_SQLITE_PATH:-/tmp/mcp_guardrail_checkpoints.db}
-      JWT_SECRET: ${JWT_SECRET:-local-dev-jwt-secret-change-me-at-least-32-bytes}
+      AGENT_JWT_TOKEN: ${AGENT_JWT_TOKEN:-}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       JWT_ISSUER: ${JWT_ISSUER:-mcp-guardrail}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-mcp-guardrail-gateway}
