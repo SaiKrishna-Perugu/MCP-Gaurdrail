@@ -1034,7 +1034,7 @@ def test_gap6_docker_compose_redis_network_and_env_isolation() -> None:
 
 
 def _generate_rsa_keypair_pem() -> tuple[str, str]:
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     priv_pem = private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
@@ -1218,8 +1218,8 @@ async def test_gap7_asymmetric_rs256_jwks_rotation_alg_confusion_and_ssrf(
         await jwks_auth.averify_token(hs_tok)
     assert exc_alg.value.status_code == 401
 
-    # ES256 and EdDSA runtime keypairs also work cleanly
-    ec_priv = ec.generate_private_key(ec.SECP256R1())
+    # ES384 (P-384) and EdDSA runtime keypairs also work cleanly
+    ec_priv = ec.generate_private_key(ec.SECP384R1())
     ec_priv_pem = ec_priv.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
@@ -1238,10 +1238,10 @@ async def test_gap7_asymmetric_rs256_jwks_rotation_alg_confusion_and_ssrf(
         tenant_id="default",
         roles=["viewer"],
         private_key=ec_priv_pem,
-        algorithm="ES256",
+        algorithm="ES384",
     )
     assert (
-        await JWTAuthenticator(algorithm="ES256", public_key=ec_pub_pem).averify_token(es_tok)
+        await JWTAuthenticator(algorithm="ES384", public_key=ec_pub_pem).averify_token(es_tok)
     ).sub == "es-user"
 
     ed_priv = ed25519.Ed25519PrivateKey.generate()

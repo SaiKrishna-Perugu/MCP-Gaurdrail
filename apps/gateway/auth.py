@@ -19,7 +19,7 @@ from apps.shared.contracts import ErrorCode, GuardrailError, Principal
 from apps.shared.http_utils import validate_base_url
 
 _SYMMETRIC_ALGORITHMS: frozenset[str] = frozenset({"HS256", "HS384", "HS512"})
-_ASYMMETRIC_ALGORITHMS: frozenset[str] = frozenset({"RS256", "ES256", "EdDSA"})
+_ASYMMETRIC_ALGORITHMS: frozenset[str] = frozenset({"RS256", "ES256", "ES384", "EdDSA"})
 _SUPPORTED_ALGORITHMS: frozenset[str] = _SYMMETRIC_ALGORITHMS | _ASYMMETRIC_ALGORITHMS
 _MAX_JWKS_BYTES = 262_144
 
