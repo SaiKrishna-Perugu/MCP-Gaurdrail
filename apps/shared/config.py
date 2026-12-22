@@ -35,6 +35,7 @@ class GatewaySettings(BaseSettings):
     MCP_LOGS_SERVICE_TOKEN: str | None = None
     MCP_GITHUB_SERVICE_TOKEN: str | None = None
     MCP_RUNBOOKS_SERVICE_TOKEN: str | None = None
+    MCP_USE_GCP_ID_TOKEN: bool = False
 
     LLM_PRIMARY_PROVIDER: str = "anthropic"
     LLM_FALLBACK_PROVIDER: str = "gemini"

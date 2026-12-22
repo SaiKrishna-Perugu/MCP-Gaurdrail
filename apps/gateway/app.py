@@ -59,6 +59,7 @@ def _default_downstream_configs(settings: GatewaySettings) -> list[DownstreamSer
                 environment=settings.ENVIRONMENT,
             ),
             timeout_seconds=settings.DOWNSTREAM_TIMEOUT_SECONDS,
+            use_gcp_id_token=settings.MCP_USE_GCP_ID_TOKEN,
         ),
         DownstreamServerConfig(
             name="github",
@@ -70,6 +71,7 @@ def _default_downstream_configs(settings: GatewaySettings) -> list[DownstreamSer
                 environment=settings.ENVIRONMENT,
             ),
             timeout_seconds=settings.DOWNSTREAM_TIMEOUT_SECONDS,
+            use_gcp_id_token=settings.MCP_USE_GCP_ID_TOKEN,
         ),
         DownstreamServerConfig(
             name="runbooks",
@@ -81,6 +83,7 @@ def _default_downstream_configs(settings: GatewaySettings) -> list[DownstreamSer
                 environment=settings.ENVIRONMENT,
             ),
             timeout_seconds=settings.DOWNSTREAM_TIMEOUT_SECONDS,
+            use_gcp_id_token=settings.MCP_USE_GCP_ID_TOKEN,
         ),
     ]
 

@@ -1,0 +1,25 @@
+# Copy to terraform.tfvars and set environment-specific values.
+# Secrets themselves are NEVER stored here; populate Secret Manager versions
+# out-of-band via `uv run python scripts/gcp_bootstrap_secrets.py` before deploying Cloud Run.
+
+project_id   = "my-gcp-project-id"
+region       = "us-central1"
+project_name = "mcp-guardrail"
+environment  = "prod"
+
+container_image = "us-central1-docker.pkg.dev/my-gcp-project-id/mcp-guardrail/mcp-guardrail:v0.1.0"
+
+cloudsql_tier                = "db-f1-micro"
+cloudsql_disk_gb             = 10
+cloudsql_deletion_protection = true
+separate_checkpoint_instance = false
+
+enable_cloud_nat              = false
+cloud_run_deletion_protection = true
+gateway_allow_unauthenticated = true
+
+llm_primary_provider  = "gemini"
+llm_fallback_provider = "anthropic"
+
+github_backend = "mock"
+logs_backend   = "mock"

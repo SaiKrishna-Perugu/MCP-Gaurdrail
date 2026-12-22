@@ -1,10 +1,12 @@
 """South-facing MCP client manager with tool discovery, namespacing, and circuit breakers."""
 
 import asyncio
+import base64
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from mcp import ClientSession, types
@@ -17,6 +19,98 @@ from apps.mcp_servers.auth_middleware import SERVICE_TOKEN_HEADER
 from apps.shared.canonical import compute_schema_hash
 from apps.shared.contracts import ErrorCode, GuardrailError
 from apps.shared.telemetry import inject_trace_headers
+
+_GCP_METADATA_IDENTITY_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+)
+_GCP_TOKEN_REFRESH_SKEW_SECONDS = 60.0
+_GCP_TOKEN_FALLBACK_TTL_SECONDS = 50.0 * 60.0
+
+
+def _extract_jwt_expiry(token: str, *, fallback_expiry: float) -> float:
+    """Decode unverified JWT payload 'exp' claim (base64url) or return fallback_expiry."""
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return fallback_expiry
+    payload_b64 = parts[1]
+    padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        claims = json.loads(raw.decode("utf-8"))
+    except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+        return fallback_expiry
+    if isinstance(claims, dict):
+        exp = claims.get("exp")
+        if isinstance(exp, int | float) and not isinstance(exp, bool):
+            return float(exp)
+    return fallback_expiry
+
+
+class GcpIdTokenCache:
+    """Per-audience cached fetcher for GCP Compute/Cloud Run OIDC ID tokens."""
+
+    def __init__(
+        self,
+        *,
+        metadata_url: str = _GCP_METADATA_IDENTITY_URL,
+        transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], float] = time.time,
+        refresh_skew_seconds: float = _GCP_TOKEN_REFRESH_SKEW_SECONDS,
+        fallback_ttl_seconds: float = _GCP_TOKEN_FALLBACK_TTL_SECONDS,
+    ) -> None:
+        self._metadata_url = metadata_url
+        self._transport = transport
+        self._clock = clock
+        self._refresh_skew_seconds = refresh_skew_seconds
+        self._fallback_ttl_seconds = fallback_ttl_seconds
+        self._cache: dict[str, tuple[str, float]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def get_token(self, audience: str) -> str:
+        """Return a cached or freshly fetched GCP OIDC ID token for the target audience."""
+        now = self._clock()
+        cached = self._cache.get(audience)
+        if cached is not None:
+            token, expires_at = cached
+            if now < expires_at - self._refresh_skew_seconds:
+                return token
+
+        lock = self._locks.setdefault(audience, asyncio.Lock())
+        async with lock:
+            now = self._clock()
+            cached = self._cache.get(audience)
+            if cached is not None:
+                token, expires_at = cached
+                if now < expires_at - self._refresh_skew_seconds:
+                    return token
+
+            client_kwargs: dict[str, Any] = {
+                "timeout": 5.0,
+                "follow_redirects": False,
+            }
+            if self._transport is not None:
+                client_kwargs["transport"] = self._transport
+
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                response = await client.get(
+                    self._metadata_url,
+                    headers={"Metadata-Flavor": "Google"},
+                    params={"audience": audience, "format": "full"},
+                )
+                response.raise_for_status()
+                token = response.text.strip()
+
+            if not token:
+                raise RuntimeError(
+                    f"Empty GCP metadata identity token returned for audience {audience!r}"
+                )
+
+            expires_at = _extract_jwt_expiry(
+                token,
+                fallback_expiry=self._clock() + self._fallback_ttl_seconds,
+            )
+            self._cache[audience] = (token, expires_at)
+            return token
 
 
 def _make_asgi_client_factory(asgi_app: Any) -> Any:
@@ -67,11 +161,14 @@ class DownstreamClientManager:
         *,
         metrics: GatewayMetrics | None = None,
         clock: Callable[[], float] = time.monotonic,
+        id_token_provider: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
         self._configs: dict[str, DownstreamServerConfig] = {}
         self._breakers: dict[str, CircuitBreaker] = {}
         self._tools: dict[str, DownstreamToolEntry] = {}
         self._metrics = metrics
+        self._id_token_cache = GcpIdTokenCache()
+        self._id_token_provider = id_token_provider
 
         for cfg in configs:
             if "__" in cfg.name:
@@ -96,9 +193,21 @@ class DownstreamClientManager:
         """Return the CircuitBreaker for a configured downstream server."""
         return self._breakers.get(server_name)
 
-    def _client_kwargs(self, cfg: DownstreamServerConfig) -> dict[str, Any]:
+    async def _client_kwargs(self, cfg: DownstreamServerConfig) -> dict[str, Any]:
         headers: dict[str, str] = {SERVICE_TOKEN_HEADER: cfg.service_token}
         inject_trace_headers(headers)
+        if cfg.use_gcp_id_token:
+            parsed = urlsplit(cfg.url)
+            if not parsed.scheme or not parsed.netloc:
+                raise ValueError(f"Invalid downstream URL for GCP ID token audience: {cfg.url!r}")
+            audience = f"{parsed.scheme}://{parsed.netloc}"
+            provider = (
+                self._id_token_provider
+                if self._id_token_provider is not None
+                else self._id_token_cache.get_token
+            )
+            id_token = await provider(audience)
+            headers["X-Serverless-Authorization"] = f"Bearer {id_token}"
         kwargs: dict[str, Any] = {
             "url": cfg.url,
             "headers": headers,
@@ -115,8 +224,9 @@ class DownstreamClientManager:
         for cfg in self._configs.values():
 
             async def _fetch(server_cfg: DownstreamServerConfig = cfg) -> list[types.Tool]:
+                client_kwargs = await self._client_kwargs(server_cfg)
                 async with (
-                    streamablehttp_client(**self._client_kwargs(server_cfg)) as (
+                    streamablehttp_client(**client_kwargs) as (
                         read_stream,
                         write_stream,
                         _get_session_id,
@@ -172,8 +282,9 @@ class DownstreamClientManager:
         breaker = self._breakers[entry.server_name]
 
         async def _invoke() -> types.CallToolResult:
+            client_kwargs = await self._client_kwargs(cfg)
             async with (
-                streamablehttp_client(**self._client_kwargs(cfg)) as (
+                streamablehttp_client(**client_kwargs) as (
                     read_stream,
                     write_stream,
                     _get_session_id,

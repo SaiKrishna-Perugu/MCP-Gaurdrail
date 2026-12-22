@@ -11,7 +11,12 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from starlette.applications import Starlette
 
-from apps.mcp_servers.auth_middleware import SERVICE_TOKEN_HEADER
+from apps.mcp_servers.auth_middleware import (
+    DEFAULT_ALLOWED_HOSTS,
+    SERVICE_TOKEN_HEADER,
+    _parse_extra_allowed_hosts,
+    default_transport_security_settings,
+)
 from apps.mcp_servers.github_server import GitHubStore
 from apps.mcp_servers.github_server import create_app as create_github_app
 from apps.mcp_servers.logs_server import LogsStore
@@ -388,3 +393,68 @@ async def test_runbooks_server_mcp_tools_and_hybrid_rrf_search() -> None:
             assert missing_doc["chunks"] == []
     finally:
         await engine.dispose()
+
+
+def test_parse_extra_allowed_hosts_and_transport_security(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _parse_extra_allowed_hosts(None) == ()
+    assert _parse_extra_allowed_hosts("  , , ") == ()
+    assert _parse_extra_allowed_hosts(
+        " logs-123.us-central1.run.app , logs-123.us-central1.run.app:* ,"
+        " logs-123.us-central1.run.app "
+    ) == (
+        "logs-123.us-central1.run.app",
+        "logs-123.us-central1.run.app:*",
+    )
+
+    monkeypatch.setenv(
+        "MCP_ALLOWED_HOSTS",
+        "localhost, logs-server-999.us-central1.run.app, logs-server-999.us-central1.run.app:*, ",
+    )
+    settings = default_transport_security_settings()
+    assert settings.enable_dns_rebinding_protection is True
+    for default_host in DEFAULT_ALLOWED_HOSTS:
+        assert default_host in settings.allowed_hosts
+    assert settings.allowed_hosts.count("localhost") == 1
+    assert "logs-server-999.us-central1.run.app" in settings.allowed_hosts
+    assert "logs-server-999.us-central1.run.app:*" in settings.allowed_hosts
+
+
+async def test_mcp_allowed_hosts_accepts_cloud_run_host_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cloud_run_host = "logs-server-123456.us-central1.run.app"
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", f"{cloud_run_host},{cloud_run_host}:*")
+    token = "logs-cloud-run-token"
+    app = create_logs_app(service_token=token)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=f"https://{cloud_run_host}",
+        ) as client,
+    ):
+        resp = await client.post(
+            "/mcp",
+            headers={
+                SERVICE_TOKEN_HEADER: token,
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        )
+        assert resp.status_code == 200
+
+        bad_host_resp = await client.post(
+            "/mcp",
+            headers={
+                SERVICE_TOKEN_HEADER: token,
+                "Host": "evil.example.com",
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        )
+        assert bad_host_resp.status_code == 421

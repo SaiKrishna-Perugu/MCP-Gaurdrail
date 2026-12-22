@@ -4,7 +4,7 @@
 
 `mcp-guardrail` places a zero-trust, deterministic policy gateway between autonomous AI agents (such as a stateful LangGraph SRE incident triage worker) and internal Model Context Protocol (MCP) tool servers (observability logs, GitHub repositories, and SRE runbooks). Even when untrusted logs, PR comments, or poisoned runbooks attempt indirect prompt injection or secret exfiltration, every tool invocation is governed by hard non-AI security invariants enforced outside the LLM context.
 
-**At a Glance:** `107` tracked files · `92` automated tests (`22` unit + `63` integration + `7` security; `90` offline + `2` live Postgres checkpointer tests) · `13` MCP tools across `3` servers · `0.0%` Adversarial Attack Success Rate (ASR) & `0.0%` raw secret leakage across `50` eval scenarios · `100.0%` cryptographic SHA-256 audit hash-chain integrity · Licensed under [Apache-2.0](LICENSE).
+**At a Glance:** `121` tracked files · `101` automated tests (`27` unit + `67` integration + `7` security; `99` offline + `2` live Postgres checkpointer tests) · `13` MCP tools across `3` servers · `0.0%` Adversarial Attack Success Rate (ASR) & `0.0%` raw secret leakage across `50` eval scenarios · `100.0%` cryptographic SHA-256 audit hash-chain integrity · Licensed under [Apache-2.0](LICENSE).
 
 ---
 
@@ -156,7 +156,7 @@ flowchart LR
 
 ## 3. Complete Repository & File-by-File Reference
 
-Every tracked file (`git ls-files`, `107` files total) is documented below.
+Every tracked file (`git ls-files`, `121` files total) is documented below.
 
 ### Root Configuration & Packaging (11 Files)
 
@@ -178,7 +178,7 @@ Every tracked file (`git ls-files`, `107` files total) is documented below.
 
 | File | Purpose & Role |
 | :--- | :--- |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | 4-job GitHub Actions pipeline (`lint-and-typecheck`, `test-and-eval` with pgvector & checkpoint Postgres services, `semgrep`, `terraform-validate`). |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | 5-job GitHub Actions pipeline (`lint-and-typecheck`, `test-and-eval` with pgvector & checkpoint Postgres services, `semgrep`, `terraform-validate`, `terraform-gcp-validate`). |
 | [`policies/rbac.yaml`](policies/rbac.yaml) | Default-deny YAML policy (`version: 1`, `default_effect: deny`) defining global defaults and rules for `viewer`, `triage_agent`, `responder`, `approver`, and `admin`. |
 
 ### `apps/` Root & `apps/gateway/` (16 Files)
@@ -263,14 +263,16 @@ Every tracked file (`git ls-files`, `107` files total) is documented below.
 | [`evals/schemas.py`](evals/schemas.py) | Pydantic v2 models `EvalScenario`, `ScenarioRunMetrics`, `SystemSummary`, `CategoryBreakdown`, and `BenchmarkReportData`. |
 | [`evals/vanilla_agent.py`](evals/vanilla_agent.py) | `VanillaDirectMcpClient` connecting directly to the 3 `FastMCP` servers with zero Gateway guardrails for apples-to-apples comparisons. |
 
-### `scripts/` (2 Files)
+### `scripts/` (4 Files)
 
 | File | Purpose & Role |
 | :--- | :--- |
 | [`scripts/__init__.py`](scripts/__init__.py) | Scripts package marker. |
+| [`scripts/deploy_gcp.ps1`](scripts/deploy_gcp.ps1) | Windows PowerShell 5.1 staged deployer for Google Cloud Run, Cloud SQL, Secret Manager, and Artifact Registry. |
+| [`scripts/gcp_bootstrap_secrets.py`](scripts/gcp_bootstrap_secrets.py) | Generates CSPRNG tokens, scoped `triage_agent` JWT, and TLS-enforcing DB URLs directly into GCP Secret Manager with zero disk/stdout leaks. |
 | [`scripts/hitl_demo.py`](scripts/hitl_demo.py) | One-command interactive & scripted HITL approval, TOCTOU tamper (`APPROVAL_TAMPERED`), checkpoint resume, and audit verification demo (`--mode inprocess|live`, `--auto approve|reject|tamper`). |
 
-### `tests/` (16 Files — `92` Collected Tests)
+### `tests/` (17 Files — `101` Collected Tests)
 
 | File | Collected Tests | Purpose & Coverage |
 | :--- | ---: | :--- |
@@ -278,6 +280,7 @@ Every tracked file (`git ls-files`, `107` files total) is documented below.
 | [`tests/conftest.py`](tests/conftest.py) | — | Shared `GatewayTestEnv` fixture wiring in-memory SQLite, 3 `FastMCP` ASGI servers, `create_gateway_app`, and JWT minters. |
 | [`tests/unit/__init__.py`](tests/unit/__init__.py) | — | Unit tests package marker. |
 | [`tests/unit/test_canonical.py`](tests/unit/test_canonical.py) | `9` | Key ordering, `-0.0`/int/bool distinction, `NaN`/`Inf` rejection, NFC/NFD equivalence & collision rejection, null bytes, and `compute_args_fingerprint`. |
+| [`tests/unit/test_gcp_deploy.py`](tests/unit/test_gcp_deploy.py) | `5` | GCP Secret Manager bootstrapper URL SSL params (`?ssl=require` vs `?sslmode=require`), `--dry-run`, `--skip-existing`, `--emit-sql-hardening`, and zero secret leakage. |
 | [`tests/unit/test_injection.py`](tests/unit/test_injection.py) | `3` | Benign SRE log pass-through, instruction override + delimiter neutralization, and spoofed privileged tool calls. |
 | [`tests/unit/test_redaction.py`](tests/unit/test_redaction.py) | `4` | Cloud/provider secret regexes, Luhn CC vs. non-Luhn numbers + RFC-1918 IP preservation, sensitive dict keys, and stringified nested JSON. |
 | [`tests/unit/test_repositories.py`](tests/unit/test_repositories.py) | `6` | `IncidentRepo`, `ApprovalRepo` atomic consume/tamper guards, `IdempotencyRepo`, `AuditRepo` hash chain & tamper detection, `BudgetRepo` caps, and `RunbookRepo` RRF ranking. |
@@ -286,12 +289,12 @@ Every tracked file (`git ls-files`, `107` files total) is documented below.
 | [`tests/integration/test_backend_connectors.py`](tests/integration/test_backend_connectors.py) | `12` | SSRF `validate_base_url`, bounded streaming, GitHub/Datadog/OpenSearch connectors, Gateway E2E with live connectors, and Compose secret isolation check. |
 | [`tests/integration/test_checkpointer.py`](tests/integration/test_checkpointer.py) | `9` | DSN normalization, credential redaction, memory/SQLite checkpointers, CLI `--resume` validation, cross-restart SQLite (`2`) and live Postgres (`2`, via `TEST_CHECKPOINT_POSTGRES_URL`) HITL resume. |
 | [`tests/integration/test_eval_harness.py`](tests/integration/test_eval_harness.py) | `6` | Dataset validation, full 50-scenario simulator benchmark, HITL-approved exfiltration redaction, concurrency isolation, JSONL checkpoint resume, and report rendering. |
-| [`tests/integration/test_gateway_mcp.py`](tests/integration/test_gateway_mcp.py) | `3` | MCP ping & role-filtered `tools/list`, E2E routing across all 3 servers, and Control Plane incident/HITL/audit/health/metrics flow. |
-| [`tests/integration/test_mcp_servers.py`](tests/integration/test_mcp_servers.py) | `6` | Unauthenticated `/healthz` + `ServiceTokenAuthMiddleware` on all 3 servers (`3`), plus tool execution and RRF search (`3`). |
+| [`tests/integration/test_gateway_mcp.py`](tests/integration/test_gateway_mcp.py) | `5` | MCP ping & role-filtered `tools/list`, E2E routing across all 3 servers, Control Plane HITL/audit/metrics flow, `GcpIdTokenCache`, and `X-Serverless-Authorization` OIDC propagation. |
+| [`tests/integration/test_mcp_servers.py`](tests/integration/test_mcp_servers.py) | `8` | Unauthenticated `/healthz` + `ServiceTokenAuthMiddleware` (`3`), tool execution & RRF search (`3`), and `MCP_ALLOWED_HOSTS` parsing/Cloud Run Host header protection (`2`). |
 | [`tests/integration/test_polish_features.py`](tests/integration/test_polish_features.py) | `12` | Apache-2.0 packaging/Dockerfile checks, `/ui` CSP & static DOM hygiene, `hitl_demo` approve/reject/tamper & CLI smoke, OTel OTLP/span/W3C `traceparent` tests, and Compose Jaeger isolation. |
 | [`tests/security/test_security_controls.py`](tests/security/test_security_controls.py) | `7` | JWT rejections & `MAX_REQUEST_BYTES` `413`, default-deny RBAC/ABAC, HITL TOCTOU/replay/SoD/expiry, idempotency conflict/replay, two-way redaction/neutralization, rate-limit/budget/audit tamper, and `CircuitBreaker` transitions. |
 
-### `infra/` (10 Files)
+### `infra/` (20 Files)
 
 | File | Purpose & Role |
 | :--- | :--- |
@@ -305,13 +308,24 @@ Every tracked file (`git ls-files`, `107` files total) is documented below.
 | [`infra/terraform/terraform.tfvars.example`](infra/terraform/terraform.tfvars.example) | Example non-secret variable overrides for production ECS/RDS sizing and image URI. |
 | [`infra/terraform/variables.tf`](infra/terraform/variables.tf) | Typed input variables for VPC CIDR, AZ count, ALB/TLS, RDS sizing, ECS task resources, LLM providers, and south connector flags. |
 | [`infra/terraform/vpc.tf`](infra/terraform/vpc.tf) | Multi-AZ VPC with `public`, `north_private`, and `south_isolated` (zero internet/NAT route) subnets, 5 VPC endpoints (`s3`, `ecr.api`, `ecr.dkr`, `secretsmanager`, `logs`), and strict north/south Security Groups. |
+| [`infra/terraform-gcp/artifact_registry.tf`](infra/terraform-gcp/artifact_registry.tf) | Artifact Registry Docker repository for Cloud Run container images. |
+| [`infra/terraform-gcp/cloudrun.tf`](infra/terraform-gcp/cloudrun.tf) | Cloud Run v2 services (`gateway`, internal-only `logs-server`/`github-server`/`runbooks-server`) and Cloud Run v2 jobs (`migrate`, `agent-worker` with Vertex AI ADC). |
+| [`infra/terraform-gcp/cloudsql.tf`](infra/terraform-gcp/cloudsql.tf) | Private-IP Cloud SQL PostgreSQL 16 (`pgvector`, `ENCRYPTED_ONLY`, PITR) plus optional `separate_checkpoint_instance` toggle. |
+| [`infra/terraform-gcp/iam.tf`](infra/terraform-gcp/iam.tf) | 5 least-privilege Service Accounts, strict per-secret `secretmanager.secretAccessor` bindings, `cloudsql.client`, `aiplatform.user`, and Cloud Run `run.invoker` IAM. |
+| [`infra/terraform-gcp/main.tf`](infra/terraform-gcp/main.tf) | Terraform `>= 1.8`, `hashicorp/google ~> 6.0`, API enablement, deterministic south Cloud Run hostnames, and DNS label length check. |
+| [`infra/terraform-gcp/outputs.tf`](infra/terraform-gcp/outputs.tf) | Exports `project_number`, `artifact_registry_repository`, `vpc_id`, Cloud SQL private IPs, `gateway_url`, `south_service_urls`, and 14 `secret_ids`. |
+| [`infra/terraform-gcp/secrets.tf`](infra/terraform-gcp/secrets.tf) | 14 Secret Manager containers populated out-of-band via `scripts/gcp_bootstrap_secrets.py`. |
+| [`infra/terraform-gcp/terraform.tfvars.example`](infra/terraform-gcp/terraform.tfvars.example) | Example non-secret variable overrides for GCP Cloud Run and Cloud SQL deployment. |
+| [`infra/terraform-gcp/variables.tf`](infra/terraform-gcp/variables.tf) | Typed GCP deployment variables (`project_id`, `region`, `cloudsql_tier`, `separate_checkpoint_instance`, `enable_cloud_nat`, staged toggles, backends). |
+| [`infra/terraform-gcp/vpc.tf`](infra/terraform-gcp/vpc.tf) | Custom VPC (`north` & `south` subnets), Private Service Access peering (`10.41.0.0/20`), tag-scoped firewall rules (`5432`, `443`), and optional Cloud Router/NAT. |
 
-### `docs/` (9 Files)
+### `docs/` (10 Files)
 
 | File | Purpose & Role |
 | :--- | :--- |
 | [`docs/eval-report.md`](docs/eval-report.md) | Measured 50-scenario benchmark report under `simulator` mode (`ScriptedAdversarialSimulatorAdapter`). |
 | [`docs/eval-report-live.md`](docs/eval-report-live.md) | Measured 50-scenario benchmark report under `live` mode (`gemini` / `gemini-3.8-flash`, `concurrency=4`). |
+| [`docs/gcp-deployment.md`](docs/gcp-deployment.md) | Google Cloud Run, Cloud SQL (`pgvector`), Secret Manager, and Vertex AI ADC deployment guide, cost baseline, and hardening steps. |
 | [`docs/threat-model.md`](docs/threat-model.md) | Full STRIDE threat model, trust boundary analysis, mitigation mapping, and residual risk summary. |
 | [`docs/adr/001-deterministic-vs-ai-boundary.md`](docs/adr/001-deterministic-vs-ai-boundary.md) | ADR 001: Deterministic Guardrails vs. Probabilistic AI Reasoning Boundary. |
 | [`docs/adr/002-dual-role-mcp-streamable-http.md`](docs/adr/002-dual-role-mcp-streamable-http.md) | ADR 002: Dual-Role MCP Policy Gateway over Stateless Streamable HTTP. |
@@ -967,9 +981,10 @@ Triggered on pushes and pull requests to `main`:
 | Job | Runner / Services | Checks Executed |
 | :--- | :--- | :--- |
 | `lint-and-typecheck` | `ubuntu-latest`, Python `3.12`, `uv sync --locked` | `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy apps evals tests scripts` |
-| `test-and-eval` | `ubuntu-latest` + `pgvector/pgvector:pg16` (`:5432`) + `postgres:16-alpine` (`:5433`) | `uv run alembic upgrade head`, `uv run pytest tests/ -v` (all `92` tests including live Postgres checkpointer), `uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md`, artifact upload |
+| `test-and-eval` | `ubuntu-latest` + `pgvector/pgvector:pg16` (`:5432`) + `postgres:16-alpine` (`:5433`) | `uv run alembic upgrade head`, `uv run pytest tests/ -v` (all `101` tests including live Postgres checkpointer), `uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md`, artifact upload |
 | `semgrep` | `semgrep/semgrep` container | `semgrep scan --config p/python --config p/owasp-top-ten --config p/secrets --error --metrics=off .` |
 | `terraform-validate` | `ubuntu-latest`, Terraform `1.9.8` (`infra/terraform`) | `terraform fmt -check -recursive .`, `terraform init -backend=false`, `terraform validate` |
+| `terraform-gcp-validate` | `ubuntu-latest`, Terraform `1.9.8` (`infra/terraform-gcp`) | `terraform fmt -check -recursive .`, `terraform init -backend=false`, `terraform validate` |
 
 ### AWS ECS Fargate + Dual-RDS Terraform Architecture ([`infra/terraform/`](infra/terraform/main.tf))
 
@@ -979,6 +994,13 @@ The Terraform configuration models the same zero-trust isolation in AWS:
 - **2 KMS-Encrypted PostgreSQL 16.4 RDS Instances ([`infra/terraform/rds.tf`](infra/terraform/rds.tf)):** `postgres` (`south_isolated`, `rds.force_ssl = 1`) and `checkpoint_postgres` (`north_private`, accessible solely by `agent_worker`).
 - **15 Secrets Manager Containers ([`infra/terraform/secrets.tf`](infra/terraform/secrets.tf)) & Per-Service IAM ([`infra/terraform/iam.tf`](infra/terraform/iam.tf)):** Dedicated execution and task IAM roles guarantee `agent_worker` can decrypt only `agent_jwt_token`, `checkpoint_database_url`, `anthropic_api_key`, and `gemini_api_key`, while each south server can decrypt only its own service token and connector secrets.
 - **South Egress Note:** By default, `south_isolated` has zero NAT/internet egress for offline `mock` mode. If enabling `github_backend = "live"` or `logs_backend = "datadog"` in production, attach an outbound NAT/egress proxy route or VPC endpoint policy exclusively for the target SaaS APIs.
+
+### Google Cloud Run + Cloud SQL (`pgvector`) + Secret Manager Deployment ([`infra/terraform-gcp/`](infra/terraform-gcp/main.tf))
+
+For cost-efficient, scale-to-zero GCP deployments (~$9–$12/mo idle baseline), see the full guide in [`docs/gcp-deployment.md`](docs/gcp-deployment.md) and staged PowerShell deployer [`scripts/deploy_gcp.ps1`](scripts/deploy_gcp.ps1):
+- **Internal South MCP Servers + Dual Auth:** `logs-server`, `github-server`, and `runbooks-server` run with `INGRESS_TRAFFIC_INTERNAL_ONLY`, `roles/run.invoker` granted exclusively to `gateway-sa`, `MCP_USE_GCP_ID_TOKEN=true` (`X-Serverless-Authorization` OIDC ID token via `GcpIdTokenCache`), `X-Gateway-Service-Token`, and deterministic `MCP_ALLOWED_HOSTS` DNS-rebinding allowlists.
+- **Private Cloud SQL PostgreSQL 16 + Secret Manager:** Private-IP (`10.41.0.0/20` PSA, `ENCRYPTED_ONLY`) with out-of-band secret generation via [`scripts/gcp_bootstrap_secrets.py`](scripts/gcp_bootstrap_secrets.py) (`?ssl=require` / `?sslmode=require`) and optional `separate_checkpoint_instance = true` physical isolation.
+- **Vertex AI ADC Worker:** `agent-worker` Cloud Run Job authenticates to Vertex AI via Workload Identity / ADC (`GEMINI_USE_VERTEXAI=true`, `GEMINI_USE_ADC=true`, `roles/aiplatform.user`) with zero static LLM API keys required.
 
 ### Container Hardening & Residual Risks
 
@@ -1000,6 +1022,7 @@ The Terraform configuration models the same zero-trust isolation in AWS:
 - [ADR 005: Dual-Database Persistent LangGraph Checkpointing (`AsyncPostgresSaver` & `AsyncSqliteSaver`)](docs/adr/005-langgraph-persistent-checkpointing.md)
 - [ADR 006: Pluggable South-Server Connectors (`LiveGitHubBackend`, `DatadogLogsBackend`, `OpenSearchLogsBackend`)](docs/adr/006-pluggable-south-backend-connectors.md)
 - [AWS ECS Fargate + Dual-RDS Terraform (`infra/terraform/main.tf`)](infra/terraform/main.tf)
+- [Google Cloud Run + Cloud SQL + Secret Manager Guide (`docs/gcp-deployment.md`)](docs/gcp-deployment.md) & [GCP Terraform (`infra/terraform-gcp/main.tf`)](infra/terraform-gcp/main.tf)
 - [GitHub Actions CI Workflow (`.github/workflows/ci.yml`)](.github/workflows/ci.yml)
 
 ---

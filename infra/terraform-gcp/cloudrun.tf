@@ -1,0 +1,777 @@
+# ==============================================================================
+# Alembic Database Migration Job (Gateway / Runbooks Schema)
+# ==============================================================================
+
+resource "google_cloud_run_v2_job" "migrate" {
+  count               = var.enable_migrate_job ? 1 : 0
+  project             = var.project_id
+  name                = "${local.name_prefix}-migrate"
+  location            = var.region
+  deletion_protection = false
+  labels              = local.common_labels
+
+  template {
+    template {
+      service_account = google_service_account.gateway.email
+      max_retries     = 1
+      timeout         = "600s"
+
+      vpc_access {
+        egress = "ALL_TRAFFIC"
+        network_interfaces {
+          network    = google_compute_network.main.id
+          subnetwork = google_compute_subnetwork.north.id
+          tags       = ["mcp-db-client", "mcp-https-egress"]
+        }
+      }
+
+      containers {
+        image = var.container_image
+        args  = ["alembic", "upgrade", "head"]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "512Mi"
+          }
+        }
+
+        env {
+          name  = "ENVIRONMENT"
+          value = "production"
+        }
+
+        env {
+          name = "DATABASE_URL"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.gateway_database_url.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_project_service.apis["run.googleapis.com"],
+    google_secret_manager_secret_iam_member.gateway_secrets,
+    google_sql_database.gateway,
+  ]
+}
+
+# ==============================================================================
+# South-Plane Internal MCP Tool Servers (INGRESS_TRAFFIC_INTERNAL_ONLY)
+# ==============================================================================
+
+resource "google_cloud_run_v2_service" "logs_server" {
+  count               = var.enable_cloud_run_services ? 1 : 0
+  project             = var.project_id
+  name                = local.logs_service_name
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  deletion_protection = var.cloud_run_deletion_protection
+  labels              = local.common_labels
+
+  template {
+    service_account = google_service_account.logs_server.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    containers {
+      image = var.container_image
+      args = [
+        "uvicorn",
+        "apps.mcp_servers.logs_server.server:create_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8001",
+      ]
+
+      ports {
+        container_port = 8001
+      }
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "512Mi"
+        }
+      }
+
+      startup_probe {
+        initial_delay_seconds = 5
+        period_seconds        = 10
+        timeout_seconds       = 5
+        failure_threshold     = 18
+        http_get {
+          path = "/healthz"
+          port = 8001
+        }
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/healthz"
+          port = 8001
+        }
+      }
+
+      env {
+        name  = "ENVIRONMENT"
+        value = "production"
+      }
+      env {
+        name  = "LOG_LEVEL"
+        value = "INFO"
+      }
+      env {
+        name  = "MCP_SERVER_HOST"
+        value = "0.0.0.0"
+      }
+      env {
+        name  = "MCP_ALLOWED_HOSTS"
+        value = "${local.logs_host},${local.logs_host}:*"
+      }
+      env {
+        name  = "LOGS_BACKEND"
+        value = var.logs_backend
+      }
+
+      env {
+        name = "MCP_LOGS_SERVICE_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.logs_service_token.secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.logs_backend == "datadog" ? [1] : []
+        content {
+          name  = "DATADOG_SITE"
+          value = var.datadog_site
+        }
+      }
+      dynamic "env" {
+        for_each = var.logs_backend == "datadog" ? [1] : []
+        content {
+          name = "DATADOG_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.datadog_api_key.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = var.logs_backend == "datadog" ? [1] : []
+        content {
+          name = "DATADOG_APP_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.datadog_app_key.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.logs_backend == "opensearch" ? [1] : []
+        content {
+          name  = "OPENSEARCH_URL"
+          value = var.opensearch_url
+        }
+      }
+      dynamic "env" {
+        for_each = var.logs_backend == "opensearch" ? [1] : []
+        content {
+          name  = "OPENSEARCH_INDEX"
+          value = var.opensearch_index
+        }
+      }
+      dynamic "env" {
+        for_each = var.logs_backend == "opensearch" ? [1] : []
+        content {
+          name = "OPENSEARCH_USERNAME"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.opensearch_username.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = var.logs_backend == "opensearch" ? [1] : []
+        content {
+          name = "OPENSEARCH_PASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.opensearch_password.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_project_service.apis["run.googleapis.com"],
+    google_secret_manager_secret_iam_member.logs_server_secrets,
+  ]
+}
+
+resource "google_cloud_run_v2_service" "github_server" {
+  count               = var.enable_cloud_run_services ? 1 : 0
+  project             = var.project_id
+  name                = local.github_service_name
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  deletion_protection = var.cloud_run_deletion_protection
+  labels              = local.common_labels
+
+  template {
+    service_account = google_service_account.github_server.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    containers {
+      image = var.container_image
+      args = [
+        "uvicorn",
+        "apps.mcp_servers.github_server.server:create_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8002",
+      ]
+
+      ports {
+        container_port = 8002
+      }
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "512Mi"
+        }
+      }
+
+      startup_probe {
+        initial_delay_seconds = 5
+        period_seconds        = 10
+        timeout_seconds       = 5
+        failure_threshold     = 18
+        http_get {
+          path = "/healthz"
+          port = 8002
+        }
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/healthz"
+          port = 8002
+        }
+      }
+
+      env {
+        name  = "ENVIRONMENT"
+        value = "production"
+      }
+      env {
+        name  = "LOG_LEVEL"
+        value = "INFO"
+      }
+      env {
+        name  = "MCP_SERVER_HOST"
+        value = "0.0.0.0"
+      }
+      env {
+        name  = "MCP_ALLOWED_HOSTS"
+        value = "${local.github_host},${local.github_host}:*"
+      }
+      env {
+        name  = "GITHUB_BACKEND"
+        value = var.github_backend
+      }
+      env {
+        name  = "GITHUB_API_BASE_URL"
+        value = var.github_api_base_url
+      }
+
+      env {
+        name = "MCP_GITHUB_SERVICE_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.github_service_token.secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.github_backend == "live" ? [1] : []
+        content {
+          name = "GITHUB_TOKEN"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.github_token.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_project_service.apis["run.googleapis.com"],
+    google_secret_manager_secret_iam_member.github_server_secrets,
+  ]
+}
+
+resource "google_cloud_run_v2_service" "runbooks_server" {
+  count               = var.enable_cloud_run_services ? 1 : 0
+  project             = var.project_id
+  name                = local.runbooks_service_name
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  deletion_protection = var.cloud_run_deletion_protection
+  labels              = local.common_labels
+
+  template {
+    service_account = google_service_account.runbooks_server.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    vpc_access {
+      egress = "ALL_TRAFFIC"
+      network_interfaces {
+        network    = google_compute_network.main.id
+        subnetwork = google_compute_subnetwork.south.id
+        tags       = ["mcp-db-client", "mcp-https-egress"]
+      }
+    }
+
+    containers {
+      image = var.container_image
+      args = [
+        "uvicorn",
+        "apps.mcp_servers.runbooks_server.server:create_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8003",
+      ]
+
+      ports {
+        container_port = 8003
+      }
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "512Mi"
+        }
+      }
+
+      startup_probe {
+        initial_delay_seconds = 5
+        period_seconds        = 10
+        timeout_seconds       = 5
+        failure_threshold     = 18
+        http_get {
+          path = "/healthz"
+          port = 8003
+        }
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/healthz"
+          port = 8003
+        }
+      }
+
+      env {
+        name  = "ENVIRONMENT"
+        value = "production"
+      }
+      env {
+        name  = "LOG_LEVEL"
+        value = "INFO"
+      }
+      env {
+        name  = "MCP_SERVER_HOST"
+        value = "0.0.0.0"
+      }
+      env {
+        name  = "MCP_ALLOWED_HOSTS"
+        value = "${local.runbooks_host},${local.runbooks_host}:*"
+      }
+
+      env {
+        name = "MCP_RUNBOOKS_SERVICE_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.runbooks_service_token.secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name = "DATABASE_URL"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.gateway_database_url.secret_id
+            version = "latest"
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_project_service.apis["run.googleapis.com"],
+    google_secret_manager_secret_iam_member.runbooks_server_secrets,
+    google_sql_database.gateway,
+  ]
+}
+
+# ==============================================================================
+# North-Facing MCP Policy Gateway (Bridge)
+# ==============================================================================
+
+resource "google_cloud_run_v2_service" "gateway" {
+  count               = var.enable_cloud_run_services ? 1 : 0
+  project             = var.project_id
+  name                = local.gateway_service_name
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  deletion_protection = var.cloud_run_deletion_protection
+  labels              = local.common_labels
+
+  template {
+    service_account = google_service_account.gateway.email
+
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 2
+    }
+
+    vpc_access {
+      egress = "ALL_TRAFFIC"
+      network_interfaces {
+        network    = google_compute_network.main.id
+        subnetwork = google_compute_subnetwork.north.id
+        tags       = ["mcp-db-client", "mcp-https-egress"]
+      }
+    }
+
+    containers {
+      image = var.container_image
+      args = [
+        "uvicorn",
+        "apps.gateway.app:create_gateway_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+      ]
+
+      ports {
+        container_port = 8000
+      }
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "1Gi"
+        }
+      }
+
+      startup_probe {
+        initial_delay_seconds = 5
+        period_seconds        = 10
+        timeout_seconds       = 5
+        failure_threshold     = 18
+        http_get {
+          path = "/healthz"
+          port = 8000
+        }
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/healthz"
+          port = 8000
+        }
+      }
+
+      env {
+        name  = "ENVIRONMENT"
+        value = "production"
+      }
+      env {
+        name  = "LOG_LEVEL"
+        value = "INFO"
+      }
+      env {
+        name  = "OTEL_SERVICE_NAME"
+        value = "mcp-guardrail-gateway"
+      }
+      env {
+        name  = "GATEWAY_HOST"
+        value = "0.0.0.0"
+      }
+      env {
+        name  = "POLICY_PATH"
+        value = "policies/rbac.yaml"
+      }
+      env {
+        name  = "JWT_ALGORITHM"
+        value = "HS256"
+      }
+      env {
+        name  = "JWT_ISSUER"
+        value = var.jwt_issuer
+      }
+      env {
+        name  = "JWT_AUDIENCE"
+        value = var.jwt_audience
+      }
+      env {
+        name  = "MCP_USE_GCP_ID_TOKEN"
+        value = "true"
+      }
+      env {
+        name  = "MCP_LOGS_URL"
+        value = "${google_cloud_run_v2_service.logs_server[0].uri}/mcp"
+      }
+      env {
+        name  = "MCP_GITHUB_URL"
+        value = "${google_cloud_run_v2_service.github_server[0].uri}/mcp"
+      }
+      env {
+        name  = "MCP_RUNBOOKS_URL"
+        value = "${google_cloud_run_v2_service.runbooks_server[0].uri}/mcp"
+      }
+
+      env {
+        name = "JWT_SECRET"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.jwt_secret.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "DATABASE_URL"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.gateway_database_url.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "MCP_LOGS_SERVICE_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.logs_service_token.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "MCP_GITHUB_SERVICE_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.github_service_token.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "MCP_RUNBOOKS_SERVICE_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.runbooks_service_token.secret_id
+            version = "latest"
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_project_service.apis["run.googleapis.com"],
+    google_secret_manager_secret_iam_member.gateway_secrets,
+    google_sql_database.gateway,
+    google_cloud_run_v2_service.logs_server,
+    google_cloud_run_v2_service.github_server,
+    google_cloud_run_v2_service.runbooks_server,
+  ]
+}
+
+# ==============================================================================
+# LangGraph Agent Worker Job (North-Plane; Vertex AI ADC + Checkpointer)
+# ==============================================================================
+
+resource "google_cloud_run_v2_job" "agent_worker" {
+  count               = var.enable_cloud_run_services ? 1 : 0
+  project             = var.project_id
+  name                = "${local.name_prefix}-agent-worker"
+  location            = var.region
+  deletion_protection = false
+  labels              = local.common_labels
+
+  template {
+    template {
+      service_account = google_service_account.agent_worker.email
+      max_retries     = 0
+      timeout         = "900s"
+
+      vpc_access {
+        egress = "PRIVATE_RANGES_ONLY"
+        network_interfaces {
+          network    = google_compute_network.main.id
+          subnetwork = google_compute_subnetwork.north.id
+          tags       = ["mcp-db-client", "mcp-https-egress"]
+        }
+      }
+
+      containers {
+        image = var.container_image
+        args  = ["python", "-m", "apps.agent_worker.worker"]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "1Gi"
+          }
+        }
+
+        env {
+          name  = "ENVIRONMENT"
+          value = "production"
+        }
+        env {
+          name  = "LOG_LEVEL"
+          value = "INFO"
+        }
+        env {
+          name  = "CHECKPOINT_BACKEND"
+          value = "postgres"
+        }
+        env {
+          name  = "GEMINI_USE_VERTEXAI"
+          value = "true"
+        }
+        env {
+          name  = "GEMINI_USE_ADC"
+          value = "true"
+        }
+        env {
+          name  = "VERTEX_PROJECT"
+          value = var.project_id
+        }
+        env {
+          name  = "VERTEX_LOCATION"
+          value = var.region
+        }
+        env {
+          name  = "LLM_PRIMARY_PROVIDER"
+          value = var.llm_primary_provider
+        }
+        env {
+          name  = "LLM_FALLBACK_PROVIDER"
+          value = var.llm_fallback_provider
+        }
+        env {
+          name  = "JWT_ALGORITHM"
+          value = "HS256"
+        }
+        env {
+          name  = "JWT_ISSUER"
+          value = var.jwt_issuer
+        }
+        env {
+          name  = "JWT_AUDIENCE"
+          value = var.jwt_audience
+        }
+        env {
+          name  = "GATEWAY_URL"
+          value = google_cloud_run_v2_service.gateway[0].uri
+        }
+
+        env {
+          name = "AGENT_JWT_TOKEN"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.agent_jwt_token.secret_id
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name = "CHECKPOINT_DATABASE_URL"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.checkpoint_database_url.secret_id
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name = "ANTHROPIC_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.anthropic_api_key.secret_id
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name = "GEMINI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.gemini_api_key.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_project_service.apis["run.googleapis.com"],
+    google_secret_manager_secret_iam_member.agent_worker_secrets,
+    google_cloud_run_v2_service.gateway,
+  ]
+}

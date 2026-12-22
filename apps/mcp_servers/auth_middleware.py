@@ -39,11 +39,31 @@ DEFAULT_ALLOWED_HOSTS: list[str] = [
 ]
 
 
+def _parse_extra_allowed_hosts(raw: str | None) -> tuple[str, ...]:
+    """Parse comma-separated host patterns from MCP_ALLOWED_HOSTS, trimmed and deduplicated."""
+    if not raw:
+        return ()
+    seen: set[str] = set()
+    hosts: list[str] = []
+    for item in raw.split(","):
+        host = item.strip()
+        if host and host not in seen:
+            seen.add(host)
+            hosts.append(host)
+    return tuple(hosts)
+
+
 def default_transport_security_settings() -> TransportSecuritySettings:
     """Return DNS-rebinding TransportSecuritySettings shared by all south-facing MCP servers."""
+    allowed = list(DEFAULT_ALLOWED_HOSTS)
+    existing = set(allowed)
+    for host in _parse_extra_allowed_hosts(os.getenv("MCP_ALLOWED_HOSTS")):
+        if host not in existing:
+            existing.add(host)
+            allowed.append(host)
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=list(DEFAULT_ALLOWED_HOSTS),
+        allowed_hosts=allowed,
     )
 
 

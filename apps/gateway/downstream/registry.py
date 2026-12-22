@@ -16,6 +16,7 @@ class DownstreamServerConfig(BaseModel):
     url: str
     service_token: str
     timeout_seconds: float = 15.0
+    use_gcp_id_token: bool = False
     asgi_app: ASGIApp | None = None
     failure_threshold: int = 5
     recovery_timeout_seconds: float = 30.0
