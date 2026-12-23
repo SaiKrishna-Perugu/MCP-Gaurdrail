@@ -136,6 +136,7 @@ resource "aws_ecs_task_definition" "logs_server" {
           { name = "MCP_SERVER_HOST", value = "0.0.0.0" },
           { name = "PORT", value = "8001" },
           { name = "LOGS_BACKEND", value = var.logs_backend },
+          { name = "ALLOW_MOCK_BACKENDS", value = tostring(var.allow_mock_backends) },
           { name = "LOGS_TIMEOUT_SECONDS", value = tostring(var.logs_timeout_seconds) },
           { name = "LOGS_MAX_RESPONSE_BYTES", value = tostring(var.logs_max_response_bytes) },
         ],
@@ -231,6 +232,7 @@ resource "aws_ecs_task_definition" "github_server" {
         { name = "MCP_SERVER_HOST", value = "0.0.0.0" },
         { name = "PORT", value = "8002" },
         { name = "GITHUB_BACKEND", value = var.github_backend },
+        { name = "ALLOW_MOCK_BACKENDS", value = tostring(var.allow_mock_backends) },
         { name = "GITHUB_API_BASE_URL", value = var.github_api_base_url },
         { name = "GITHUB_TIMEOUT_SECONDS", value = tostring(var.github_timeout_seconds) },
         { name = "GITHUB_MAX_DIFF_BYTES", value = tostring(var.github_max_diff_bytes) },
@@ -380,22 +382,31 @@ resource "aws_ecs_task_definition" "gateway" {
         "8000",
       ]
       portMappings = [{ containerPort = 8000, protocol = "tcp" }]
-      environment = [
-        { name = "ENVIRONMENT", value = "production" },
-        { name = "LOG_LEVEL", value = "INFO" },
-        { name = "OTEL_SERVICE_NAME", value = "mcp-guardrail-gateway" },
-        { name = "GATEWAY_HOST", value = "0.0.0.0" },
-        { name = "PORT", value = "8000" },
-        { name = "POLICY_PATH", value = "policies/rbac.yaml" },
-        { name = "JWT_ALGORITHM", value = "HS256" },
-        { name = "JWT_ISSUER", value = var.jwt_issuer },
-        { name = "JWT_AUDIENCE", value = var.jwt_audience },
-        { name = "MCP_LOGS_URL", value = "http://logs-server.${var.project_name}.local:8001/mcp" },
-        { name = "MCP_GITHUB_URL", value = "http://github-server.${var.project_name}.local:8002/mcp" },
-        { name = "MCP_RUNBOOKS_URL", value = "http://runbooks-server.${var.project_name}.local:8003/mcp" },
-      ]
+      environment = concat(
+        [
+          { name = "ENVIRONMENT", value = "production" },
+          { name = "LOG_LEVEL", value = "INFO" },
+          { name = "OTEL_SERVICE_NAME", value = "mcp-guardrail-gateway" },
+          { name = "GATEWAY_HOST", value = "0.0.0.0" },
+          { name = "PORT", value = "8000" },
+          { name = "POLICY_PATH", value = "policies/rbac.yaml" },
+          { name = "POLICY_READ_ONLY_MODE", value = tostring(var.policy_read_only_mode) },
+          { name = "JWT_ALGORITHM", value = "HS256" },
+          { name = "JWT_ISSUER", value = var.jwt_issuer },
+          { name = "JWT_AUDIENCE", value = var.jwt_audience },
+          { name = "MAX_TOKEN_TTL_SECONDS", value = tostring(var.max_token_ttl_seconds) },
+          { name = "MCP_LOGS_URL", value = "http://logs-server.${var.project_name}.local:8001/mcp" },
+          { name = "MCP_GITHUB_URL", value = "http://github-server.${var.project_name}.local:8002/mcp" },
+          { name = "MCP_RUNBOOKS_URL", value = "http://runbooks-server.${var.project_name}.local:8003/mcp" },
+        ],
+        var.policy_allowed_repos != "" ? [
+          { name = "POLICY_ALLOWED_REPOS", value = var.policy_allowed_repos },
+        ] : [],
+      )
       secrets = [
         { name = "JWT_SECRET", valueFrom = aws_secretsmanager_secret.jwt_secret.arn },
+        { name = "AGENT_CLIENT_ID", valueFrom = aws_secretsmanager_secret.agent_client_id.arn },
+        { name = "AGENT_CLIENT_SECRET", valueFrom = aws_secretsmanager_secret.agent_client_secret.arn },
         { name = "METRICS_AUTH_TOKEN", valueFrom = aws_secretsmanager_secret.metrics_auth_token.arn },
         { name = "DATABASE_URL", valueFrom = aws_secretsmanager_secret.database_url.arn },
         { name = "MCP_LOGS_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.logs_service_token.arn },
@@ -467,22 +478,26 @@ resource "aws_ecs_task_definition" "agent_worker" {
       essential = true
       command = [
         "python",
-        "-c",
-        "import signal, time; signal.pause() if hasattr(signal, 'pause') else time.sleep(31536000)",
+        "-m",
+        "apps.agent_worker.worker",
+        "serve",
       ]
       environment = [
         { name = "ENVIRONMENT", value = "production" },
         { name = "LOG_LEVEL", value = "INFO" },
         { name = "GATEWAY_URL", value = "http://gateway.${var.project_name}.local:8000" },
+        { name = "AGENT_TOKEN_URL", value = "http://gateway.${var.project_name}.local:8000/v1/auth/token" },
         { name = "CHECKPOINT_BACKEND", value = "postgres" },
         { name = "JWT_ALGORITHM", value = "HS256" },
         { name = "JWT_ISSUER", value = var.jwt_issuer },
         { name = "JWT_AUDIENCE", value = var.jwt_audience },
         { name = "LLM_PRIMARY_PROVIDER", value = var.llm_primary_provider },
         { name = "LLM_FALLBACK_PROVIDER", value = var.llm_fallback_provider },
+        { name = "ANTHROPIC_MODEL", value = var.anthropic_model },
       ]
       secrets = [
-        { name = "AGENT_JWT_TOKEN", valueFrom = aws_secretsmanager_secret.agent_jwt_token.arn },
+        { name = "AGENT_CLIENT_ID", valueFrom = aws_secretsmanager_secret.agent_client_id.arn },
+        { name = "AGENT_CLIENT_SECRET", valueFrom = aws_secretsmanager_secret.agent_client_secret.arn },
         { name = "CHECKPOINT_DATABASE_URL", valueFrom = aws_secretsmanager_secret.checkpoint_database_url.arn },
         { name = "ANTHROPIC_API_KEY", valueFrom = aws_secretsmanager_secret.anthropic_api_key.arn },
         { name = "GEMINI_API_KEY", valueFrom = aws_secretsmanager_secret.gemini_api_key.arn },

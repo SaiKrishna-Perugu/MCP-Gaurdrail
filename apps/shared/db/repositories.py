@@ -18,8 +18,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.shared.canonical import canonical_json_bytes
-from apps.shared.contracts import ApprovalStatus, ErrorCode, GuardrailError
+from apps.shared.contracts import (
+    MAX_ERROR_MSG_LEN,
+    AgentJobStatus,
+    AgentJobType,
+    ApprovalStatus,
+    ErrorCode,
+    GuardrailError,
+)
 from apps.shared.db.models import (
+    AgentJob,
     Approval,
     AuditChainHead,
     AuditEvent,
@@ -27,6 +35,7 @@ from apps.shared.db.models import (
     DailyBudgetUsage,
     IdempotencyLedger,
     Incident,
+    RevokedToken,
     RunbookChunk,
 )
 from apps.shared.embeddings import AsyncEmbedder, aembed_text
@@ -2056,3 +2065,599 @@ class RunbookRepo:
             reverse=True,
         )
         return combined[:top_k]
+
+
+class TokenRevocationRepo:
+    """Repository for fail-closed JWT token revocation (jti) persistence."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def revoke(
+        self,
+        jti: str,
+        tenant_id: str,
+        revoked_by: str,
+        expires_at: datetime,
+        *,
+        reason: str | None = None,
+        now: datetime | None = None,
+    ) -> RevokedToken:
+        """Revoke a token jti idempotently within the owning tenant."""
+        current = _utc_now(now)
+        exp_utc = _utc_now(expires_at)
+
+        existing = (
+            await self.session.execute(
+                sa.select(RevokedToken)
+                .where(RevokedToken.jti == jti)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            if existing.tenant_id != tenant_id:
+                raise GuardrailError(
+                    ErrorCode.FORBIDDEN,
+                    f"Token jti {jti!r} cannot be revoked across tenants",
+                    status_code=403,
+                )
+            return existing
+
+        record = RevokedToken(
+            jti=jti,
+            tenant_id=tenant_id,
+            revoked_by=revoked_by,
+            reason=reason,
+            expires_at=exp_utc,
+            revoked_at=current,
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(record)
+                await self.session.flush()
+            return record
+        except IntegrityError:
+            refetched = (
+                await self.session.execute(
+                    sa.select(RevokedToken)
+                    .where(RevokedToken.jti == jti)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if refetched is None:
+                raise
+            if refetched.tenant_id != tenant_id:
+                raise GuardrailError(
+                    ErrorCode.FORBIDDEN,
+                    f"Token jti {jti!r} cannot be revoked across tenants",
+                    status_code=403,
+                ) from None
+            return refetched
+
+    async def is_revoked(self, jti: str) -> bool:
+        """Return True if the given jti has been revoked."""
+        stmt = sa.select(RevokedToken.jti).where(RevokedToken.jti == jti)
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def list_revoked(self, tenant_id: str, *, limit: int = 100) -> list[RevokedToken]:
+        """List revoked tokens for a tenant ordered most recent first."""
+        stmt = (
+            sa.select(RevokedToken)
+            .where(RevokedToken.tenant_id == tenant_id)
+            .order_by(RevokedToken.revoked_at.desc())
+            .limit(limit)
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def purge_expired(self, now: datetime | None = None) -> int:
+        """Delete revoked token entries whose original token expiration has passed."""
+        current = _utc_now(now)
+        stmt = sa.delete(RevokedToken).where(RevokedToken.expires_at <= current)
+        res = await self.session.execute(stmt)
+        await self.session.flush()
+        if isinstance(res, CursorResult) and res.rowcount is not None:
+            return int(res.rowcount)
+        return 0
+
+
+class AgentJobRepo:
+    """Repository for durable agent triage/resume job queuing, leasing, and completion."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    def _is_postgres(self) -> bool:
+        bind = self.session.get_bind()
+        return bind.dialect.name == "postgresql"
+
+    async def get(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        populate_existing: bool = False,
+    ) -> AgentJob | None:
+        """Fetch an AgentJob scoped by tenant_id."""
+        stmt = sa.select(AgentJob).where(
+            AgentJob.id == job_id,
+            AgentJob.tenant_id == tenant_id,
+        )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_by_dedupe_key(
+        self,
+        tenant_id: str,
+        dedupe_key: str,
+    ) -> AgentJob | None:
+        """Fetch an AgentJob by (tenant_id, dedupe_key)."""
+        stmt = sa.select(AgentJob).where(
+            AgentJob.tenant_id == tenant_id,
+            AgentJob.dedupe_key == dedupe_key,
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_jobs(
+        self,
+        tenant_id: str,
+        *,
+        status: str | None = None,
+        incident_id: str | None = None,
+        limit: int = 50,
+    ) -> list[AgentJob]:
+        """List jobs for a tenant with optional status and incident filters."""
+        stmt = sa.select(AgentJob).where(AgentJob.tenant_id == tenant_id)
+        if status is not None:
+            stmt = stmt.where(AgentJob.status == status)
+        if incident_id is not None:
+            stmt = stmt.where(AgentJob.incident_id == incident_id)
+        stmt = stmt.order_by(AgentJob.created_at.desc()).limit(limit)
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def _enqueue_with_dedupe(
+        self,
+        *,
+        tenant_id: str,
+        incident_id: str,
+        job_type: str,
+        thread_id: str,
+        payload_json: dict[str, Any],
+        approval_id: str | None = None,
+        approval_decision: str | None = None,
+        dedupe_key: str | None = None,
+        max_attempts: int = 3,
+        now: datetime | None = None,
+    ) -> tuple[AgentJob, bool]:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        current = _utc_now(now)
+        if dedupe_key is not None:
+            existing = await self.get_by_dedupe_key(tenant_id, dedupe_key)
+            if existing is not None:
+                return existing, False
+
+        job = AgentJob(
+            id=_new_id("job"),
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            job_type=job_type,
+            status=AgentJobStatus.PENDING.value,
+            thread_id=thread_id,
+            approval_id=approval_id,
+            approval_decision=approval_decision,
+            dedupe_key=dedupe_key,
+            payload_json=payload_json,
+            result_json=None,
+            error_message=None,
+            claimed_by=None,
+            lease_expires_at=None,
+            attempts=0,
+            max_attempts=max_attempts,
+            available_at=current,
+            created_at=current,
+            updated_at=current,
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(job)
+                await self.session.flush()
+            return job, True
+        except IntegrityError:
+            if dedupe_key is not None:
+                existing = await self.get_by_dedupe_key(tenant_id, dedupe_key)
+                if existing is not None:
+                    return existing, False
+            raise
+
+    async def enqueue_triage_job(
+        self,
+        tenant_id: str,
+        incident_id: str,
+        thread_id: str,
+        payload_json: dict[str, Any],
+        *,
+        dedupe_key: str | None = None,
+        max_attempts: int = 3,
+        now: datetime | None = None,
+    ) -> tuple[AgentJob, bool]:
+        """Enqueue a triage job, returning (existing, False) on dedupe_key collision."""
+        return await self._enqueue_with_dedupe(
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            job_type=AgentJobType.TRIAGE.value,
+            thread_id=thread_id,
+            payload_json=payload_json,
+            dedupe_key=dedupe_key,
+            max_attempts=max_attempts,
+            now=now,
+        )
+
+    async def enqueue_resume_job(
+        self,
+        tenant_id: str,
+        incident_id: str,
+        thread_id: str,
+        approval_id: str,
+        approval_decision: str,
+        *,
+        payload_json: dict[str, Any] | None = None,
+        max_attempts: int = 3,
+        now: datetime | None = None,
+    ) -> tuple[AgentJob, bool]:
+        """Enqueue an HITL resume job deduplicated by approval_id."""
+        if approval_decision not in ("approved", "rejected"):
+            raise GuardrailError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid approval_decision {approval_decision!r}",
+                status_code=400,
+            )
+        return await self._enqueue_with_dedupe(
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            job_type=AgentJobType.RESUME.value,
+            thread_id=thread_id,
+            payload_json=payload_json if payload_json is not None else {},
+            approval_id=approval_id,
+            approval_decision=approval_decision,
+            dedupe_key=f"resume:{approval_id}",
+            max_attempts=max_attempts,
+            now=now,
+        )
+
+    async def find_awaiting_job_for_approval(
+        self,
+        tenant_id: str,
+        approval_id: str,
+        incident_id: str | None = None,
+    ) -> AgentJob | None:
+        """Locate an awaiting_approval job by approval_id or fallback incident_id."""
+        exact_stmt = (
+            sa.select(AgentJob)
+            .where(
+                AgentJob.tenant_id == tenant_id,
+                AgentJob.approval_id == approval_id,
+                AgentJob.status == AgentJobStatus.AWAITING_APPROVAL.value,
+            )
+            .order_by(AgentJob.updated_at.desc())
+            .limit(1)
+        )
+        exact = (await self.session.execute(exact_stmt)).scalar_one_or_none()
+        if exact is not None or incident_id is None:
+            return exact
+
+        fallback_stmt = (
+            sa.select(AgentJob)
+            .where(
+                AgentJob.tenant_id == tenant_id,
+                AgentJob.incident_id == incident_id,
+                AgentJob.status == AgentJobStatus.AWAITING_APPROVAL.value,
+                AgentJob.approval_id.is_(None),
+            )
+            .order_by(AgentJob.updated_at.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(fallback_stmt)).scalar_one_or_none()
+
+    async def claim_next_job(
+        self,
+        tenant_id: str,
+        worker_id: str,
+        *,
+        lease_seconds: int = 120,
+        now: datetime | None = None,
+    ) -> AgentJob | None:
+        """Reap exhausted expired leases and claim the next eligible job for worker_id."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        current = _utc_now(now)
+        lease_expires = current + timedelta(seconds=lease_seconds)
+
+        reap_stmt = (
+            sa.update(AgentJob)
+            .where(
+                AgentJob.tenant_id == tenant_id,
+                AgentJob.status == AgentJobStatus.RUNNING.value,
+                AgentJob.lease_expires_at.is_not(None),
+                AgentJob.lease_expires_at <= current,
+                AgentJob.attempts >= AgentJob.max_attempts,
+            )
+            .values(
+                status=AgentJobStatus.DEAD_LETTER.value,
+                claimed_by=None,
+                lease_expires_at=None,
+                error_message=sa.func.coalesce(
+                    AgentJob.error_message,
+                    "Lease expired after exhausting max_attempts",
+                ),
+                updated_at=current,
+            )
+        )
+        await self.session.execute(reap_stmt)
+
+        eligibility = sa.or_(
+            sa.and_(
+                AgentJob.status == AgentJobStatus.PENDING.value,
+                AgentJob.available_at <= current,
+            ),
+            sa.and_(
+                AgentJob.status == AgentJobStatus.RUNNING.value,
+                AgentJob.lease_expires_at.is_not(None),
+                AgentJob.lease_expires_at <= current,
+                AgentJob.attempts < AgentJob.max_attempts,
+            ),
+        )
+
+        if self._is_postgres():
+            select_stmt = (
+                sa.select(AgentJob.id)
+                .where(AgentJob.tenant_id == tenant_id, eligibility)
+                .order_by(AgentJob.available_at.asc(), AgentJob.created_at.asc())
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            job_id = (await self.session.execute(select_stmt)).scalar_one_or_none()
+            if job_id is None:
+                return None
+            upd_stmt = (
+                sa.update(AgentJob)
+                .where(AgentJob.id == job_id, AgentJob.tenant_id == tenant_id)
+                .values(
+                    status=AgentJobStatus.RUNNING.value,
+                    claimed_by=worker_id,
+                    lease_expires_at=lease_expires,
+                    attempts=AgentJob.attempts + 1,
+                    updated_at=current,
+                )
+            )
+            await self.session.execute(upd_stmt)
+            await self.session.flush()
+            return await self.get(job_id, tenant_id, populate_existing=True)
+
+        for _ in range(3):
+            select_stmt = (
+                sa.select(AgentJob.id)
+                .where(AgentJob.tenant_id == tenant_id, eligibility)
+                .order_by(AgentJob.available_at.asc(), AgentJob.created_at.asc())
+                .limit(1)
+            )
+            job_id = (await self.session.execute(select_stmt)).scalar_one_or_none()
+            if job_id is None:
+                return None
+            upd_stmt = (
+                sa.update(AgentJob)
+                .where(AgentJob.id == job_id, AgentJob.tenant_id == tenant_id, eligibility)
+                .values(
+                    status=AgentJobStatus.RUNNING.value,
+                    claimed_by=worker_id,
+                    lease_expires_at=lease_expires,
+                    attempts=AgentJob.attempts + 1,
+                    updated_at=current,
+                )
+            )
+            res = await self.session.execute(upd_stmt)
+            if isinstance(res, CursorResult) and res.rowcount == 1:
+                await self.session.flush()
+                return await self.get(job_id, tenant_id, populate_existing=True)
+        return None
+
+    async def _lease_checked_update(
+        self,
+        job_id: str,
+        tenant_id: str,
+        worker_id: str,
+        current: datetime,
+        values: dict[str, Any],
+        *,
+        extra_where: tuple[Any, ...] = (),
+    ) -> AgentJob:
+        stmt = (
+            sa.update(AgentJob)
+            .where(
+                AgentJob.id == job_id,
+                AgentJob.tenant_id == tenant_id,
+                AgentJob.status == AgentJobStatus.RUNNING.value,
+                AgentJob.claimed_by == worker_id,
+                AgentJob.lease_expires_at.is_not(None),
+                AgentJob.lease_expires_at > current,
+                *extra_where,
+            )
+            .values(**values, updated_at=current)
+        )
+        res = await self.session.execute(stmt)
+        if isinstance(res, CursorResult) and res.rowcount == 1:
+            await self.session.flush()
+            refreshed = await self.get(job_id, tenant_id, populate_existing=True)
+            if refreshed is None:
+                raise GuardrailError(
+                    ErrorCode.NOT_FOUND,
+                    f"Job {job_id} vanished after update",
+                    status_code=500,
+                )
+            return refreshed
+
+        existing = await self.get(job_id, tenant_id, populate_existing=True)
+        if existing is None:
+            raise GuardrailError(
+                ErrorCode.NOT_FOUND,
+                f"Job {job_id} not found for tenant {tenant_id}",
+                status_code=404,
+            )
+        raise GuardrailError(
+            ErrorCode.CONFLICT,
+            f"Worker {worker_id} lost lease for job {job_id} (status={existing.status})",
+            status_code=409,
+        )
+
+    async def heartbeat(
+        self,
+        job_id: str,
+        tenant_id: str,
+        worker_id: str,
+        *,
+        lease_seconds: int = 120,
+        now: datetime | None = None,
+    ) -> AgentJob:
+        """Extend the active lease for a running job held by worker_id."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        current = _utc_now(now)
+        return await self._lease_checked_update(
+            job_id,
+            tenant_id,
+            worker_id,
+            current,
+            {"lease_expires_at": current + timedelta(seconds=lease_seconds)},
+        )
+
+    async def mark_awaiting_approval(
+        self,
+        job_id: str,
+        tenant_id: str,
+        worker_id: str,
+        *,
+        thread_id: str,
+        pending_approval_id: str,
+        result_json: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> AgentJob:
+        """Transition a running job to awaiting_approval linked to pending_approval_id."""
+        current = _utc_now(now)
+        values: dict[str, Any] = {
+            "status": AgentJobStatus.AWAITING_APPROVAL.value,
+            "thread_id": thread_id,
+            "approval_id": pending_approval_id,
+            "claimed_by": None,
+            "lease_expires_at": None,
+        }
+        if result_json is not None:
+            values["result_json"] = result_json
+        return await self._lease_checked_update(
+            job_id,
+            tenant_id,
+            worker_id,
+            current,
+            values,
+        )
+
+    async def complete(
+        self,
+        job_id: str,
+        tenant_id: str,
+        worker_id: str,
+        *,
+        result_json: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> AgentJob:
+        """Mark a running job completed and clear its worker lease."""
+        current = _utc_now(now)
+        values: dict[str, Any] = {
+            "status": AgentJobStatus.COMPLETED.value,
+            "error_message": None,
+            "claimed_by": None,
+            "lease_expires_at": None,
+        }
+        if result_json is not None:
+            values["result_json"] = result_json
+        return await self._lease_checked_update(
+            job_id,
+            tenant_id,
+            worker_id,
+            current,
+            values,
+        )
+
+    async def fail(
+        self,
+        job_id: str,
+        tenant_id: str,
+        worker_id: str,
+        *,
+        error_message: str,
+        base_backoff_seconds: int = 5,
+        now: datetime | None = None,
+    ) -> AgentJob:
+        """Record a job execution failure, retrying with backoff or dead-lettering."""
+        current = _utc_now(now)
+        existing = await self.get(job_id, tenant_id, populate_existing=True)
+        if existing is None:
+            raise GuardrailError(
+                ErrorCode.NOT_FOUND,
+                f"Job {job_id} not found for tenant {tenant_id}",
+                status_code=404,
+            )
+        redacted_err, _ = redact_value(error_message)
+        safe_err = str(redacted_err)[:MAX_ERROR_MSG_LEN]
+        exhausted = existing.attempts >= existing.max_attempts
+        next_status = (
+            AgentJobStatus.DEAD_LETTER.value if exhausted else AgentJobStatus.PENDING.value
+        )
+        backoff = min(300, base_backoff_seconds * (2 ** max(0, existing.attempts - 1)))
+        next_available = current if exhausted else current + timedelta(seconds=backoff)
+
+        return await self._lease_checked_update(
+            job_id,
+            tenant_id,
+            worker_id,
+            current,
+            {
+                "status": next_status,
+                "claimed_by": None,
+                "lease_expires_at": None,
+                "error_message": safe_err,
+                "available_at": next_available,
+            },
+            extra_where=(AgentJob.attempts == existing.attempts,),
+        )
+
+    async def mark_superseded_by_resume(
+        self,
+        job_id: str,
+        tenant_id: str,
+        resume_job_id: str,
+        approval_decision: str,
+        now: datetime | None = None,
+    ) -> None:
+        """Mark an awaiting_approval job as completed once superseded by a resume job."""
+        current = _utc_now(now)
+        existing = await self.get(job_id, tenant_id, populate_existing=True)
+        if existing is None:
+            return
+        merged_result = dict(existing.result_json) if isinstance(existing.result_json, dict) else {}
+        merged_result["superseded_by_resume_job_id"] = resume_job_id
+        stmt = (
+            sa.update(AgentJob)
+            .where(
+                AgentJob.id == job_id,
+                AgentJob.tenant_id == tenant_id,
+                AgentJob.status == AgentJobStatus.AWAITING_APPROVAL.value,
+            )
+            .values(
+                status=AgentJobStatus.COMPLETED.value,
+                approval_decision=approval_decision,
+                result_json=merged_result,
+                updated_at=current,
+            )
+        )
+        await self.session.execute(stmt)
+        await self.session.flush()

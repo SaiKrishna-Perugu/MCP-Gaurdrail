@@ -20,19 +20,27 @@
 
   <main class="container">
     <section class="panel auth-bar" aria-label="Session Authentication">
-      <div class="auth-controls">
-        <label for="jwt-input" class="auth-label">Session Bearer JWT</label>
-        <input
-          id="jwt-input"
-          class="input mono"
-          type="password"
-          autocomplete="off"
-          placeholder="Paste scoped Bearer JWT (kept in memory only)"
-        >
-        <button id="set-token-btn" class="btn btn-primary" type="button">Set Token</button>
-        <button id="clear-token-btn" class="btn btn-secondary" type="button">Clear</button>
+      <div class="auth-sso-row">
+        <a id="oidc-login-link" class="btn btn-primary hidden" href="/v1/auth/oidc/login">Sign in with SSO (OIDC)</a>
+        <span id="session-identity" class="pill pill-ok mono hidden"></span>
+        <button id="logout-btn" class="btn btn-secondary hidden" type="button">Sign out &amp; Revoke</button>
         <span id="auth-status-pill" class="pill pill-muted">Unauthenticated</span>
       </div>
+      <details id="manual-token-details" class="auth-details" open>
+        <summary class="auth-summary">Manual Bearer JWT (dev / API)</summary>
+        <div class="auth-controls">
+          <label for="jwt-input" class="auth-label">Session Bearer JWT</label>
+          <input
+            id="jwt-input"
+            class="input mono"
+            type="password"
+            autocomplete="off"
+            placeholder="Paste scoped Bearer JWT (kept in memory only)"
+          >
+          <button id="set-token-btn" class="btn btn-primary" type="button">Set Token</button>
+          <button id="clear-token-btn" class="btn btn-secondary" type="button">Clear</button>
+        </div>
+      </details>
     </section>
 
     <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>

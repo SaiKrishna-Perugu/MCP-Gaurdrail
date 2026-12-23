@@ -49,6 +49,8 @@ resource "google_service_account" "agent_worker" {
 locals {
   gateway_secrets = {
     jwt_secret             = google_secret_manager_secret.jwt_secret.secret_id
+    agent_client_id        = google_secret_manager_secret.agent_client_id.secret_id
+    agent_client_secret    = google_secret_manager_secret.agent_client_secret.secret_id
     metrics_auth_token     = google_secret_manager_secret.metrics_auth_token.secret_id
     gateway_database_url   = google_secret_manager_secret.gateway_database_url.secret_id
     logs_service_token     = google_secret_manager_secret.logs_service_token.secret_id
@@ -75,7 +77,8 @@ locals {
   }
 
   agent_worker_secrets = {
-    agent_jwt_token         = google_secret_manager_secret.agent_jwt_token.secret_id
+    agent_client_id         = google_secret_manager_secret.agent_client_id.secret_id
+    agent_client_secret     = google_secret_manager_secret.agent_client_secret.secret_id
     checkpoint_database_url = google_secret_manager_secret.checkpoint_database_url.secret_id
     anthropic_api_key       = google_secret_manager_secret.anthropic_api_key.secret_id
     gemini_api_key          = google_secret_manager_secret.gemini_api_key.secret_id

@@ -104,8 +104,39 @@ class GatewaySettings(BaseSettings):
     JWT_ISSUER: str = "mcp-guardrail"
     JWT_AUDIENCE: str = "mcp-guardrail-gateway"
     METRICS_AUTH_TOKEN: str | None = None
+    MAX_TOKEN_TTL_SECONDS: int = Field(default=3600, ge=60)
+    JWT_PRIVATE_KEY: str | None = None
+
+    # --- OIDC / Workload Authentication ---
+    OIDC_ISSUER_URL: str | None = None
+    OIDC_CLIENT_ID: str | None = None
+    OIDC_CLIENT_SECRET: str | None = None
+    OIDC_REDIRECT_URI: str | None = None
+    OIDC_SCOPES: str = "openid email profile"
+    OIDC_ROLES_CLAIM: str = "roles"
+    OIDC_TENANT_CLAIM: str = "tenant_id"
+    OIDC_DEFAULT_TENANT_ID: str | None = None
+    OIDC_ROLE_MAPPING_JSON: str | None = None
+    OIDC_SESSION_TTL_SECONDS: int = 3600
+    OIDC_SESSION_COOKIE_NAME: str = "mcp_guardrail_session"
+    OIDC_STATE_COOKIE_NAME: str = "mcp_guardrail_oidc_state"
+    OIDC_COOKIE_SECURE: bool | None = None
+    AGENT_WORKLOAD_CLIENTS_JSON: str | None = None
+    AGENT_CLIENT_ID: str | None = None
+    AGENT_CLIENT_SECRET: str | None = None
+    AGENT_TOKEN_URL: str | None = None
+    AGENT_TOKEN_TTL_SECONDS: int = 900
+
+    # --- Alert Intake & Durable Job Queue ---
+    ALERT_WEBHOOK_SECRET: str | None = None
+    JOB_DEFAULT_LEASE_SECONDS: int = Field(default=120, ge=10, le=600)
+    JOB_DEFAULT_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
+    JOB_RETRY_BASE_BACKOFF_SECONDS: int = Field(default=5, ge=1, le=300)
 
     POLICY_PATH: str = "policies/rbac.yaml"
+    POLICY_ALLOWED_REPOS: str | None = None
+    POLICY_READ_ONLY_MODE: bool = False
+    ALLOW_MOCK_BACKENDS: bool = False
 
     MCP_LOGS_URL: str = "http://localhost:8101/mcp"
     MCP_GITHUB_URL: str = "http://localhost:8102/mcp"
@@ -118,7 +149,7 @@ class GatewaySettings(BaseSettings):
     LLM_PRIMARY_PROVIDER: str = "anthropic"
     LLM_FALLBACK_PROVIDER: str = "gemini"
     ANTHROPIC_API_KEY: str | None = None
-    ANTHROPIC_MODEL: str = "claude-3-5-sonnet-latest"
+    ANTHROPIC_MODEL: str = "claude-sonnet-5-6"
     GEMINI_API_KEY: str | None = None
     GEMINI_MODEL: str = "gemini-2.5-flash"
     GEMINI_USE_VERTEXAI: bool = Field(

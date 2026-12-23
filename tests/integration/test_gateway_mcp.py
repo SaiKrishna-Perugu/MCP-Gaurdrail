@@ -12,6 +12,7 @@ from apps.gateway.downstream.client import DownstreamClientManager, GcpIdTokenCa
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.mcp_servers.auth_middleware import SERVICE_TOKEN_HEADER
 from apps.mcp_servers.logs_server import create_app as create_logs_app
+from apps.shared.config import get_settings
 from tests.conftest import GatewayTestEnv
 
 
@@ -345,72 +346,81 @@ async def test_gcp_id_token_cache_fetches_caches_and_refreshes() -> None:
 async def test_downstream_client_manager_attaches_gcp_id_token_for_origin_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    get_settings.cache_clear()
     cloud_run_host = "logs-server-123456.us-central1.run.app"
     monkeypatch.setenv("MCP_ALLOWED_HOSTS", f"{cloud_run_host},{cloud_run_host}:*")
-    inner_app = create_logs_app(service_token="svc-secret-logs")
-    seen_headers: list[dict[str, str]] = []
+    try:
+        inner_app = create_logs_app(service_token="svc-secret-logs")
+        seen_headers: list[dict[str, str]] = []
 
-    async def _recording_asgi(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
-            raw_headers = {
-                k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])
-            }
-            seen_headers.append(raw_headers)
-        await inner_app(scope, receive, send)
+        async def _recording_asgi(scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] == "http":
+                raw_headers = {
+                    k.decode("latin1").lower(): v.decode("latin1")
+                    for k, v in scope.get("headers", [])
+                }
+                seen_headers.append(raw_headers)
+            await inner_app(scope, receive, send)
 
-    provider_audiences: list[str] = []
+        provider_audiences: list[str] = []
 
-    async def _fake_provider(audience: str) -> str:
-        provider_audiences.append(audience)
-        return f"oidc-for-{audience}"
+        async def _fake_provider(audience: str) -> str:
+            provider_audiences.append(audience)
+            return f"oidc-for-{audience}"
 
-    manager_enabled = DownstreamClientManager(
-        [
-            DownstreamServerConfig(
-                name="logs",
-                url=f"https://{cloud_run_host}/mcp",
-                service_token="svc-secret-logs",
-                use_gcp_id_token=True,
-                asgi_app=_recording_asgi,
-            )
-        ],
-        id_token_provider=_fake_provider,
-    )
-
-    async with inner_app.router.lifespan_context(inner_app):
-        tools = await manager_enabled.discover_tools()
-        assert "logs__list_services" in tools
-        result = await manager_enabled.call_tool("logs__list_services", {})
-        assert "services" in result
-
-        assert provider_audiences == [
-            f"https://{cloud_run_host}",
-            f"https://{cloud_run_host}",
-        ]
-        assert seen_headers
-        for hdrs in seen_headers:
-            assert hdrs[SERVICE_TOKEN_HEADER.lower()] == "svc-secret-logs"
-            assert hdrs["x-serverless-authorization"] == f"Bearer oidc-for-https://{cloud_run_host}"
-
-        # Verify use_gcp_id_token=False skips metadata/provider completely
-        provider_audiences.clear()
-        seen_headers.clear()
-        manager_disabled = DownstreamClientManager(
+        manager_enabled = DownstreamClientManager(
             [
                 DownstreamServerConfig(
                     name="logs",
                     url=f"https://{cloud_run_host}/mcp",
                     service_token="svc-secret-logs",
-                    use_gcp_id_token=False,
+                    use_gcp_id_token=True,
                     asgi_app=_recording_asgi,
                 )
             ],
             id_token_provider=_fake_provider,
         )
-        await manager_disabled.discover_tools()
 
-    assert provider_audiences == []
-    assert seen_headers
-    for hdrs in seen_headers:
-        assert hdrs[SERVICE_TOKEN_HEADER.lower()] == "svc-secret-logs"
-        assert "x-serverless-authorization" not in hdrs
+        async with inner_app.router.lifespan_context(inner_app):
+            tools = await manager_enabled.discover_tools()
+            assert "logs__list_services" in tools
+            result = await manager_enabled.call_tool("logs__list_services", {})
+            assert "services" in result
+
+            assert provider_audiences == [
+                f"https://{cloud_run_host}",
+                f"https://{cloud_run_host}",
+            ]
+            assert seen_headers
+            for hdrs in seen_headers:
+                assert hdrs[SERVICE_TOKEN_HEADER.lower()] == "svc-secret-logs"
+                assert (
+                    hdrs["x-serverless-authorization"]
+                    == f"Bearer oidc-for-https://{cloud_run_host}"
+                )
+
+            # Verify use_gcp_id_token=False skips metadata/provider completely
+            provider_audiences.clear()
+            seen_headers.clear()
+            manager_disabled = DownstreamClientManager(
+                [
+                    DownstreamServerConfig(
+                        name="logs",
+                        url=f"https://{cloud_run_host}/mcp",
+                        service_token="svc-secret-logs",
+                        use_gcp_id_token=False,
+                        asgi_app=_recording_asgi,
+                    )
+                ],
+                id_token_provider=_fake_provider,
+            )
+            await manager_disabled.discover_tools()
+
+        assert provider_audiences == []
+        assert seen_headers
+        for hdrs in seen_headers:
+            assert hdrs[SERVICE_TOKEN_HEADER.lower()] == "svc-secret-logs"
+            assert "x-serverless-authorization" not in hdrs
+    finally:
+        get_settings.cache_clear()

@@ -231,3 +231,74 @@ class DailyBudgetUsage(Base):
     updated_at: Mapped[datetime] = mapped_column(
         UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
     )
+
+
+class AgentJob(Base):
+    """Durable incident triage and HITL resume job queue record."""
+
+    __tablename__ = "agent_jobs"
+    __table_args__ = (
+        sa.CheckConstraint("job_type IN ('triage', 'resume')", name="ck_agent_jobs_type"),
+        sa.CheckConstraint(
+            "status IN ('pending', 'running', 'awaiting_approval', "
+            "'completed', 'failed', 'dead_letter')",
+            name="ck_agent_jobs_status",
+        ),
+        sa.CheckConstraint(
+            "approval_decision IS NULL OR approval_decision IN ('approved', 'rejected')",
+            name="ck_agent_jobs_approval_decision",
+        ),
+        sa.CheckConstraint("attempts >= 0", name="ck_agent_jobs_attempts"),
+        sa.CheckConstraint("max_attempts >= 1", name="ck_agent_jobs_max_attempts"),
+        sa.Index(
+            "uq_agent_jobs_tenant_dedupe",
+            "tenant_id",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=sa.text("dedupe_key IS NOT NULL"),
+            sqlite_where=sa.text("dedupe_key IS NOT NULL"),
+        ),
+        sa.Index("ix_agent_jobs_claim", "status", "available_at", "created_at"),
+        sa.Index("ix_agent_jobs_status_lease", "status", "lease_expires_at"),
+        sa.Index("ix_agent_jobs_tenant_status", "tenant_id", "status"),
+        sa.Index("ix_agent_jobs_approval_status", "tenant_id", "approval_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    incident_id: Mapped[str] = mapped_column(
+        sa.String(64), sa.ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    job_type: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="pending")
+    thread_id: Mapped[str] = mapped_column(sa.String(128), nullable=False, index=True)
+    approval_id: Mapped[str | None] = mapped_column(
+        sa.String(64), sa.ForeignKey("approvals.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    approval_decision: Mapped[str | None] = mapped_column(sa.String(16), nullable=True)
+    dedupe_key: Mapped[str | None] = mapped_column(sa.String(128), nullable=True)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False)
+    result_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
+    claimed_by: Mapped[str | None] = mapped_column(sa.String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    attempts: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=3)
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class RevokedToken(Base):
+    """Revoked JWT token identifier (jti) for fail-closed access revocation."""
+
+    __tablename__ = "revoked_tokens"
+
+    jti: Mapped[str] = mapped_column(sa.String(128), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    revoked_by: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    reason: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, index=True)
+    revoked_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)

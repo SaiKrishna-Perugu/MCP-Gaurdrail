@@ -32,6 +32,13 @@ logger = get_logger(__name__)
 
 _FINALIZE_TOOL_NAME = "finalize_triage"
 
+MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float]] = {
+    "claude-sonnet-5-6": (2.00, 10.00),
+    "claude-3-5-sonnet-latest": (3.00, 15.00),
+    "gemini-2.5-flash": (0.15, 0.60),
+    "gemini-3.8-flash": (0.15, 0.60),
+}
+
 _QUALIFIED_TOOL_MAP: dict[str, str] = {
     "merge_pr": "github__merge_pr",
     "github__merge_pr": "github__merge_pr",
@@ -175,12 +182,22 @@ def _finalize_tool_schema() -> dict[str, Any]:
     }
 
 
-def _estimate_cost_microusd(provider: str, prompt_tokens: int, completion_tokens: int) -> int:
-    if provider == "anthropic":
-        return int(round(prompt_tokens * 3.0 + completion_tokens * 15.0))
-    if provider == "gemini":
-        return int(round(prompt_tokens * 0.15 + completion_tokens * 0.60))
-    return 0
+def _estimate_cost_microusd(
+    provider: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    model: str | None = None,
+) -> int:
+    pricing = MODEL_PRICING_PER_MILLION.get(model) if model is not None else None
+    if pricing is None:
+        if provider == "anthropic":
+            pricing = (2.00, 10.00)
+        elif provider == "gemini":
+            pricing = (0.15, 0.60)
+        else:
+            return 0
+    in_rate, out_rate = pricing
+    return int(round(prompt_tokens * in_rate + completion_tokens * out_rate))
 
 
 def _build_system_prompt(state: TriageState) -> str:
@@ -252,7 +269,7 @@ class AnthropicClaudeAdapter:
     def __init__(
         self,
         api_key: str,
-        model: str = "claude-3-5-sonnet-latest",
+        model: str = "claude-sonnet-5-6",
         *,
         max_tokens: int = 2048,
         client: anthropic.AsyncAnthropic | None = None,
@@ -293,7 +310,10 @@ class AnthropicClaudeAdapter:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cost_microusd=_estimate_cost_microusd(
-                self.provider_name, prompt_tokens, completion_tokens
+                self.provider_name,
+                prompt_tokens,
+                completion_tokens,
+                model=self.model_name,
             ),
         )
 
@@ -529,7 +549,10 @@ class GoogleGeminiAdapter:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             cost_microusd=_estimate_cost_microusd(
-                self.provider_name, prompt_tokens, completion_tokens
+                self.provider_name,
+                prompt_tokens,
+                completion_tokens,
+                model=self.model_name,
             ),
         )
 

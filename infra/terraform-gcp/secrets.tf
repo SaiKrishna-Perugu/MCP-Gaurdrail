@@ -14,9 +14,21 @@ resource "google_secret_manager_secret" "jwt_secret" {
   depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
 }
 
-resource "google_secret_manager_secret" "agent_jwt_token" {
+resource "google_secret_manager_secret" "agent_client_id" {
   project   = var.project_id
-  secret_id = "${local.name_prefix}-agent-jwt-token"
+  secret_id = "${local.name_prefix}-agent-client-id"
+  labels    = local.common_labels
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
+resource "google_secret_manager_secret" "agent_client_secret" {
+  project   = var.project_id
+  secret_id = "${local.name_prefix}-agent-client-secret"
   labels    = local.common_labels
 
   replication {

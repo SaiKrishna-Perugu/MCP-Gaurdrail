@@ -30,6 +30,20 @@ resource "aws_secretsmanager_secret" "agent_jwt_token" {
   recovery_window_in_days = 7
 }
 
+resource "aws_secretsmanager_secret" "agent_client_id" {
+  name                    = "${local.name_prefix}/agent-client-id"
+  description             = "OAuth 2.0 client_id for agent_worker client_credentials token exchange"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "agent_client_secret" {
+  name                    = "${local.name_prefix}/agent-client-secret"
+  description             = "OAuth 2.0 client_secret shared strictly between Gateway and agent_worker"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
 resource "aws_secretsmanager_secret" "metrics_auth_token" {
   name                    = "${local.name_prefix}/metrics-auth-token"
   description             = "Bearer token authorizing Prometheus scraping of Gateway /metrics"

@@ -519,7 +519,7 @@ cp .env.example .env
 | Mode | Required Env Vars | Notes |
 | :--- | :--- | :--- |
 | **1. Deterministic Simulator (Zero API Keys)** | `LLM_PRIMARY_PROVIDER=simulator` `LLM_FALLBACK_PROVIDER=none` | Uses `ScriptedAdversarialSimulatorAdapter`; ideal for offline demos, CI, and deterministic security testing. |
-| **2. Anthropic Claude** | `LLM_PRIMARY_PROVIDER=anthropic` `ANTHROPIC_API_KEY=<key>` `ANTHROPIC_MODEL=claude-3-5-sonnet-latest` | Calls Anthropic Messages API with MCP schemas + `finalize_triage`. |
+| **2. Anthropic Claude** | `LLM_PRIMARY_PROVIDER=anthropic` `ANTHROPIC_API_KEY=<key>` `ANTHROPIC_MODEL=claude-sonnet-5-6` | Calls Anthropic Messages API with MCP schemas + `finalize_triage`. |
 | **3. Gemini (Google AI Studio)** | `LLM_PRIMARY_PROVIDER=gemini` `GEMINI_API_KEY=<key>` `GEMINI_MODEL=gemini-2.5-flash` `GEMINI_USE_VERTEXAI=false` | Automatically falls back to Vertex AI Express if `API_KEY_SERVICE_BLOCKED` is encountered. |
 | **4. Gemini (Vertex AI Express)** | `LLM_PRIMARY_PROVIDER=gemini` `GEMINI_API_KEY=<key>` `GEMINI_USE_VERTEXAI=true` `GEMINI_MODEL=gemini-2.5-flash` | Uses Vertex AI API-key mode; retries transient `429`/`500`/`502`/`503`/`504` (up to `5` retries with jittered exponential backoff) and falls back to `gemini-3.8-flash` on `NOT_FOUND`. |
 | **5. Gemini (Vertex AI ADC)** | `LLM_PRIMARY_PROVIDER=gemini` `GEMINI_USE_VERTEXAI=true` `GEMINI_USE_ADC=true` `VERTEX_PROJECT=<gcp-project>` `VERTEX_LOCATION=us-central1` | Supports `AliasChoices`: `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`. Auto-switches regional `NOT_FOUND` to `location="global"` and then `gemini-3.8-flash`. |
@@ -839,6 +839,9 @@ docker compose down -v
 | `OTEL_SERVICE_NAME` | `mcp-guardrail` | OpenTelemetry resource `service.name`. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `None` (`http://jaeger:4318/v1/traces` in Compose) | Optional OTLP/HTTP traces endpoint (normalized to `/v1/traces`). Injected strictly on `gateway` and `agent-worker`; never set on south servers. |
 | `POLICY_PATH` | `policies/rbac.yaml` | Path to RBAC/ABAC YAML policy file. |
+| `POLICY_ALLOWED_REPOS` | `None` | Optional comma-separated `owner/repo` allowlist overriding `github__*` `repo` ABAC constraints at startup (fail-closed on invalid entries; see `policies/rbac.pilot.example.yaml`). |
+| `POLICY_READ_ONLY_MODE` | `false` | When `true`, hides all write/mutating MCP tools from `tools/list` and denies write calls (`rule_id="read-only-pilot-mode"`) even with an approved `approval_id`. |
+| `ALERT_WEBHOOK_SECRET` | `None` | Optional HMAC-SHA256 secret verifying `X-Alert-Signature: sha256=<hex>` on `POST /v1/alerts` (Gateway only). |
 | `GATEWAY_HOST` / `PORT` | `127.0.0.1` / `8000` | Uvicorn bind host/port when invoking `apps/gateway/app.py` directly. |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./mcp_guardrail.db` | Async SQLAlchemy DSN for Gateway, Alembic, and `runbooks-server` (`postgresql+asyncpg://...` in Compose/prod). |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `mcp_guardrail` / dev placeholder / `mcp_guardrail` | Docker Compose south PostgreSQL credentials. |
@@ -854,7 +857,12 @@ docker compose down -v
 | `JWT_SECRET` | `None` (required) | HS256/384/512 signing/verification secret (`>= 32` bytes). |
 | `JWT_ALGORITHM` | `HS256` | Allowed JWT algorithm (`HS256`, `HS384`, `HS512`; `none` rejected). |
 | `JWT_ISSUER` / `JWT_AUDIENCE` | `mcp-guardrail` / `mcp-guardrail-gateway` | Required `iss` and `aud` JWT claims. |
-| `AGENT_JWT_TOKEN` | `None` | Pre-minted scoped JWT for `agent-worker` (if unset locally, CLI mints one using `JWT_SECRET`). |
+| `MAX_TOKEN_TTL_SECONDS` | `3600` | Maximum permitted JWT lifetime (`exp - iat`); rejects longer-lived tokens (`>= 60`). |
+| `AGENT_JWT_TOKEN` | `None` | Legacy static scoped JWT for `agent-worker` (prefer `AGENT_CLIENT_ID` / `AGENT_CLIENT_SECRET`). |
+| `AGENT_CLIENT_ID` / `AGENT_CLIENT_SECRET` | `None` | OAuth 2.0 `client_credentials` workload identity for `agent-worker` to exchange short-lived tokens at `POST /v1/auth/token` (never share with south servers). |
+| `AGENT_TOKEN_URL` / `AGENT_WORKLOAD_CLIENTS_JSON` | `None` | Optional token exchange URL (`<GATEWAY_URL>/v1/auth/token`) and multi-client JSON map on Gateway. |
+| `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI` | `None` | OIDC Authorization Code + PKCE S256 SSO configuration for `/ui` and `/v1/auth/oidc/*` (Gateway only). |
+| `OIDC_SCOPES`, `OIDC_ROLES_CLAIM`, `OIDC_TENANT_CLAIM`, `OIDC_DEFAULT_TENANT_ID`, `OIDC_ROLE_MAPPING_JSON` | `openid email profile` / `roles` / `tenant_id` / `None` / `None` | Optional OIDC claim mapping and default tenant fallback (Gateway only). |
 | `MCP_LOGS_SERVICE_TOKEN` (`LOGS_SERVICE_TOKEN`) | `None` (ephemeral in dev) | Shared secret between `gateway` and `logs-server` (`X-Gateway-Service-Token`). |
 | `MCP_GITHUB_SERVICE_TOKEN` (`GITHUB_SERVICE_TOKEN`) | `None` (ephemeral in dev) | Shared secret between `gateway` and `github-server`. |
 | `MCP_RUNBOOKS_SERVICE_TOKEN` (`RUNBOOKS_SERVICE_TOKEN`) | `None` (ephemeral in dev) | Shared secret between `gateway` and `runbooks-server`. |
@@ -875,7 +883,7 @@ docker compose down -v
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `LLM_PRIMARY_PROVIDER` / `LLM_FALLBACK_PROVIDER` | `anthropic` / `gemini` | `anthropic`, `gemini`, `simulator` (or `none` for fallback). |
-| `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | `None` / `claude-3-5-sonnet-latest` | Anthropic Messages API credentials and model. |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | `None` / `claude-sonnet-5-6` | Anthropic Messages API credentials and model. |
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | `None` / `gemini-2.5-flash` | Google GenAI / Vertex AI Express API key and model. |
 | `GEMINI_USE_VERTEXAI` (`GOOGLE_GENAI_USE_VERTEXAI`) | `false` | Enables Vertex AI backend in `GoogleGeminiAdapter`. |
 | `GEMINI_USE_ADC` | `false` | Uses Google Application Default Credentials (`VERTEX_PROJECT` required). |
@@ -887,6 +895,7 @@ docker compose down -v
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `MCP_SERVER_HOST` | `127.0.0.1` (`0.0.0.0` in Compose) | Bind host for south MCP servers (`PORT` defaults: `8001`, `8002`, `8003`). |
+| `ALLOW_MOCK_BACKENDS` | `false` (`true` in Compose) | Must be `true` to run `GITHUB_BACKEND=mock` or `LOGS_BACKEND=mock` when `ENVIRONMENT=production` (injected strictly on `logs-server` and `github-server`). |
 | `GITHUB_BACKEND` | `mock` | `mock` or `live`. |
 | `GITHUB_TOKEN`, `GITHUB_API_BASE_URL` | `None` / `https://api.github.com` | GitHub PAT/App token and REST v3 / GHES base URL (`github-server` only). |
 | `GITHUB_TIMEOUT_SECONDS`, `GITHUB_MAX_DIFF_BYTES`, `GITHUB_MAX_RESPONSE_BYTES` | `15.0` / `131072` / `1048576` | Timeout, diff truncation ceiling, and JSON response byte ceiling. |

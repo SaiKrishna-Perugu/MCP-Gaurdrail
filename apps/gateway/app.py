@@ -29,6 +29,7 @@ from apps.gateway.downstream.client import DownstreamClientManager
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.mcp_proxy import create_mcp_server
 from apps.gateway.metrics import GatewayMetrics
+from apps.gateway.oidc import OIDCClient
 from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import AsyncRateLimiter, build_rate_limiter
 from apps.gateway.routes_control import build_control_router
@@ -48,6 +49,7 @@ from apps.shared.db.engine import (
     create_session_factory,
     init_db_schema,
 )
+from apps.shared.db.repositories import TokenRevocationRepo
 from apps.shared.telemetry import (
     configure_tracing,
     correlation_id_var,
@@ -300,6 +302,7 @@ def _build_authenticator(cfg: GatewaySettings) -> JWTAuthenticator:
             algorithm=cfg.JWT_ALGORITHM,
             issuer=cfg.JWT_ISSUER,
             audience=cfg.JWT_AUDIENCE,
+            max_token_ttl_seconds=cfg.MAX_TOKEN_TTL_SECONDS,
         )
     return JWTAuthenticator(
         public_key=cfg.JWT_PUBLIC_KEY,
@@ -308,6 +311,7 @@ def _build_authenticator(cfg: GatewaySettings) -> JWTAuthenticator:
         algorithm=cfg.JWT_ALGORITHM,
         issuer=cfg.JWT_ISSUER,
         audience=cfg.JWT_AUDIENCE,
+        max_token_ttl_seconds=cfg.MAX_TOKEN_TTL_SECONDS,
     )
 
 
@@ -328,7 +332,16 @@ def create_gateway_app(
     metrics_auth_token = validate_metrics_token(cfg.METRICS_AUTH_TOKEN)
 
     active_authenticator = authenticator if authenticator is not None else _build_authenticator(cfg)
-    active_policy = policy if policy is not None else PolicyEngine.from_yaml_file(cfg.POLICY_PATH)
+    resolved_allowed_repos = cfg.POLICY_ALLOWED_REPOS if cfg.POLICY_ALLOWED_REPOS != "" else None
+    active_policy = (
+        policy
+        if policy is not None
+        else PolicyEngine.from_yaml_file(
+            cfg.POLICY_PATH,
+            allowed_repos=resolved_allowed_repos,
+            read_only_mode=cfg.POLICY_READ_ONLY_MODE,
+        )
+    )
     active_metrics = metrics if metrics is not None else GatewayMetrics()
     owned_rate_limiter = rate_limiter is None
     active_rate_limiter: AsyncRateLimiter = (
@@ -352,6 +365,16 @@ def create_gateway_app(
         active_session_factory = create_session_factory(owned_engine)
     else:
         active_session_factory = session_factory
+
+    if authenticator is None or not active_authenticator.has_revocation_checker:
+
+        async def _check_revoked(jti: str) -> bool:
+            async with active_session_factory() as session:
+                return await TokenRevocationRepo(session).is_revoked(jti)
+
+        active_authenticator.set_revocation_checker(_check_revoked)
+
+    oidc_client = OIDCClient.from_settings(cfg)
 
     configs = (
         downstream_configs if downstream_configs is not None else _default_downstream_configs(cfg)
@@ -414,6 +437,7 @@ def create_gateway_app(
     app.state.metrics = active_metrics
     app.state.authenticator = active_authenticator
     app.state.rate_limiter = active_rate_limiter
+    app.state.oidc_client = oidc_client
 
     @app.exception_handler(GuardrailError)
     async def guardrail_error_handler(_request: Request, exc: GuardrailError) -> JSONResponse:
@@ -446,7 +470,15 @@ def create_gateway_app(
         authenticator=active_authenticator,
         policy=active_policy,
         metrics=active_metrics,
+        settings=cfg,
+        oidc_client=oidc_client,
+        rate_limiter=active_rate_limiter,
         metrics_auth_token=metrics_auth_token,
+        alert_webhook_secret=cfg.ALERT_WEBHOOK_SECRET,
+        max_request_bytes=cfg.MAX_REQUEST_BYTES,
+        job_default_lease_seconds=cfg.JOB_DEFAULT_LEASE_SECONDS,
+        job_default_max_attempts=cfg.JOB_DEFAULT_MAX_ATTEMPTS,
+        job_retry_base_backoff_seconds=cfg.JOB_RETRY_BASE_BACKOFF_SECONDS,
         utc_clock=utc_clock,
     )
     app.include_router(control_router)

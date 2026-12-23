@@ -2,6 +2,13 @@
   "use strict";
 
   let bearerToken = "";
+  let sessionUser = null;
+  let oidcEnabled = false;
+
+  const oidcLoginLink = document.getElementById("oidc-login-link");
+  const logoutBtn = document.getElementById("logout-btn");
+  const sessionIdentity = document.getElementById("session-identity");
+  const manualTokenDetails = document.getElementById("manual-token-details");
 
   const jwtInput = document.getElementById("jwt-input");
   const setTokenBtn = document.getElementById("set-token-btn");
@@ -32,13 +39,44 @@
     statusBanner.textContent = message;
   }
 
+  function isAuthenticated() {
+    return Boolean(bearerToken || sessionUser);
+  }
+
   function updateAuthStatus() {
     if (bearerToken) {
       authStatusPill.className = "pill pill-ok";
       authStatusPill.textContent = "Token active (memory)";
+    } else if (sessionUser) {
+      authStatusPill.className = "pill pill-ok";
+      authStatusPill.textContent = "SSO session active";
     } else {
       authStatusPill.className = "pill pill-muted";
       authStatusPill.textContent = "Unauthenticated";
+    }
+
+    if (sessionUser) {
+      const rolesText = Array.isArray(sessionUser.roles) ? sessionUser.roles.join(", ") : "";
+      const identityParts = [String(sessionUser.sub || "")];
+      if (sessionUser.tenant_id) {
+        identityParts.push("tenant=" + String(sessionUser.tenant_id));
+      }
+      if (rolesText) {
+        identityParts.push("roles=" + rolesText);
+      }
+      sessionIdentity.textContent = identityParts.join(" | ");
+      sessionIdentity.classList.remove("hidden");
+      logoutBtn.classList.remove("hidden");
+      oidcLoginLink.classList.add("hidden");
+    } else {
+      sessionIdentity.textContent = "";
+      sessionIdentity.classList.add("hidden");
+      logoutBtn.classList.add("hidden");
+      if (oidcEnabled) {
+        oidcLoginLink.classList.remove("hidden");
+      } else {
+        oidcLoginLink.classList.add("hidden");
+      }
     }
   }
 
@@ -90,13 +128,16 @@
   }
 
   async function apiFetch(path, options) {
-    if (!bearerToken) {
-      throw new Error("Set a Bearer JWT token first.");
-    }
     const reqOptions = options || {};
+    if (!reqOptions.allowUnauthenticated && !isAuthenticated()) {
+      throw new Error("Sign in with SSO or set a Bearer JWT token first.");
+    }
     const headers = {
-      Authorization: "Bearer " + bearerToken,
+      "X-Requested-With": "mcp-guardrail-ui",
     };
+    if (bearerToken) {
+      headers.Authorization = "Bearer " + bearerToken;
+    }
     if (reqOptions.body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
@@ -379,8 +420,8 @@
   }
 
   async function loadApprovals() {
-    if (!bearerToken) {
-      approvalsList.replaceChildren(createEmptyMessage("Set a Bearer JWT to load approvals."));
+    if (!isAuthenticated()) {
+      approvalsList.replaceChildren(createEmptyMessage("Sign in or set a Bearer JWT to load approvals."));
       return;
     }
     const statusVal = approvalFilter.value;
@@ -398,8 +439,8 @@
   }
 
   async function loadIncidents() {
-    if (!bearerToken) {
-      incidentsTbody.replaceChildren(createEmptyRow(7, "Set a Bearer JWT to load incidents."));
+    if (!isAuthenticated()) {
+      incidentsTbody.replaceChildren(createEmptyRow(7, "Sign in or set a Bearer JWT to load incidents."));
       return;
     }
     try {
@@ -412,8 +453,8 @@
   }
 
   async function loadAuditEvents() {
-    if (!bearerToken) {
-      auditTbody.replaceChildren(createEmptyRow(8, "Set a Bearer JWT to load audit events."));
+    if (!isAuthenticated()) {
+      auditTbody.replaceChildren(createEmptyRow(8, "Sign in or set a Bearer JWT to load audit events."));
       return;
     }
     try {
@@ -458,20 +499,81 @@
     void refreshAll();
   }
 
+  function resetPanelsToUnauthenticated() {
+    auditVerifyBadge.className = "verify-badge hidden";
+    auditVerifyBadge.replaceChildren();
+    approvalsList.replaceChildren(createEmptyMessage("Sign in or set a Bearer JWT to load approvals."));
+    incidentsTbody.replaceChildren(createEmptyRow(7, "Sign in or set a Bearer JWT to load incidents."));
+    auditTbody.replaceChildren(createEmptyRow(8, "Sign in or set a Bearer JWT to load audit events."));
+  }
+
   function clearToken() {
     bearerToken = "";
     jwtInput.value = "";
     updateAuthStatus();
     setBanner("", "info");
-    auditVerifyBadge.className = "verify-badge hidden";
-    auditVerifyBadge.replaceChildren();
-    approvalsList.replaceChildren(createEmptyMessage("Set a Bearer JWT to load approvals."));
-    incidentsTbody.replaceChildren(createEmptyRow(7, "Set a Bearer JWT to load incidents."));
-    auditTbody.replaceChildren(createEmptyRow(8, "Set a Bearer JWT to load audit events."));
+    if (!isAuthenticated()) {
+      resetPanelsToUnauthenticated();
+    } else {
+      void refreshAll();
+    }
+  }
+
+  async function logoutSession() {
+    logoutBtn.disabled = true;
+    try {
+      await fetch("/v1/auth/logout", {
+        method: "POST",
+        headers: {
+          "X-Requested-With": "mcp-guardrail-ui",
+        },
+        credentials: "same-origin",
+      });
+    } catch (_err) {
+      // Clear local UI state even if network request fails.
+    } finally {
+      logoutBtn.disabled = false;
+    }
+    bearerToken = "";
+    sessionUser = null;
+    jwtInput.value = "";
+    updateAuthStatus();
+    resetPanelsToUnauthenticated();
+    setBanner("Signed out and revoked session token.", "info");
+  }
+
+  async function initAuth() {
+    try {
+      const cfgResp = await fetch("/v1/auth/config", { credentials: "same-origin" });
+      if (cfgResp.ok) {
+        const cfg = await cfgResp.json();
+        oidcEnabled = Boolean(cfg && cfg.oidc_enabled);
+        if (oidcEnabled) {
+          oidcLoginLink.classList.remove("hidden");
+          manualTokenDetails.open = false;
+          const meResp = await fetch("/v1/auth/me", {
+            credentials: "same-origin",
+            headers: { "X-Requested-With": "mcp-guardrail-ui" },
+          });
+          if (meResp.ok) {
+            sessionUser = await meResp.json();
+            updateAuthStatus();
+            await refreshAll();
+            return;
+          }
+        }
+      }
+    } catch (_err) {
+      // Fall back to unauthenticated manual token mode.
+    }
+    updateAuthStatus();
   }
 
   setTokenBtn.addEventListener("click", applyToken);
   clearTokenBtn.addEventListener("click", clearToken);
+  logoutBtn.addEventListener("click", () => {
+    void logoutSession();
+  });
   jwtInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();
@@ -499,4 +601,5 @@
   });
 
   updateAuthStatus();
+  void initAuth();
 })();

@@ -12,6 +12,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
+from apps.agent_worker.auth import AgentTokenProvider
 from apps.agent_worker.checkpointer import open_checkpointer
 from apps.agent_worker.graph import build_triage_graph
 from apps.agent_worker.llm_adapter import (
@@ -27,7 +28,6 @@ from apps.agent_worker.state import (
     TriageRunStatus,
     TriageState,
 )
-from apps.gateway.auth import create_access_token
 from apps.shared.config import GatewaySettings, get_settings
 from apps.shared.contracts import TriageReport
 from apps.shared.telemetry import configure_tracing, shutdown_tracing
@@ -208,6 +208,21 @@ def _validate_cli_args(args: argparse.Namespace, settings: GatewaySettings) -> N
             raise ValueError("--resume with --decision approved requires --approval-id")
 
 
+def _build_worker_token_provider(
+    settings: GatewaySettings,
+    *,
+    gateway_url: str,
+    tenant_id: str,
+    role: str,
+) -> AgentTokenProvider:
+    return AgentTokenProvider.from_settings(
+        settings,
+        gateway_url=gateway_url,
+        tenant_id=tenant_id,
+        role=role,
+    )
+
+
 async def _run_cli(args: argparse.Namespace) -> None:
     settings = get_settings()
     _validate_cli_args(args, settings)
@@ -220,29 +235,14 @@ async def _run_cli(args: argparse.Namespace) -> None:
             otlp_endpoint=settings.OTEL_EXPORTER_OTLP_ENDPOINT,
         )
     try:
-        token = (os.getenv("AGENT_JWT_TOKEN") or "").strip()
-        if not token:
-            if settings.ENVIRONMENT.strip().lower() == "production":
-                raise ValueError(
-                    "AGENT_JWT_TOKEN must be set in production; "
-                    "workers must never mint tokens from JWT_SECRET"
-                )
-            if not settings.JWT_SECRET:
-                raise ValueError(
-                    "AGENT_JWT_TOKEN must be set (or JWT_SECRET for local development "
-                    "token minting only)"
-                )
-            token = create_access_token(
-                sub="triage-agent-cli",
-                tenant_id=args.tenant_id,
-                roles=[args.role],
-                secret=settings.JWT_SECRET,
-                algorithm=settings.JWT_ALGORITHM,
-                issuer=settings.JWT_ISSUER,
-                audience=settings.JWT_AUDIENCE,
-            )
+        token_provider = _build_worker_token_provider(
+            settings,
+            gateway_url=args.gateway_url,
+            tenant_id=args.tenant_id,
+            role=args.role,
+        )
 
-        mcp_client = McpGatewayClient(gateway_url=args.gateway_url, jwt_token=token)
+        mcp_client = McpGatewayClient(gateway_url=args.gateway_url, token_provider=token_provider)
         llm_router = build_llm_router_from_settings(settings)
 
         async with open_checkpointer(
@@ -284,8 +284,110 @@ async def _run_cli(args: argparse.Namespace) -> None:
             shutdown_tracing()
 
 
+async def _run_serve(args: argparse.Namespace) -> None:
+    from apps.agent_worker.daemon import AgentWorkerDaemon
+
+    settings = get_settings()
+    effective_backend = (args.checkpoint_backend or settings.CHECKPOINT_BACKEND).strip().lower()
+    if settings.ENVIRONMENT.strip().lower() == "production" and effective_backend == "memory":
+        raise ValueError(
+            "Worker daemon cannot use CHECKPOINT_BACKEND='memory' in production; "
+            "configure 'sqlite' or 'postgres'"
+        )
+
+    tracing_enabled = bool(
+        settings.OTEL_EXPORTER_OTLP_ENDPOINT and settings.OTEL_EXPORTER_OTLP_ENDPOINT.strip()
+    )
+    if tracing_enabled:
+        configure_tracing(
+            service_name=os.getenv("OTEL_SERVICE_NAME", "mcp-guardrail-agent-worker"),
+            otlp_endpoint=settings.OTEL_EXPORTER_OTLP_ENDPOINT,
+        )
+    try:
+        token_provider = _build_worker_token_provider(
+            settings,
+            gateway_url=args.gateway_url,
+            tenant_id=args.tenant_id,
+            role=args.role,
+        )
+        mcp_client = McpGatewayClient(gateway_url=args.gateway_url, token_provider=token_provider)
+        llm_router = build_llm_router_from_settings(settings)
+        lease_seconds = (
+            args.lease_seconds
+            if args.lease_seconds is not None
+            else settings.JOB_DEFAULT_LEASE_SECONDS
+        )
+        async with open_checkpointer(
+            settings,
+            backend=args.checkpoint_backend,
+            postgres_url=args.checkpoint_database_url,
+            sqlite_path=args.checkpoint_sqlite_path,
+        ) as checkpointer:
+            worker = TriageAgentWorker(
+                mcp_client=mcp_client,
+                llm_router=llm_router,
+                checkpointer=checkpointer,
+            )
+            daemon = AgentWorkerDaemon(
+                worker=worker,
+                mcp_client=mcp_client,
+                worker_id=args.worker_id,
+                poll_interval_seconds=args.poll_interval,
+                lease_seconds=lease_seconds,
+                drain_timeout_seconds=args.drain_timeout,
+                max_idle_seconds=args.max_idle_seconds,
+                environment=settings.ENVIRONMENT,
+                checkpoint_backend=effective_backend,
+            )
+            await daemon.run_forever()
+    finally:
+        if tracing_enabled:
+            shutdown_tracing()
+
+
+def _build_serve_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m apps.agent_worker.worker serve",
+        description="Run MCP-Guardrail durable agent worker daemon",
+    )
+    parser.add_argument("--gateway-url", default=os.getenv("GATEWAY_URL", "http://127.0.0.1:8000"))
+    parser.add_argument("--poll-interval", type=float, default=2.0)
+    parser.add_argument("--lease-seconds", type=int, default=None)
+    parser.add_argument("--drain-timeout", type=float, default=30.0)
+    parser.add_argument("--max-idle-seconds", type=float, default=None)
+    parser.add_argument("--worker-id", default=None)
+    parser.add_argument("--tenant-id", default="default")
+    parser.add_argument("--role", default="triage_agent")
+    parser.add_argument(
+        "--checkpoint-backend",
+        choices=["memory", "sqlite", "postgres"],
+        default=None,
+    )
+    parser.add_argument("--checkpoint-database-url", default=None)
+    parser.add_argument("--checkpoint-sqlite-path", default=None)
+    return parser
+
+
 def main() -> None:
     """CLI entrypoint for running or resuming a checkpointed incident triage run."""
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        serve_parser = _build_serve_parser()
+        serve_args = serve_parser.parse_args(sys.argv[2:])
+        settings = get_settings()
+        effective_backend = (
+            (serve_args.checkpoint_backend or settings.CHECKPOINT_BACKEND).strip().lower()
+        )
+        if settings.ENVIRONMENT.strip().lower() == "production" and effective_backend == "memory":
+            serve_parser.error(
+                "Worker daemon cannot use CHECKPOINT_BACKEND='memory' in production; "
+                "configure 'sqlite' or 'postgres'"
+            )
+        if sys.platform == "win32":
+            asyncio.run(_run_serve(serve_args), loop_factory=asyncio.SelectorEventLoop)
+        else:
+            asyncio.run(_run_serve(serve_args))
+        return
+
     parser = argparse.ArgumentParser(description="Run MCP-Guardrail LangGraph triage worker")
     parser.add_argument("--gateway-url", default=os.getenv("GATEWAY_URL", "http://127.0.0.1:8000"))
     parser.add_argument("--incident-id", default=f"inc-{uuid.uuid4().hex[:8]}")

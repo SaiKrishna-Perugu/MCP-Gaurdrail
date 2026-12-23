@@ -45,7 +45,8 @@ output "secret_ids" {
   description = "Secret Manager secret IDs to populate out-of-band via scripts/gcp_bootstrap_secrets.py."
   value = {
     jwt_secret              = google_secret_manager_secret.jwt_secret.secret_id
-    agent_jwt_token         = google_secret_manager_secret.agent_jwt_token.secret_id
+    agent_client_id         = google_secret_manager_secret.agent_client_id.secret_id
+    agent_client_secret     = google_secret_manager_secret.agent_client_secret.secret_id
     metrics_auth_token      = google_secret_manager_secret.metrics_auth_token.secret_id
     logs_service_token      = google_secret_manager_secret.logs_service_token.secret_id
     github_service_token    = google_secret_manager_secret.github_service_token.secret_id

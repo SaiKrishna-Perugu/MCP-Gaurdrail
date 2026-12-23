@@ -58,6 +58,9 @@ roles:
       - incidents:report_usage
       - approvals:request
       - approvals:read
+      - jobs:claim
+      - jobs:update
+      - jobs:read
     rules:
       - rule_id: triage-deny-merge-pr
         effect: deny
@@ -144,6 +147,9 @@ roles:
       - incidents:report_usage
       - approvals:request
       - approvals:read
+      - jobs:claim
+      - jobs:update
+      - jobs:read
     rules:
       - rule_id: responder-deny-update-branch-protection
         effect: deny
@@ -237,6 +243,7 @@ roles:
       - incidents:read
       - incidents:create
       - incidents:update
+      - jobs:read
     rules: []
 
   approver:
@@ -257,6 +264,7 @@ roles:
       - incidents:read
       - incidents:create
       - incidents:update
+      - jobs:read
       - approvals:read
       - approvals:request
       - approvals:approve
@@ -266,6 +274,8 @@ roles:
       - metrics:read
       - policy:read
       - policy:reload
+      - jobs:read
+      - auth:revoke
     constraints:
       forbid_self_approval: true
     rules: []

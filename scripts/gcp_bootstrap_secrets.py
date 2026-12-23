@@ -10,8 +10,6 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from urllib.parse import quote_plus
 
-from apps.gateway.auth import create_access_token
-
 _SAFE_IDENT_RE = re.compile(r"^[a-zA-Z0-9._:/-]+$")
 _SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
@@ -97,9 +95,12 @@ def generate_secret_payloads(
     jwt_audience: str = "mcp-guardrail-gateway",
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Generate CSPRNG secret values, scoped agent JWT, and TLS-enforcing DB DSNs."""
+    """Generate CSPRNG secret values, workload client credentials, and TLS-enforcing DB DSNs."""
+    _ = jwt_issuer, jwt_audience
     safe_prefix = _validate_identifier(prefix, "prefix")
     jwt_secret = secrets.token_urlsafe(32)
+    agent_client_id = "agent-worker"
+    agent_client_secret = secrets.token_urlsafe(32)
     metrics_auth_token = secrets.token_urlsafe(32)
     logs_token = secrets.token_urlsafe(32)
     github_token = secrets.token_urlsafe(32)
@@ -107,19 +108,10 @@ def generate_secret_payloads(
     gateway_db_password = secrets.token_urlsafe(32)
     checkpoint_db_password = secrets.token_urlsafe(32)
 
-    agent_jwt = create_access_token(
-        sub="agent-worker",
-        tenant_id="default",
-        secret=jwt_secret,
-        roles=["triage_agent"],
-        issuer=jwt_issuer,
-        audience=jwt_audience,
-        expires_delta_seconds=86400 * 30,
-    )
-
     payloads: dict[str, str] = {
         f"{safe_prefix}-jwt-secret": jwt_secret,
-        f"{safe_prefix}-agent-jwt-token": agent_jwt,
+        f"{safe_prefix}-agent-client-id": agent_client_id,
+        f"{safe_prefix}-agent-client-secret": agent_client_secret,
         f"{safe_prefix}-metrics-auth-token": metrics_auth_token,
         f"{safe_prefix}-logs-service-token": logs_token,
         f"{safe_prefix}-github-service-token": github_token,

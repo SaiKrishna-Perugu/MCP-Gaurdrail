@@ -15,6 +15,49 @@ _RISK_ORDER: dict[Literal["low", "medium", "high"], int] = {
     "medium": 1,
     "high": 2,
 }
+_ALLOWED_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_READ_ONLY_TOOL_PREFIXES: tuple[str, ...] = (
+    "logs__",
+    "runbooks__",
+    "github__get_",
+    "github__list_",
+)
+
+
+def _compile_allowed_repos_regex(allowed_repos: str) -> str:
+    """Validate comma-separated owner/repo allowlist and compile an exact anchored regex."""
+    if not isinstance(allowed_repos, str) or not allowed_repos.strip():
+        raise ValueError("POLICY_ALLOWED_REPOS must be a non-empty comma-separated repo list")
+    repos: list[str] = []
+    seen: set[str] = set()
+    for segment in allowed_repos.split(","):
+        repo = segment.strip()
+        if not repo:
+            raise ValueError("POLICY_ALLOWED_REPOS must not contain empty segments")
+        if _ALLOWED_REPO_RE.fullmatch(repo) is None:
+            raise ValueError(
+                f"Invalid repository '{repo}' in POLICY_ALLOWED_REPOS; expected 'owner/repo'"
+            )
+        owner, name = repo.split("/", 1)
+        if owner in (".", "..") or name in (".", "..") or ".." in owner or ".." in name:
+            raise ValueError(f"Invalid repository path segment '{repo}' in POLICY_ALLOWED_REPOS")
+        if repo not in seen:
+            seen.add(repo)
+            repos.append(repo)
+    return "^(?:" + "|".join(re.escape(r) for r in repos) + ")$"
+
+
+def _rule_matches_github_tool(rule: "PolicyRule") -> bool:
+    for pattern in rule.tools:
+        if pattern.startswith("github__"):
+            return True
+        if ("*" in pattern or "?" in pattern) and (
+            fnmatch.fnmatchcase("github__get_pr", pattern)
+            or fnmatch.fnmatchcase("github__post_pr_comment", pattern)
+            or fnmatch.fnmatchcase("github__merge_pr", pattern)
+        ):
+            return True
+    return False
 
 
 class PolicyDefaults(BaseModel):
@@ -164,15 +207,42 @@ def _principal_roles(principal: Principal) -> list[str]:
 class PolicyEngine:
     """Deterministic policy evaluator enforcing default-deny and deny-overrides semantics."""
 
-    def __init__(self, config: PolicyConfig) -> None:
-        self._config = config
+    def __init__(
+        self,
+        config: PolicyConfig,
+        *,
+        allowed_repos: str | None = None,
+        read_only_mode: bool = False,
+    ) -> None:
+        resolved = config.model_copy(deep=True)
+        if allowed_repos is not None:
+            repo_regex = _compile_allowed_repos_regex(allowed_repos)
+            for role_cfg in resolved.roles.values():
+                for rule in role_cfg.rules:
+                    if rule.effect != "allow":
+                        continue
+                    if "repo" in rule.arg_constraints or _rule_matches_github_tool(rule):
+                        prev = rule.arg_constraints.get("repo")
+                        rule.arg_constraints["repo"] = ArgConstraint(
+                            type="string",
+                            required=prev.required if prev is not None else False,
+                            regex=repo_regex,
+                        )
+        self._config = resolved
+        self._read_only_mode = bool(read_only_mode)
 
     @classmethod
-    def from_yaml_file(cls, path: str | Path) -> "PolicyEngine":
-        """Load and validate a YAML policy file."""
+    def from_yaml_file(
+        cls,
+        path: str | Path,
+        *,
+        allowed_repos: str | None = None,
+        read_only_mode: bool = False,
+    ) -> "PolicyEngine":
+        """Load and validate a YAML policy file with optional runtime overrides."""
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         config = PolicyConfig.model_validate(raw)
-        return cls(config)
+        return cls(config, allowed_repos=allowed_repos, read_only_mode=read_only_mode)
 
     @property
     def defaults(self) -> PolicyDefaults:
@@ -230,8 +300,27 @@ class PolicyEngine:
         """Return True if any role held by principal requires an incident_id on tool calls."""
         return any(cfg.require_incident_id for cfg in self._role_configs(principal))
 
+    def _is_write_or_mutating_tool(self, principal: Principal, tool_name: str) -> bool:
+        if not tool_name.startswith(_READ_ONLY_TOOL_PREFIXES):
+            return True
+        for role_cfg in self._role_configs(principal):
+            for rule in role_cfg.rules:
+                if (
+                    rule.effect == "allow"
+                    and rule.matches_tool(tool_name)
+                    and (
+                        rule.requires_hitl
+                        or rule.require_idempotency_key
+                        or rule.risk_level != "low"
+                    )
+                ):
+                    return True
+        return False
+
     def is_tool_visible(self, principal: Principal, tool_name: str) -> bool:
         """Return True if tool_name should appear in tools/list for this principal."""
+        if self._read_only_mode and self._is_write_or_mutating_tool(principal, tool_name):
+            return False
         matched_allow = False
         for role_cfg in self._role_configs(principal):
             for rule in role_cfg.rules:
@@ -249,6 +338,13 @@ class PolicyEngine:
         arguments: dict[str, Any],
     ) -> PolicyDecision:
         """Evaluate RBAC + ABAC arg_constraints deterministically for a tool invocation."""
+        if self._read_only_mode and self._is_write_or_mutating_tool(principal, tool_name):
+            return PolicyDecision(
+                effect="deny",
+                allowed=False,
+                rule_id="read-only-pilot-mode",
+                reason=f"Tool '{tool_name}' denied: POLICY_READ_ONLY_MODE is enabled",
+            )
         allow_rules: list[PolicyRule] = []
         for role_cfg in self._role_configs(principal):
             for rule in role_cfg.rules:

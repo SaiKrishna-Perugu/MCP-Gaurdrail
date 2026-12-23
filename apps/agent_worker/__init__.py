@@ -1,6 +1,7 @@
 """North-side LangGraph incident triage agent worker package."""
 
 from apps.agent_worker.checkpointer import normalize_postgres_checkpoint_url, open_checkpointer
+from apps.agent_worker.daemon import AgentWorkerDaemon
 from apps.agent_worker.graph import build_triage_graph
 from apps.agent_worker.llm_adapter import (
     AnthropicClaudeAdapter,
@@ -24,6 +25,7 @@ from apps.agent_worker.state import (
 from apps.agent_worker.worker import TriageAgentWorker
 
 __all__ = [
+    "AgentWorkerDaemon",
     "AnthropicClaudeAdapter",
     "GoogleGeminiAdapter",
     "LLMDecision",

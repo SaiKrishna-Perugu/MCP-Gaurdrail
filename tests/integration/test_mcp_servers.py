@@ -23,6 +23,7 @@ from apps.mcp_servers.logs_server import LogsStore
 from apps.mcp_servers.logs_server import create_app as create_logs_app
 from apps.mcp_servers.runbooks_server import DEFAULT_RUNBOOKS
 from apps.mcp_servers.runbooks_server import create_app as create_runbooks_app
+from apps.shared.config import get_settings
 from apps.shared.db.engine import (
     create_async_db_engine,
     create_session_factory,
@@ -98,40 +99,46 @@ def _extract_tool_json(result: Any) -> dict[str, Any]:
 async def test_healthz_unauthenticated_and_mcp_auth_enforced(
     service_name: str,
     factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    token = "test-service-token-123"
-    app: Starlette = factory(token)
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    get_settings.cache_clear()
+    try:
+        token = "test-service-token-123"
+        app: Starlette = factory(token)
 
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://testserver",
-        ) as client,
-    ):
-        health_resp = await client.get("/healthz")
-        assert health_resp.status_code == 200
-        assert health_resp.json() == {"status": "ok", "service": service_name}
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            health_resp = await client.get("/healthz")
+            assert health_resp.status_code == 200
+            assert health_resp.json() == {"status": "ok", "service": service_name}
 
-        # Missing service token on /mcp and /mcp/* subpath
-        for path in ("/mcp", "/mcp/subpath"):
-            missing_resp = await client.post(path, json={"jsonrpc": "2.0", "id": 1})
-            assert missing_resp.status_code == 401
-            assert missing_resp.json() == {
-                "error": "unauthorized",
-                "detail": "Invalid or missing service token",
-            }
+            # Missing service token on /mcp and /mcp/* subpath
+            for path in ("/mcp", "/mcp/subpath"):
+                missing_resp = await client.post(path, json={"jsonrpc": "2.0", "id": 1})
+                assert missing_resp.status_code == 401
+                assert missing_resp.json() == {
+                    "error": "unauthorized",
+                    "detail": "Invalid or missing service token",
+                }
 
-            bad_resp = await client.post(
-                path,
-                headers={SERVICE_TOKEN_HEADER: "wrong-token"},
-                json={"jsonrpc": "2.0", "id": 1},
-            )
-            assert bad_resp.status_code == 401
-            assert bad_resp.json() == {
-                "error": "unauthorized",
-                "detail": "Invalid or missing service token",
-            }
+                bad_resp = await client.post(
+                    path,
+                    headers={SERVICE_TOKEN_HEADER: "wrong-token"},
+                    json={"jsonrpc": "2.0", "id": 1},
+                )
+                assert bad_resp.status_code == 401
+                assert bad_resp.json() == {
+                    "error": "unauthorized",
+                    "detail": "Invalid or missing service token",
+                }
+    finally:
+        get_settings.cache_clear()
 
 
 async def test_logs_server_mcp_tools_and_store_hooks() -> None:
@@ -440,37 +447,42 @@ def test_parse_extra_allowed_hosts_and_transport_security(
 async def test_mcp_allowed_hosts_accepts_cloud_run_host_header(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    get_settings.cache_clear()
     cloud_run_host = "logs-server-123456.us-central1.run.app"
     monkeypatch.setenv("MCP_ALLOWED_HOSTS", f"{cloud_run_host},{cloud_run_host}:*")
     token = "logs-cloud-run-token"
-    app = create_logs_app(service_token=token)
+    try:
+        app = create_logs_app(service_token=token)
 
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url=f"https://{cloud_run_host}",
-        ) as client,
-    ):
-        resp = await client.post(
-            "/mcp",
-            headers={
-                SERVICE_TOKEN_HEADER: token,
-                "Accept": "application/json, text/event-stream",
-                "Content-Type": "application/json",
-            },
-            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
-        )
-        assert resp.status_code == 200
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=f"https://{cloud_run_host}",
+            ) as client,
+        ):
+            resp = await client.post(
+                "/mcp",
+                headers={
+                    SERVICE_TOKEN_HEADER: token,
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert resp.status_code == 200
 
-        bad_host_resp = await client.post(
-            "/mcp",
-            headers={
-                SERVICE_TOKEN_HEADER: token,
-                "Host": "evil.example.com",
-                "Accept": "application/json, text/event-stream",
-                "Content-Type": "application/json",
-            },
-            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
-        )
-        assert bad_host_resp.status_code == 421
+            bad_host_resp = await client.post(
+                "/mcp",
+                headers={
+                    SERVICE_TOKEN_HEADER: token,
+                    "Host": "evil.example.com",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert bad_host_resp.status_code == 421
+    finally:
+        get_settings.cache_clear()

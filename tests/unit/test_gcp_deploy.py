@@ -4,7 +4,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from apps.gateway.auth import JWTAuthenticator
 from scripts.gcp_bootstrap_secrets import (
     bootstrap_secrets,
     build_checkpoint_database_url,
@@ -40,7 +39,7 @@ def test_database_url_builders_enforce_distinct_ssl_query_params() -> None:
     assert parse_qs(cp_parsed.query) == {"sslmode": ["require"]}
 
 
-def test_generate_secret_payloads_creates_valid_jwt_and_csprng_tokens() -> None:
+def test_generate_secret_payloads_creates_client_credentials_and_csprng_tokens() -> None:
     payloads = generate_secret_payloads(
         prefix="mcp-guardrail-prod",
         gateway_db_host="10.41.0.3",
@@ -50,7 +49,8 @@ def test_generate_secret_payloads_creates_valid_jwt_and_csprng_tokens() -> None:
 
     expected_keys = {
         "mcp-guardrail-prod-jwt-secret",
-        "mcp-guardrail-prod-agent-jwt-token",
+        "mcp-guardrail-prod-agent-client-id",
+        "mcp-guardrail-prod-agent-client-secret",
         "mcp-guardrail-prod-metrics-auth-token",
         "mcp-guardrail-prod-logs-service-token",
         "mcp-guardrail-prod-github-service-token",
@@ -60,15 +60,9 @@ def test_generate_secret_payloads_creates_valid_jwt_and_csprng_tokens() -> None:
     }
     assert set(payloads.keys()) == expected_keys
     assert len({v for v in payloads.values()}) == len(expected_keys)
-
-    auth = JWTAuthenticator(
-        secret=payloads["mcp-guardrail-prod-jwt-secret"],
-        issuer="mcp-guardrail",
-        audience="mcp-guardrail-gateway",
-    )
-    principal = auth.verify_token(payloads["mcp-guardrail-prod-agent-jwt-token"])
-    assert principal.roles == ["triage_agent"]
-    assert principal.sub == "agent-worker"
+    assert payloads["mcp-guardrail-prod-agent-client-id"] == "agent-worker"
+    assert len(payloads["mcp-guardrail-prod-agent-client-secret"]) >= 32
+    assert all("eyJ" not in val for val in payloads.values())
 
     assert "?ssl=require" in payloads["mcp-guardrail-prod-gateway-database-url"]
     assert "?sslmode=require" in payloads["mcp-guardrail-prod-checkpoint-database-url"]
@@ -91,8 +85,10 @@ def test_bootstrap_secrets_dry_run_emits_no_secret_values(
 
     captured = capsys.readouterr()
     assert pushed == []
-    assert len(updated) == 8
+    assert len(updated) == 9
     assert "mcp-guardrail-prod-jwt-secret" in captured.out
+    assert "mcp-guardrail-prod-agent-client-id" in captured.out
+    assert "mcp-guardrail-prod-agent-client-secret" in captured.out
     assert "postgresql+asyncpg://" not in captured.out
     assert "postgresql://" not in captured.out
     assert "ssl=require" not in captured.out
@@ -119,7 +115,7 @@ def test_bootstrap_secrets_skip_existing_and_push_only_missing(
     captured = capsys.readouterr()
     assert "mcp-guardrail-prod-jwt-secret" not in pushed
     assert "mcp-guardrail-prod-jwt-secret" not in updated
-    assert len(pushed) == 7
+    assert len(pushed) == 8
     assert "[skip]" in captured.out
     assert "postgresql+asyncpg://" not in captured.out
     assert "eyJ" not in captured.out

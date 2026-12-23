@@ -306,3 +306,33 @@ variable "opensearch_index" {
   type        = string
   default     = "logs-*"
 }
+
+variable "anthropic_model" {
+  description = "Anthropic Claude model identifier used by agent_worker."
+  type        = string
+  default     = "claude-sonnet-5-6"
+}
+
+variable "allow_mock_backends" {
+  description = "Allow mock south backends in production (default false; fail-closed)."
+  type        = bool
+  default     = false
+}
+
+variable "policy_allowed_repos" {
+  description = "Optional comma-separated owner/repo allowlist overriding github__* repo ABAC constraints."
+  type        = string
+  default     = ""
+}
+
+variable "policy_read_only_mode" {
+  description = "When true, hides and denies all mutating/write MCP tools at the Gateway."
+  type        = bool
+  default     = false
+}
+
+variable "max_token_ttl_seconds" {
+  description = "Maximum permitted JWT lifetime (exp - iat) enforced by Gateway."
+  type        = number
+  default     = 3600
+}

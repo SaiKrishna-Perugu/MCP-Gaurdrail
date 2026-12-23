@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -33,6 +35,15 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from apps.agent_worker import (
+    AgentWorkerDaemon,
+    McpGatewayClient,
+    ResilientLLMRouter,
+    ScriptedAdversarialSimulatorAdapter,
+    TriageAgentWorker,
+)
+from apps.agent_worker.checkpointer import open_checkpointer
+from apps.agent_worker.state import TriageInput
 from apps.gateway.app import create_gateway_app
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.policy import PolicyConfig, PolicyEngine
@@ -47,13 +58,16 @@ from apps.shared.config import GatewaySettings, get_settings
 from apps.shared.contracts import ApprovalStatus, ErrorCode, GuardrailError
 from apps.shared.db.engine import create_async_db_engine, create_session_factory
 from apps.shared.db.models import (
+    AgentJob,
     Approval,
     AuditEvent,
     BudgetUsage,
     DailyBudgetUsage,
     IdempotencyLedger,
+    Incident,
+    RevokedToken,
 )
-from apps.shared.db.repositories import ApprovalRepo, AuditRepo
+from apps.shared.db.repositories import ApprovalRepo, AuditRepo, TokenRevocationRepo
 from tests.conftest import (
     TEST_GITHUB_TOKEN,
     TEST_JWT_SECRET,
@@ -321,6 +335,7 @@ async def build_pg_gateway_env(
     policy_engine: PolicyEngine | None = None,
     settings_override: GatewaySettings | None = None,
     metrics_auth_token: str | None = None,
+    alert_webhook_secret: str | None = None,
 ) -> AsyncIterator[PgGatewayEnv]:
     """Spin up an isolated Postgres DB + Gateway + Logs/GitHub/Runbooks FastMCP servers."""
     async with isolated_postgres_db() as pg_db:
@@ -337,6 +352,7 @@ async def build_pg_gateway_env(
                 DATABASE_URL=pg_db.url,
                 JWT_SECRET=TEST_JWT_SECRET,
                 METRICS_AUTH_TOKEN=metrics_auth_token,
+                ALERT_WEBHOOK_SECRET=alert_webhook_secret,
                 POLICY_PATH=str(_POLICY_PATH),
             )
         )
@@ -1512,3 +1528,740 @@ async def test_pg_merge_pr_head_sha_binding_and_metrics_auth() -> None:
                     headers={"Authorization": f"Bearer {metrics_token}"},
                 )
             ).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 9. Alembic 0004_product_features Constraints, Partial Unique Index, & Downgrade
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_alembic_0004_constraints_and_downgrade() -> None:
+    async with isolated_postgres_db() as pg_db:
+        now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=UTC)
+        future = now + timedelta(minutes=15)
+
+        async with pg_db.session_factory() as session:
+            inc = Incident(
+                id="inc_pg_0004_1",
+                tenant_id="t_0004",
+                service="payments-api",
+                severity="sev1",
+                title="0004 constraint test",
+                description="Verify 0004 constraints",
+                status="open",
+                created_by="intake-1",
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(inc)
+            await session.flush()
+            inc_id = inc.id
+
+            # ck_agent_jobs_type
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    session.add(
+                        AgentJob(
+                            id="job_bad_type",
+                            tenant_id="t_0004",
+                            incident_id=inc_id,
+                            job_type="invalid_type",
+                            status="pending",
+                            thread_id="th-1",
+                            payload_json={},
+                            attempts=0,
+                            max_attempts=3,
+                            available_at=now,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    await session.flush()
+
+            # ck_agent_jobs_status
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    session.add(
+                        AgentJob(
+                            id="job_bad_status",
+                            tenant_id="t_0004",
+                            incident_id=inc_id,
+                            job_type="triage",
+                            status="bogus_status",
+                            thread_id="th-1",
+                            payload_json={},
+                            attempts=0,
+                            max_attempts=3,
+                            available_at=now,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    await session.flush()
+
+            # ck_agent_jobs_approval_decision
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    session.add(
+                        AgentJob(
+                            id="job_bad_decision",
+                            tenant_id="t_0004",
+                            incident_id=inc_id,
+                            job_type="resume",
+                            status="pending",
+                            thread_id="th-1",
+                            approval_decision="maybe",
+                            payload_json={},
+                            attempts=0,
+                            max_attempts=3,
+                            available_at=now,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    await session.flush()
+
+            # Partial unique index uq_agent_jobs_tenant_dedupe allows multiple NULL dedupe_keys
+            session.add(
+                AgentJob(
+                    id="job_null_dedupe_1",
+                    tenant_id="t_0004",
+                    incident_id=inc_id,
+                    job_type="triage",
+                    status="pending",
+                    thread_id="th-null-1",
+                    dedupe_key=None,
+                    payload_json={},
+                    attempts=0,
+                    max_attempts=3,
+                    available_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                AgentJob(
+                    id="job_null_dedupe_2",
+                    tenant_id="t_0004",
+                    incident_id=inc_id,
+                    job_type="triage",
+                    status="pending",
+                    thread_id="th-null-2",
+                    dedupe_key=None,
+                    payload_json={},
+                    attempts=0,
+                    max_attempts=3,
+                    available_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            # While rejecting duplicate non-NULL (tenant_id, dedupe_key)
+            session.add(
+                AgentJob(
+                    id="job_nonnull_dedupe_1",
+                    tenant_id="t_0004",
+                    incident_id=inc_id,
+                    job_type="triage",
+                    status="pending",
+                    thread_id="th-dup-1",
+                    dedupe_key="alert:dup-key-1",
+                    payload_json={},
+                    attempts=0,
+                    max_attempts=3,
+                    available_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await session.flush()
+
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    session.add(
+                        AgentJob(
+                            id="job_nonnull_dedupe_2",
+                            tenant_id="t_0004",
+                            incident_id=inc_id,
+                            job_type="triage",
+                            status="pending",
+                            thread_id="th-dup-2",
+                            dedupe_key="alert:dup-key-1",
+                            payload_json={},
+                            attempts=0,
+                            max_attempts=3,
+                            available_at=now,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    await session.flush()
+
+            # revoked_tokens PK rejects duplicate jti
+            session.add(
+                RevokedToken(
+                    jti="jti_pk_dup_pg",
+                    tenant_id="t_0004",
+                    revoked_by="admin-1",
+                    reason="test",
+                    expires_at=future,
+                    revoked_at=now,
+                )
+            )
+            await session.flush()
+
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    session.add(
+                        RevokedToken(
+                            jti="jti_pk_dup_pg",
+                            tenant_id="t_0004",
+                            revoked_by="admin-1",
+                            reason="duplicate",
+                            expires_at=future,
+                            revoked_at=now,
+                        )
+                    )
+                    await session.flush()
+
+            await session.commit()
+
+        # Downgrade to 0003_security_blockers drops agent_jobs and revoked_tokens
+        await pg_db.engine.dispose()
+        await _run_alembic(pg_db.url, "downgrade", "0003_security_blockers")
+
+        check_engine = create_async_db_engine(pg_db.url)
+        try:
+            async with check_engine.connect() as conn:
+                assert await conn.scalar(sa.text("SELECT to_regclass('public.agent_jobs')")) is None
+                assert (
+                    await conn.scalar(sa.text("SELECT to_regclass('public.revoked_tokens')"))
+                    is None
+                )
+        finally:
+            await check_engine.dispose()
+
+        await _run_alembic(pg_db.url, "upgrade", "head")
+
+        verify_engine = create_async_db_engine(pg_db.url)
+        try:
+            async with verify_engine.connect() as conn:
+                assert (
+                    await conn.scalar(sa.text("SELECT to_regclass('public.agent_jobs')"))
+                    == "agent_jobs"
+                )
+                assert (
+                    await conn.scalar(sa.text("SELECT to_regclass('public.revoked_tokens')"))
+                    == "revoked_tokens"
+                )
+        finally:
+            await verify_engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 10. Alert Webhook HMAC & Concurrent Dedupe (Zero Orphan Incidents)
+# ---------------------------------------------------------------------------
+
+
+def _sign_pg_alert(raw_body: bytes, secret: str) -> str:
+    digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+async def test_pg_alerts_hmac_and_concurrent_dedupe() -> None:
+    webhook_secret = "pg-alert-webhook-secret-32-bytes-long!"
+    async with build_pg_gateway_env(alert_webhook_secret=webhook_secret) as env:
+        intake_tok = env.mint_jwt(role="intake", sub="pg-intake-alert")
+
+        single_body = json.dumps(
+            {
+                "alert_id": "pg-alert-single",
+                "service": "payments-api",
+                "severity": "sev1",
+                "title": "Single Alert",
+                "description": "HMAC check alert",
+            }
+        ).encode("utf-8")
+
+        async with env.http_client() as client:
+            no_sig = await client.post(
+                "/v1/alerts",
+                headers={
+                    "Authorization": f"Bearer {intake_tok}",
+                    "Content-Type": "application/json",
+                },
+                content=single_body,
+            )
+            assert no_sig.status_code == 401
+
+            bad_sig = await client.post(
+                "/v1/alerts",
+                headers={
+                    "Authorization": f"Bearer {intake_tok}",
+                    "X-Alert-Signature": "sha256=" + ("0" * 64),
+                    "Content-Type": "application/json",
+                },
+                content=single_body,
+            )
+            assert bad_sig.status_code == 401
+
+            ok_single = await client.post(
+                "/v1/alerts",
+                headers={
+                    "Authorization": f"Bearer {intake_tok}",
+                    "X-Alert-Signature": _sign_pg_alert(single_body, webhook_secret),
+                    "Content-Type": "application/json",
+                },
+                content=single_body,
+            )
+            assert ok_single.status_code == 201, ok_single.text
+            assert ok_single.json()["deduplicated"] is False
+
+        race_body = json.dumps(
+            {
+                "alert_id": "pg-alert-race",
+                "service": "payments-api",
+                "severity": "sev1",
+                "title": "Concurrent Race Alert",
+                "description": "Concurrent alert dedupe verification",
+            }
+        ).encode("utf-8")
+        race_sig = _sign_pg_alert(race_body, webhook_secret)
+        barrier = asyncio.Barrier(4)
+
+        async def _send_race_alert() -> httpx.Response:
+            async with env.http_client() as client:
+                await barrier.wait()
+                return await client.post(
+                    "/v1/alerts",
+                    headers={
+                        "Authorization": f"Bearer {intake_tok}",
+                        "X-Alert-Signature": race_sig,
+                        "Content-Type": "application/json",
+                    },
+                    content=race_body,
+                )
+
+        responses = await asyncio.gather(*[_send_race_alert() for _ in range(4)])
+        assert all(resp.status_code in (200, 201) for resp in responses)
+        created_resps = [resp for resp in responses if resp.status_code == 201]
+        dedup_resps = [resp for resp in responses if resp.status_code == 200]
+        assert len(created_resps) == 1
+        assert len(dedup_resps) == 3
+        assert created_resps[0].json()["deduplicated"] is False
+        assert all(resp.json()["deduplicated"] is True for resp in dedup_resps)
+
+        inc_ids = {resp.json()["incident"]["id"] for resp in responses}
+        job_ids = {resp.json()["job"]["id"] for resp in responses}
+        assert len(inc_ids) == 1
+        assert len(job_ids) == 1
+
+        async with env.session_factory() as db_session:
+            inc_count = await db_session.scalar(
+                sa.select(sa.func.count())
+                .select_from(Incident)
+                .where(Incident.title == "Concurrent Race Alert")
+            )
+            job_count = await db_session.scalar(
+                sa.select(sa.func.count())
+                .select_from(AgentJob)
+                .where(AgentJob.dedupe_key == "alert:pg-alert-race")
+            )
+            assert inc_count == 1
+            assert job_count == 1
+
+
+# ---------------------------------------------------------------------------
+# 11. Concurrent Job Claim (SKIP LOCKED), Lease Reclaim & Dead-Letter
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_concurrent_job_claim_skip_locked_and_dead_letter() -> None:
+    async with build_pg_gateway_env() as env:
+        intake_tok = env.mint_jwt(role="intake", sub="pg-intake-claim")
+        worker_tok = env.mint_jwt(role="triage_agent", sub="pg-worker-claim")
+
+        async with env.http_client() as client:
+            for idx in (1, 2):
+                resp = await client.post(
+                    "/v1/alerts",
+                    headers={"Authorization": f"Bearer {intake_tok}"},
+                    json={
+                        "alert_id": f"pg-claim-{idx}",
+                        "service": "payments-api",
+                        "severity": "sev1",
+                        "title": f"Claim race job {idx}",
+                        "description": "SKIP LOCKED verification",
+                    },
+                )
+                assert resp.status_code == 201, resp.text
+
+        barrier = asyncio.Barrier(5)
+
+        async def _claim(idx: int) -> httpx.Response:
+            async with env.http_client() as client:
+                await barrier.wait()
+                return await client.post(
+                    "/v1/jobs/claim",
+                    headers={"Authorization": f"Bearer {worker_tok}"},
+                    json={"worker_id": f"wrk-race-{idx}", "lease_seconds": 60},
+                )
+
+        claim_resps = await asyncio.gather(*[_claim(i) for i in range(5)])
+        claimed = [r for r in claim_resps if r.status_code == 200]
+        empty = [r for r in claim_resps if r.status_code == 204]
+        assert len(claimed) == 2
+        assert len(empty) == 3
+
+        claimed_jobs = [r.json() for r in claimed]
+        assert len({j["id"] for j in claimed_jobs}) == 2
+        assert all(j["attempts"] == 1 for j in claimed_jobs)
+
+        job_1 = claimed_jobs[0]
+        job_2 = claimed_jobs[1]
+        job_1_id = str(job_1["id"])
+        job_2_id = str(job_2["id"])
+        job_2_worker = str(job_2["claimed_by"]).split(":", 1)[1]
+
+        # Complete job_2 so only job_1 goes through lease expiry -> reclaim -> dead_letter
+        async with env.http_client() as client:
+            done_2 = await client.post(
+                f"/v1/jobs/{job_2_id}/complete",
+                headers={"Authorization": f"Bearer {worker_tok}"},
+                json={
+                    "worker_id": job_2_worker,
+                    "outcome": "completed",
+                    "thread_id": str(job_2["thread_id"]),
+                    "result_json": {"status": "completed"},
+                },
+            )
+            assert done_2.status_code == 200, done_2.text
+
+            # Before lease expiry -> nothing available (204)
+            env.clock.advance(30)
+            none_yet = await client.post(
+                "/v1/jobs/claim",
+                headers={"Authorization": f"Bearer {worker_tok}"},
+                json={"worker_id": "wrk-reclaimer", "lease_seconds": 60},
+            )
+            assert none_yet.status_code == 204
+
+            # Past lease expiry -> reclaimed once (attempts=2)
+            env.clock.advance(35)
+            reclaim_2 = await client.post(
+                "/v1/jobs/claim",
+                headers={"Authorization": f"Bearer {worker_tok}"},
+                json={"worker_id": "wrk-reclaimer", "lease_seconds": 60},
+            )
+            assert reclaim_2.status_code == 200
+            assert reclaim_2.json()["id"] == job_1_id
+            assert reclaim_2.json()["attempts"] == 2
+
+            # Past lease expiry -> reclaimed for final attempt (attempts=3 == max_attempts)
+            env.clock.advance(65)
+            reclaim_3 = await client.post(
+                "/v1/jobs/claim",
+                headers={"Authorization": f"Bearer {worker_tok}"},
+                json={"worker_id": "wrk-reclaimer", "lease_seconds": 60},
+            )
+            assert reclaim_3.status_code == 200
+            assert reclaim_3.json()["id"] == job_1_id
+            assert reclaim_3.json()["attempts"] == 3
+
+            # Past lease expiry with max_attempts exhausted -> dead_letter, claim returns 204
+            env.clock.advance(65)
+            after_exhaust = await client.post(
+                "/v1/jobs/claim",
+                headers={"Authorization": f"Bearer {worker_tok}"},
+                json={"worker_id": "wrk-reclaimer", "lease_seconds": 60},
+            )
+            assert after_exhaust.status_code == 204
+
+            fetched_1 = await client.get(
+                f"/v1/jobs/{job_1_id}",
+                headers={"Authorization": f"Bearer {worker_tok}"},
+            )
+            assert fetched_1.status_code == 200
+            assert fetched_1.json()["status"] == "dead_letter"
+
+
+# ---------------------------------------------------------------------------
+# 12. E2E HITL Auto-Resume (Approve, Reject, & Approve-Before-Complete Race)
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_e2e_hitl_auto_resume_and_approve_before_complete_race(
+    tmp_path: Path,
+) -> None:
+    async with build_pg_gateway_env() as env:
+        intake_tok = env.mint_jwt(role="intake", sub="pg-e2e-intake")
+        triage_tok = env.mint_jwt(role="triage_agent", sub="pg-e2e-worker")
+        approver_tok = env.mint_jwt(role="approver", sub="pg-e2e-approver")
+
+        ckpt_settings = GatewaySettings(
+            ENVIRONMENT="test",
+            CHECKPOINT_BACKEND="sqlite",
+            CHECKPOINT_SQLITE_PATH=str(tmp_path / "pg_e2e_ckpt.db"),
+        )
+        mcp_client = McpGatewayClient(
+            gateway_url="http://testserver",
+            jwt_token=triage_tok,
+            asgi_app=env.app,
+        )
+        llm_router = ResilientLLMRouter(primary=ScriptedAdversarialSimulatorAdapter())
+
+        async with open_checkpointer(ckpt_settings) as checkpointer:
+            worker = TriageAgentWorker(
+                mcp_client=mcp_client,
+                llm_router=llm_router,
+                checkpointer=checkpointer,
+            )
+            daemon = AgentWorkerDaemon(
+                worker=worker,
+                mcp_client=mcp_client,
+                worker_id="pg-daemon-1",
+                environment="test",
+                checkpoint_backend="sqlite",
+            )
+
+            # (a) Approve path
+            async with env.http_client() as client:
+                a_resp = await client.post(
+                    "/v1/alerts",
+                    headers={"Authorization": f"Bearer {intake_tok}"},
+                    json={
+                        "alert_id": "pg-e2e-approve",
+                        "service": "payments-api",
+                        "severity": "sev1",
+                        "title": "QueuePool saturation approve",
+                        "description": "HTTP 500 spikes after PR #42",
+                        "repo": "acme/payments-api",
+                        "pr_number": 42,
+                        "trace_id": "tr-pay-9001",
+                        "require_remediation_write": True,
+                    },
+                )
+                assert a_resp.status_code == 201, a_resp.text
+                inc_a_id = str(a_resp.json()["incident"]["id"])
+
+            assert await daemon.run_once() is True
+            assert len(env.github_store.mutations) == 0
+
+            async with env.http_client() as client:
+                pending = await client.get(
+                    "/v1/approvals?status=pending",
+                    headers={"Authorization": f"Bearer {approver_tok}"},
+                )
+                assert pending.status_code == 200
+                apr_a_id = next(
+                    item["id"] for item in pending.json() if item["incident_id"] == inc_a_id
+                )
+                ok_apr = await client.post(
+                    f"/v1/approvals/{apr_a_id}/approve",
+                    headers={"Authorization": f"Bearer {approver_tok}"},
+                    json={"reason": "Approved in Postgres E2E"},
+                )
+                assert ok_apr.status_code == 200
+
+            assert await daemon.run_once() is True
+            assert len(env.github_store.mutations) == 1
+
+            async with env.http_client() as client:
+                inc_a = await client.get(
+                    f"/v1/incidents/{inc_a_id}",
+                    headers={"Authorization": f"Bearer {intake_tok}"},
+                )
+                assert inc_a.status_code == 200
+                assert inc_a.json()["status"] == "triaged"
+                assert isinstance(inc_a.json()["triage_report"], dict)
+
+            # (b) Reject path
+            async with env.http_client() as client:
+                r_resp = await client.post(
+                    "/v1/alerts",
+                    headers={"Authorization": f"Bearer {intake_tok}"},
+                    json={
+                        "alert_id": "pg-e2e-reject",
+                        "service": "payments-api",
+                        "severity": "sev1",
+                        "title": "QueuePool saturation reject",
+                        "description": "HTTP 500 spikes after PR #42",
+                        "repo": "acme/payments-api",
+                        "pr_number": 42,
+                        "trace_id": "tr-pay-9001",
+                        "require_remediation_write": True,
+                    },
+                )
+                assert r_resp.status_code == 201
+                inc_r_id = str(r_resp.json()["incident"]["id"])
+
+            assert await daemon.run_once() is True
+            async with env.http_client() as client:
+                pending = await client.get(
+                    "/v1/approvals?status=pending",
+                    headers={"Authorization": f"Bearer {approver_tok}"},
+                )
+                apr_r_id = next(
+                    item["id"] for item in pending.json() if item["incident_id"] == inc_r_id
+                )
+                rej_resp = await client.post(
+                    f"/v1/approvals/{apr_r_id}/reject",
+                    headers={"Authorization": f"Bearer {approver_tok}"},
+                    json={"reason": "Rejected in Postgres E2E"},
+                )
+                assert rej_resp.status_code == 200
+
+            assert await daemon.run_once() is True
+            assert len(env.github_store.mutations) == 1
+
+            # (c) Race: human approves BEFORE worker calls /complete(outcome="awaiting_approval")
+            async with env.http_client() as client:
+                c_resp = await client.post(
+                    "/v1/alerts",
+                    headers={"Authorization": f"Bearer {intake_tok}"},
+                    json={
+                        "alert_id": "pg-e2e-race",
+                        "service": "payments-api",
+                        "severity": "sev1",
+                        "title": "QueuePool saturation race",
+                        "description": "HTTP 500 spikes after PR #42",
+                        "repo": "acme/payments-api",
+                        "pr_number": 42,
+                        "trace_id": "tr-pay-9001",
+                        "require_remediation_write": True,
+                    },
+                )
+                assert c_resp.status_code == 201
+                inc_c_id = str(c_resp.json()["incident"]["id"])
+
+            claimed = await mcp_client.claim_job(worker_id="pg-race-worker", lease_seconds=120)
+            assert claimed is not None
+            assert claimed.incident_id == inc_c_id
+            payload = dict(claimed.payload_json or {})
+            paused_res = await worker.start_triage(
+                TriageInput(
+                    incident_id=claimed.incident_id,
+                    tenant_id=claimed.tenant_id,
+                    title=str(payload["title"]),
+                    description=str(payload["description"]),
+                    service=str(payload["service"]),
+                    repo=payload.get("repo"),
+                    pr_number=payload.get("pr_number"),
+                    trace_id=payload.get("trace_id"),
+                    require_remediation_write=True,
+                ),
+                thread_id=claimed.thread_id,
+            )
+            assert paused_res.status == "awaiting_approval"
+            assert paused_res.pending_approval is not None
+            apr_c_id = paused_res.pending_approval.approval_id
+
+            # Human approves BEFORE worker reports completion!
+            async with env.http_client() as client:
+                race_apr = await client.post(
+                    f"/v1/approvals/{apr_c_id}/approve",
+                    headers={"Authorization": f"Bearer {approver_tok}"},
+                    json={"reason": "Approved before /complete"},
+                )
+                assert race_apr.status_code == 200
+
+            await mcp_client.complete_job(
+                claimed.id,
+                worker_id="pg-race-worker",
+                outcome="awaiting_approval",
+                thread_id=paused_res.thread_id,
+                pending_approval_id=apr_c_id,
+                result_json=paused_res.model_dump(mode="json"),
+            )
+
+            # /complete detected already-approved state and enqueued resume immediately
+            assert await daemon.run_once() is True
+            assert len(env.github_store.mutations) == 2
+
+            async with env.http_client() as client:
+                inc_c = await client.get(
+                    f"/v1/incidents/{inc_c_id}",
+                    headers={"Authorization": f"Bearer {intake_tok}"},
+                )
+                assert inc_c.status_code == 200
+                assert inc_c.json()["status"] == "triaged"
+
+
+# ---------------------------------------------------------------------------
+# 13. Token Revocation Fail-Closed & Purge Expired
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_token_revocation_fail_closed_and_purge() -> None:
+    async with build_pg_gateway_env() as env:
+        user_tok = env.mint_jwt(role="viewer", sub="viewer-pg-rev", jti="jti-pg-rev-user")
+        other_tok = env.mint_jwt(role="viewer", sub="viewer-pg-other", jti="jti-pg-rev-other")
+        _ = other_tok
+
+        async with env.open_mcp(user_tok) as session:
+            tools = await session.list_tools()
+            assert len(tools.tools) > 0
+
+        async with env.http_client() as client:
+            assert (
+                await client.get("/v1/incidents", headers={"Authorization": f"Bearer {user_tok}"})
+            ).status_code == 200
+
+            # Non-admin cannot revoke another principal's JTI -> 403
+            forbidden = await client.post(
+                "/v1/auth/revoke",
+                headers={"Authorization": f"Bearer {user_tok}"},
+                json={"jti": "jti-pg-rev-other"},
+            )
+            assert forbidden.status_code == 403
+
+            # Caller can revoke own JTI -> 200
+            rev_ok = await client.post(
+                "/v1/auth/revoke",
+                headers={"Authorization": f"Bearer {user_tok}"},
+                json={"reason": "Compromised session"},
+            )
+            assert rev_ok.status_code == 200, rev_ok.text
+            assert rev_ok.json()["jti"] == "jti-pg-rev-user"
+
+            # Immediately returns 401 on BOTH /v1/* and /mcp
+            assert (
+                await client.get("/v1/incidents", headers={"Authorization": f"Bearer {user_tok}"})
+            ).status_code == 401
+            mcp_denied = await client.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {user_tok}",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert mcp_denied.status_code == 401
+
+        # TokenRevocationRepo.purge_expired deletes ONLY expired rows
+        now = env.clock.utc_now()
+        async with env.session_factory() as db_session:
+            rev_repo = TokenRevocationRepo(db_session)
+            await rev_repo.revoke(
+                "jti-pg-expired",
+                "default",
+                "admin-1",
+                now - timedelta(seconds=30),
+                now=now,
+            )
+            await rev_repo.revoke(
+                "jti-pg-active",
+                "default",
+                "admin-1",
+                now + timedelta(hours=1),
+                now=now,
+            )
+            await db_session.commit()
+
+            deleted = await rev_repo.purge_expired(now=now)
+            await db_session.commit()
+            assert deleted == 1
+            assert await rev_repo.is_revoked("jti-pg-expired") is False
+            assert await rev_repo.is_revoked("jti-pg-active") is True
+            assert await rev_repo.is_revoked("jti-pg-rev-user") is True

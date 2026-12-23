@@ -107,6 +107,8 @@ data "aws_iam_policy_document" "gateway_secrets" {
     ]
     resources = [
       aws_secretsmanager_secret.jwt_secret.arn,
+      aws_secretsmanager_secret.agent_client_id.arn,
+      aws_secretsmanager_secret.agent_client_secret.arn,
       aws_secretsmanager_secret.metrics_auth_token.arn,
       aws_secretsmanager_secret.db_password.arn,
       aws_secretsmanager_secret.database_url.arn,
@@ -150,7 +152,8 @@ data "aws_iam_policy_document" "agent_worker_secrets" {
       "secretsmanager:DescribeSecret",
     ]
     resources = [
-      aws_secretsmanager_secret.agent_jwt_token.arn,
+      aws_secretsmanager_secret.agent_client_id.arn,
+      aws_secretsmanager_secret.agent_client_secret.arn,
       aws_secretsmanager_secret.checkpoint_database_url.arn,
       aws_secretsmanager_secret.anthropic_api_key.arn,
       aws_secretsmanager_secret.gemini_api_key.arn,

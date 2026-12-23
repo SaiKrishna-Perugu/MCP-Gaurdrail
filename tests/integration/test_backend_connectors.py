@@ -38,7 +38,7 @@ from apps.mcp_servers.logs_server.backends import (
     validate_trace_id,
 )
 from apps.mcp_servers.runbooks_server import create_app as create_runbooks_app
-from apps.shared.config import GatewaySettings
+from apps.shared.config import GatewaySettings, get_settings
 from apps.shared.db.engine import (
     create_async_db_engine,
     create_session_factory,
@@ -361,7 +361,11 @@ async def test_live_github_backend_all_endpoints_and_ghes() -> None:
     assert backend.is_closed is True
 
 
-async def test_live_github_backend_errors_truncation_redirects_and_lifespan() -> None:
+async def test_live_github_backend_errors_truncation_redirects_and_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    get_settings.cache_clear()
     secret_tok = "test-github-connector-token-secret"
 
     def _error_handler(request: httpx.Request) -> httpx.Response:
@@ -442,12 +446,17 @@ async def test_live_github_backend_errors_truncation_redirects_and_lifespan() ->
         LiveGitHubBackend(token="")
 
     # Starlette lifespan closes owned backend on shutdown
-    app = create_github_app(
-        service_token=TEST_GITHUB_TOKEN,
-    )
-    assert app.state.store is not None
-    with pytest.raises(ValueError, match="not both"):
-        create_github_app(store=app.state.store, backend=backend, service_token=TEST_GITHUB_TOKEN)
+    try:
+        app = create_github_app(
+            service_token=TEST_GITHUB_TOKEN,
+        )
+        assert app.state.store is not None
+        with pytest.raises(ValueError, match="not both"):
+            create_github_app(
+                store=app.state.store, backend=backend, service_token=TEST_GITHUB_TOKEN
+            )
+    finally:
+        get_settings.cache_clear()
 
 
 async def test_build_github_backend_env_override_and_lifespan_close(

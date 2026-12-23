@@ -2,14 +2,19 @@
 
 import asyncio
 import json
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import httpx
 from mcp import ClientSession, types
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel, Field
 
+from apps.shared.contracts import AgentJobDTO
 from apps.shared.telemetry import inject_trace_headers
+
+if TYPE_CHECKING:
+    from apps.agent_worker.auth import AgentTokenProvider
 
 
 class ToolCallResponse(BaseModel):
@@ -117,18 +122,52 @@ class McpGatewayClient:
     def __init__(
         self,
         gateway_url: str,
-        jwt_token: str,
+        jwt_token: str | None = None,
         asgi_app: Any | None = None,
         timeout_seconds: float = 15.0,
+        *,
+        token_provider: "Callable[[], Awaitable[str]] | AgentTokenProvider | None" = None,
     ) -> None:
+        if (jwt_token is None or not jwt_token.strip()) and token_provider is None:
+            raise ValueError("Either jwt_token or token_provider must be provided")
         self._base_url = _normalize_base_url(gateway_url)
         self._mcp_url = _normalize_mcp_url(gateway_url)
         self._jwt_token = jwt_token
+        self._token_provider = token_provider
         self._asgi_app = asgi_app
         self._timeout_seconds = timeout_seconds
 
-    def _client_kwargs(self, extra_headers: dict[str, str] | None = None) -> dict[str, Any]:
-        headers: dict[str, str] = {"Authorization": f"Bearer {self._jwt_token}"}
+    def _supports_refresh(self) -> bool:
+        return bool(
+            self._token_provider is not None
+            and not callable(self._token_provider)
+            and getattr(self._token_provider, "supports_refresh", False)
+        )
+
+    async def _get_token(self) -> str:
+        if self._token_provider is not None:
+            if callable(self._token_provider):
+                return await self._token_provider()
+            return await self._token_provider.get_token()
+        if self._jwt_token is not None:
+            return self._jwt_token
+        raise ValueError("No authentication token configured")
+
+    async def _force_refresh_token(self) -> str | None:
+        if (
+            self._supports_refresh()
+            and self._token_provider is not None
+            and not callable(self._token_provider)
+        ):
+            return await self._token_provider.force_refresh()
+        return None
+
+    def _client_kwargs(
+        self,
+        token: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        headers: dict[str, str] = {"Authorization": f"Bearer {token}"}
         if extra_headers:
             headers.update(extra_headers)
         inject_trace_headers(headers)
@@ -141,12 +180,64 @@ class McpGatewayClient:
             kwargs["httpx_client_factory"] = _make_asgi_client_factory(self._asgi_app)
         return kwargs
 
+    async def _send_control_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str,
+        json_body: dict[str, Any] | None = None,
+        correlation_id: str | None = None,
+    ) -> httpx.Response:
+        headers: dict[str, str] = {"Authorization": f"Bearer {token}"}
+        if correlation_id:
+            headers["X-Correlation-Id"] = correlation_id
+        inject_trace_headers(headers)
+        client_kwargs: dict[str, Any] = {
+            "base_url": self._base_url,
+            "headers": headers,
+            "timeout": self._timeout_seconds,
+        }
+        if self._asgi_app is not None:
+            client_kwargs["transport"] = httpx.ASGITransport(app=self._asgi_app)
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            return await client.request(method, path, json=json_body)
+
+    async def _control_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        correlation_id: str | None = None,
+    ) -> httpx.Response:
+        token = await self._get_token()
+        resp = await self._send_control_request(
+            method,
+            path,
+            token=token,
+            json_body=json_body,
+            correlation_id=correlation_id,
+        )
+        if resp.status_code == 401 and self._supports_refresh():
+            refreshed = await self._force_refresh_token()
+            if refreshed:
+                resp = await self._send_control_request(
+                    method,
+                    path,
+                    token=refreshed,
+                    json_body=json_body,
+                    correlation_id=correlation_id,
+                )
+        return resp
+
     async def list_tools(self) -> list[dict[str, Any]]:
         """Discover visible MCP tools and JSON schemas from the Gateway /mcp endpoint."""
+        token = await self._get_token()
 
         async def _list() -> list[dict[str, Any]]:
             async with (
-                streamablehttp_client(**self._client_kwargs()) as (
+                streamablehttp_client(**self._client_kwargs(token)) as (
                     read_stream,
                     write_stream,
                     _get_session_id,
@@ -177,6 +268,7 @@ class McpGatewayClient:
         correlation_id: str | None = None,
     ) -> ToolCallResponse:
         """Invoke a Gateway MCP tool with scoped Bearer JWT and guardrail headers."""
+        token = await self._get_token()
         extra_headers: dict[str, str] = {}
         if idempotency_key:
             extra_headers["Idempotency-Key"] = idempotency_key
@@ -189,7 +281,7 @@ class McpGatewayClient:
 
         async def _invoke() -> types.CallToolResult:
             async with (
-                streamablehttp_client(**self._client_kwargs(extra_headers)) as (
+                streamablehttp_client(**self._client_kwargs(token, extra_headers)) as (
                     read_stream,
                     write_stream,
                     _get_session_id,
@@ -237,26 +329,107 @@ class McpGatewayClient:
         correlation_id: str | None = None,
     ) -> dict[str, Any]:
         """Report LLM token and cost usage to the Gateway Control Plane."""
-        headers: dict[str, str] = {"Authorization": f"Bearer {self._jwt_token}"}
-        if correlation_id:
-            headers["X-Correlation-Id"] = correlation_id
-        inject_trace_headers(headers)
-        client_kwargs: dict[str, Any] = {
-            "base_url": self._base_url,
-            "headers": headers,
-            "timeout": self._timeout_seconds,
+        resp = await self._control_request(
+            "POST",
+            f"/v1/incidents/{incident_id}/usage",
+            json_body={
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cost_microusd": cost_microusd,
+            },
+            correlation_id=correlation_id,
+        )
+        resp.raise_for_status()
+        data: dict[str, Any] = resp.json()
+        return data
+
+    async def claim_job(
+        self,
+        *,
+        worker_id: str,
+        lease_seconds: int | None = None,
+        correlation_id: str | None = None,
+    ) -> AgentJobDTO | None:
+        """Claim the next eligible job from the Gateway Control Plane queue."""
+        body: dict[str, Any] = {"worker_id": worker_id}
+        if lease_seconds is not None:
+            body["lease_seconds"] = lease_seconds
+        resp = await self._control_request(
+            "POST",
+            "/v1/jobs/claim",
+            json_body=body,
+            correlation_id=correlation_id,
+        )
+        if resp.status_code == 204:
+            return None
+        resp.raise_for_status()
+        return AgentJobDTO.model_validate(resp.json())
+
+    async def heartbeat_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        lease_seconds: int | None = None,
+        correlation_id: str | None = None,
+    ) -> AgentJobDTO:
+        """Renew the active lease for a running job."""
+        body: dict[str, Any] = {"worker_id": worker_id}
+        if lease_seconds is not None:
+            body["lease_seconds"] = lease_seconds
+        resp = await self._control_request(
+            "POST",
+            f"/v1/jobs/{job_id}/heartbeat",
+            json_body=body,
+            correlation_id=correlation_id,
+        )
+        resp.raise_for_status()
+        return AgentJobDTO.model_validate(resp.json())
+
+    async def complete_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        outcome: str,
+        thread_id: str,
+        pending_approval_id: str | None = None,
+        result_json: dict[str, Any] | None = None,
+        correlation_id: str | None = None,
+    ) -> AgentJobDTO:
+        """Report completion or awaiting_approval state for a claimed job."""
+        body: dict[str, Any] = {
+            "worker_id": worker_id,
+            "outcome": outcome,
+            "thread_id": thread_id,
         }
-        if self._asgi_app is not None:
-            client_kwargs["transport"] = httpx.ASGITransport(app=self._asgi_app)
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.post(
-                f"/v1/incidents/{incident_id}/usage",
-                json={
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "cost_microusd": cost_microusd,
-                },
-            )
-            resp.raise_for_status()
-            data: dict[str, Any] = resp.json()
-            return data
+        if pending_approval_id is not None:
+            body["pending_approval_id"] = pending_approval_id
+        if result_json is not None:
+            body["result_json"] = result_json
+        resp = await self._control_request(
+            "POST",
+            f"/v1/jobs/{job_id}/complete",
+            json_body=body,
+            correlation_id=correlation_id,
+        )
+        resp.raise_for_status()
+        return AgentJobDTO.model_validate(resp.json())
+
+    async def fail_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        error_message: str,
+        correlation_id: str | None = None,
+    ) -> AgentJobDTO:
+        """Report an execution failure for a claimed job."""
+        resp = await self._control_request(
+            "POST",
+            f"/v1/jobs/{job_id}/fail",
+            json_body={"worker_id": worker_id, "error_message": error_message},
+            correlation_id=correlation_id,
+        )
+        resp.raise_for_status()
+        return AgentJobDTO.model_validate(resp.json())

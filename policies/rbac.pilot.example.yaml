@@ -1,0 +1,171 @@
+# ==============================================================================
+# MCP-Guardrail Real-Repo Read-Only Pilot Policy Example
+# ==============================================================================
+# Recommended 2-env-var workflow for safe first-day production pilots:
+#   POLICY_ALLOWED_REPOS="myorg/pilot-service,myorg/shared-lib"
+#   POLICY_READ_ONLY_MODE=true
+#
+# When POLICY_ALLOWED_REPOS and POLICY_READ_ONLY_MODE=true are set on the Gateway:
+#   1. All `github__*` allow rules are dynamically scoped to the exact repos listed
+#      in POLICY_ALLOWED_REPOS (anchored regex, fail-closed on invalid entries).
+#   2. All mutating / write tools (github__post_pr_comment, github__create_issue,
+#      github__merge_pr, github__update_branch_protection) are hidden from
+#      tools/list and unconditionally denied with rule_id="read-only-pilot-mode"
+#      even if an approval_id is supplied.
+#
+# Copy this file only if you also want custom role budgets/rate limits; otherwise
+# policies/rbac.yaml + POLICY_ALLOWED_REPOS + POLICY_READ_ONLY_MODE=true works
+# out of the box without editing YAML.
+# ==============================================================================
+
+version: 1
+default_effect: deny
+
+defaults:
+  approval_ttl_seconds: 900
+  idempotency_ttl_seconds: 86400
+  idempotency_in_progress_lease_seconds: 60
+  idempotency_reconcile_grace_seconds: 10
+  rate_limit_rpm: 60
+  max_tool_calls_per_incident: 20
+  max_cost_microusd_per_incident: 500000
+  max_daily_tool_calls_per_agent: 100
+  max_daily_cost_microusd_per_agent: 2000000
+  max_daily_tool_calls_per_tenant: 500
+  max_daily_cost_microusd_per_tenant: 10000000
+
+roles:
+  viewer:
+    description: Read-only observability, GitHub inspection, and runbook lookup access.
+    control_plane_permissions:
+      - incidents:read
+      - approvals:read
+      - audit:read
+    rules:
+      - rule_id: viewer-allow-logs-read
+        effect: allow
+        tools:
+          - logs__query_logs
+          - logs__get_trace
+          - logs__list_services
+        risk_level: low
+      - rule_id: viewer-allow-github-read
+        effect: allow
+        tools:
+          - github__get_pr
+          - github__get_pr_diff
+          - github__list_recent_commits
+          - github__list_pr_comments
+        risk_level: low
+      - rule_id: viewer-allow-runbooks-read
+        effect: allow
+        tools:
+          - runbooks__search_runbooks
+          - runbooks__get_runbook
+        risk_level: low
+
+  triage_agent:
+    description: Read-only pilot SRE triage agent scoped by POLICY_ALLOWED_REPOS + POLICY_READ_ONLY_MODE=true.
+    require_incident_id: true
+    control_plane_permissions:
+      - incidents:read
+      - incidents:report_usage
+      - approvals:read
+      - jobs:claim
+      - jobs:update
+      - jobs:read
+    rules:
+      - rule_id: triage-deny-writes-pilot
+        effect: deny
+        tools:
+          - github__post_pr_comment
+          - github__create_issue
+          - github__merge_pr
+          - github__update_branch_protection
+        reason: Pilot policy permits read-only triage only.
+      - rule_id: triage-allow-logs-query
+        effect: allow
+        tools:
+          - logs__query_logs
+        risk_level: low
+        arg_constraints:
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+      - rule_id: triage-allow-logs-trace-and-services
+        effect: allow
+        tools:
+          - logs__get_trace
+          - logs__list_services
+        risk_level: low
+      - rule_id: triage-allow-github-read
+        effect: allow
+        tools:
+          - github__get_pr
+          - github__get_pr_diff
+          - github__list_recent_commits
+          - github__list_pr_comments
+        risk_level: low
+        arg_constraints:
+          repo:
+            type: string
+            # Overridden at runtime when POLICY_ALLOWED_REPOS is set
+            pattern: "^myorg/pilot-service$"
+      - rule_id: triage-allow-runbooks-search
+        effect: allow
+        tools:
+          - runbooks__search_runbooks
+        risk_level: low
+        arg_constraints:
+          top_k:
+            type: integer
+            minimum: 1
+            maximum: 10
+      - rule_id: triage-allow-runbooks-get
+        effect: allow
+        tools:
+          - runbooks__get_runbook
+        risk_level: low
+
+  intake:
+    description: Incident and alert webhook intake role.
+    control_plane_permissions:
+      - incidents:read
+      - incidents:create
+      - incidents:update
+      - jobs:read
+    rules: []
+
+  approver:
+    description: Human reviewer role for control-plane inspection and approvals.
+    control_plane_permissions:
+      - incidents:read
+      - approvals:read
+      - approvals:approve
+      - approvals:reject
+      - audit:read
+    constraints:
+      forbid_self_approval: true
+    rules: []
+
+  admin:
+    description: Full control-plane administration and cryptographic audit verification.
+    control_plane_permissions:
+      - incidents:read
+      - incidents:create
+      - incidents:update
+      - jobs:read
+      - approvals:read
+      - approvals:request
+      - approvals:approve
+      - approvals:reject
+      - audit:read
+      - audit:verify
+      - metrics:read
+      - policy:read
+      - policy:reload
+      - auth:revoke
+    constraints:
+      forbid_self_approval: true
+    rules: []

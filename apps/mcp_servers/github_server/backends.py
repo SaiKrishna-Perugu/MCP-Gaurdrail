@@ -1402,8 +1402,16 @@ def build_github_backend(settings: GatewaySettings | None = None) -> GitHubBacke
     environment = (os.getenv("ENVIRONMENT") or cfg.ENVIRONMENT).strip().lower()
     allow_http = environment != "production"
     backend_kind = (os.getenv("GITHUB_BACKEND") or cfg.GITHUB_BACKEND).strip().lower()
+    allow_mock = (
+        os.getenv("ALLOW_MOCK_BACKENDS") or str(cfg.ALLOW_MOCK_BACKENDS)
+    ).strip().lower() in {"1", "true", "yes"}
 
     if backend_kind == "mock":
+        if environment == "production" and not allow_mock:
+            raise ValueError(
+                "GITHUB_BACKEND='mock' is forbidden in production unless "
+                "ALLOW_MOCK_BACKENDS=true; configure GITHUB_BACKEND='live' with GITHUB_TOKEN"
+            )
         return MockGitHubBackend()
 
     if backend_kind == "live":

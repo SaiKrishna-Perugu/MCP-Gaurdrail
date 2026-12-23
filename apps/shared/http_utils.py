@@ -1,7 +1,9 @@
-"""Shared SSRF-safe base URL validation for outbound connectors and JWKS clients."""
+"""Shared SSRF-safe base URL validation and bounded HTTP reads."""
 
 import ipaddress
 from urllib.parse import urlsplit, urlunsplit
+
+import httpx
 
 _BLOCKED_HOSTS: frozenset[str] = frozenset(
     {
@@ -65,3 +67,32 @@ def validate_base_url(raw_url: str, *, allow_http: bool = False) -> str:
 
     normalized_path = parsed.path.rstrip("/")
     return urlunsplit((scheme, parsed.netloc, normalized_path, "", ""))
+
+
+async def read_bounded_response(
+    response: httpx.Response,
+    *,
+    max_bytes: int = 262_144,
+    label: str = "response",
+) -> bytes:
+    """Stream an httpx.Response body enforcing a strict byte ceiling."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+
+    raw_len = response.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            if int(raw_len) > max_bytes:
+                raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+        except ValueError as exc:
+            if "exceeds maximum" in str(exc):
+                raise
+
+    buf = bytearray()
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+        buf.extend(chunk)
+    return bytes(buf)

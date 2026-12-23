@@ -811,10 +811,18 @@ def build_logs_backend(settings: GatewaySettings | None = None) -> LogsBackend:
     environment = (os.getenv("ENVIRONMENT") or cfg.ENVIRONMENT).strip().lower()
     allow_http = environment != "production"
     backend_kind = (os.getenv("LOGS_BACKEND") or cfg.LOGS_BACKEND).strip().lower()
+    allow_mock = (
+        os.getenv("ALLOW_MOCK_BACKENDS") or str(cfg.ALLOW_MOCK_BACKENDS)
+    ).strip().lower() in {"1", "true", "yes"}
     timeout_seconds = float(os.getenv("LOGS_TIMEOUT_SECONDS") or cfg.LOGS_TIMEOUT_SECONDS)
     max_response_bytes = int(os.getenv("LOGS_MAX_RESPONSE_BYTES") or cfg.LOGS_MAX_RESPONSE_BYTES)
 
     if backend_kind == "mock":
+        if environment == "production" and not allow_mock:
+            raise ValueError(
+                "LOGS_BACKEND='mock' is forbidden in production unless "
+                "ALLOW_MOCK_BACKENDS=true; configure LOGS_BACKEND='datadog' or 'opensearch'"
+            )
         return MockLogsBackend()
 
     if backend_kind == "datadog":

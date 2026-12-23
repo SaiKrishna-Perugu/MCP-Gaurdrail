@@ -20,6 +20,10 @@ MAX_SERVICE_LEN = 128
 MAX_TITLE_LEN = 256
 MAX_DESCRIPTION_LEN = 8192
 MAX_REASON_LEN = 1024
+MAX_WORKER_ID_LEN = 64
+MAX_DEDUPE_KEY_LEN = 128
+MAX_THREAD_ID_LEN = 128
+MAX_ERROR_MSG_LEN = 2048
 
 
 class ErrorCode(StrEnum):
@@ -46,6 +50,7 @@ class ErrorCode(StrEnum):
     DOWNSTREAM_ERROR = "DOWNSTREAM_ERROR"
     INJECTION_DETECTED = "INJECTION_DETECTED"
     NOT_FOUND = "NOT_FOUND"
+    CONFLICT = "CONFLICT"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
@@ -57,6 +62,24 @@ class ApprovalStatus(StrEnum):
     REJECTED = "rejected"
     CONSUMED = "consumed"
     EXPIRED = "expired"
+
+
+class AgentJobStatus(StrEnum):
+    """Lifecycle states for durable incident triage/resume jobs."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    AWAITING_APPROVAL = "awaiting_approval"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    DEAD_LETTER = "dead_letter"
+
+
+class AgentJobType(StrEnum):
+    """Supported job types in the durable agent worker queue."""
+
+    TRIAGE = "triage"
+    RESUME = "resume"
 
 
 class GuardrailError(Exception):
@@ -117,6 +140,7 @@ class Principal(BaseModel):
     email: str | None = None
     jti: str | None = None
     correlation_id: str | None = None
+    token_exp: datetime | None = None
 
 
 class PolicyDecision(BaseModel):
@@ -185,6 +209,38 @@ class IncidentDTO(BaseModel):
     triage_report: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class AgentJobDTO(BaseModel):
+    """Durable agent job data transfer object."""
+
+    id: str
+    tenant_id: str
+    incident_id: str
+    job_type: str
+    status: str
+    thread_id: str
+    approval_id: str | None = None
+    approval_decision: str | None = None
+    dedupe_key: str | None = None
+    payload_json: dict[str, Any] = Field(default_factory=dict)
+    result_json: dict[str, Any] | None = None
+    error_message: str | None = None
+    claimed_by: str | None = None
+    lease_expires_at: datetime | None = None
+    attempts: int = 0
+    max_attempts: int = 3
+    available_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+
+class AlertIntakeResponse(BaseModel):
+    """Response returned by alert intake creating or deduplicating an incident and job."""
+
+    incident: IncidentDTO
+    job: AgentJobDTO
+    deduplicated: bool
 
 
 class TriageReport(BaseModel):

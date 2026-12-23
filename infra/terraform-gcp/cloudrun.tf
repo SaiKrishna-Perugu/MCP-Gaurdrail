@@ -143,6 +143,10 @@ resource "google_cloud_run_v2_service" "logs_server" {
         name  = "LOGS_BACKEND"
         value = var.logs_backend
       }
+      env {
+        name  = "ALLOW_MOCK_BACKENDS"
+        value = tostring(var.allow_mock_backends)
+      }
 
       env {
         name = "MCP_LOGS_SERVICE_TOKEN"
@@ -310,6 +314,10 @@ resource "google_cloud_run_v2_service" "github_server" {
       env {
         name  = "GITHUB_BACKEND"
         value = var.github_backend
+      }
+      env {
+        name  = "ALLOW_MOCK_BACKENDS"
+        value = tostring(var.allow_mock_backends)
       }
       env {
         name  = "GITHUB_API_BASE_URL"
@@ -552,6 +560,17 @@ resource "google_cloud_run_v2_service" "gateway" {
         value = "policies/rbac.yaml"
       }
       env {
+        name  = "POLICY_READ_ONLY_MODE"
+        value = tostring(var.policy_read_only_mode)
+      }
+      dynamic "env" {
+        for_each = var.policy_allowed_repos != "" ? [1] : []
+        content {
+          name  = "POLICY_ALLOWED_REPOS"
+          value = var.policy_allowed_repos
+        }
+      }
+      env {
         name  = "JWT_ALGORITHM"
         value = "HS256"
       }
@@ -562,6 +581,10 @@ resource "google_cloud_run_v2_service" "gateway" {
       env {
         name  = "JWT_AUDIENCE"
         value = var.jwt_audience
+      }
+      env {
+        name  = "MAX_TOKEN_TTL_SECONDS"
+        value = tostring(var.max_token_ttl_seconds)
       }
       env {
         name  = "MCP_USE_GCP_ID_TOKEN"
@@ -585,6 +608,24 @@ resource "google_cloud_run_v2_service" "gateway" {
         value_source {
           secret_key_ref {
             secret  = google_secret_manager_secret.jwt_secret.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "AGENT_CLIENT_ID"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.agent_client_id.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "AGENT_CLIENT_SECRET"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.agent_client_secret.secret_id
             version = "latest"
           }
         }
@@ -679,7 +720,7 @@ resource "google_cloud_run_v2_job" "agent_worker" {
 
       containers {
         image = var.container_image
-        args  = ["python", "-m", "apps.agent_worker.worker"]
+        args  = ["python", "-m", "apps.agent_worker.worker", "serve", "--max-idle-seconds", "60"]
 
         resources {
           limits = {
@@ -725,6 +766,10 @@ resource "google_cloud_run_v2_job" "agent_worker" {
           value = var.llm_fallback_provider
         }
         env {
+          name  = "ANTHROPIC_MODEL"
+          value = var.anthropic_model
+        }
+        env {
           name  = "JWT_ALGORITHM"
           value = "HS256"
         }
@@ -740,12 +785,25 @@ resource "google_cloud_run_v2_job" "agent_worker" {
           name  = "GATEWAY_URL"
           value = google_cloud_run_v2_service.gateway[0].uri
         }
+        env {
+          name  = "AGENT_TOKEN_URL"
+          value = "${google_cloud_run_v2_service.gateway[0].uri}/v1/auth/token"
+        }
 
         env {
-          name = "AGENT_JWT_TOKEN"
+          name = "AGENT_CLIENT_ID"
           value_source {
             secret_key_ref {
-              secret  = google_secret_manager_secret.agent_jwt_token.secret_id
+              secret  = google_secret_manager_secret.agent_client_id.secret_id
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name = "AGENT_CLIENT_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.agent_client_secret.secret_id
               version = "latest"
             }
           }

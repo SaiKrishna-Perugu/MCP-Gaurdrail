@@ -138,6 +138,41 @@ h1 {
   flex-wrap: wrap;
 }
 
+.auth-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-sso-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.auth-sso-row a.btn {
+  text-decoration: none;
+  display: inline-block;
+}
+
+.auth-details {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+
+.auth-summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  user-select: none;
+}
+
+.auth-details[open] .auth-summary {
+  margin-bottom: 10px;
+}
+
 .auth-controls {
   display: flex;
   align-items: center;

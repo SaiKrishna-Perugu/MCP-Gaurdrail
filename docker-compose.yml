@@ -75,6 +75,7 @@ services:
       MCP_SERVER_HOST: "0.0.0.0"
       PORT: "8001"
       MCP_LOGS_SERVICE_TOKEN: ${MCP_LOGS_SERVICE_TOKEN:-${LOGS_SERVICE_TOKEN:-local-dev-logs-service-token-change-me}}
+      ALLOW_MOCK_BACKENDS: ${ALLOW_MOCK_BACKENDS:-true}
       LOGS_BACKEND: ${LOGS_BACKEND:-mock}
       LOGS_TIMEOUT_SECONDS: ${LOGS_TIMEOUT_SECONDS:-15.0}
       LOGS_MAX_RESPONSE_BYTES: ${LOGS_MAX_RESPONSE_BYTES:-1048576}
@@ -123,6 +124,7 @@ services:
       MCP_SERVER_HOST: "0.0.0.0"
       PORT: "8002"
       MCP_GITHUB_SERVICE_TOKEN: ${MCP_GITHUB_SERVICE_TOKEN:-${GITHUB_SERVICE_TOKEN:-local-dev-github-service-token-change-me}}
+      ALLOW_MOCK_BACKENDS: ${ALLOW_MOCK_BACKENDS:-true}
       GITHUB_BACKEND: ${GITHUB_BACKEND:-mock}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
@@ -219,12 +221,23 @@ services:
       GATEWAY_HOST: "0.0.0.0"
       PORT: "8000"
       POLICY_PATH: ${POLICY_PATH:-policies/rbac.yaml}
+      POLICY_ALLOWED_REPOS: ${POLICY_ALLOWED_REPOS:-}
+      POLICY_READ_ONLY_MODE: ${POLICY_READ_ONLY_MODE:-false}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mcp_guardrail}:${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to a random >=32-char string}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       JWT_ISSUER: ${JWT_ISSUER:-mcp-guardrail}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-mcp-guardrail-gateway}
+      MAX_TOKEN_TTL_SECONDS: ${MAX_TOKEN_TTL_SECONDS:-3600}
       METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:-}
+      ALERT_WEBHOOK_SECRET: ${ALERT_WEBHOOK_SECRET:-}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
+      AGENT_CLIENT_ID: ${AGENT_CLIENT_ID:-}
+      AGENT_CLIENT_SECRET: ${AGENT_CLIENT_SECRET:-}
+      AGENT_WORKLOAD_CLIENTS_JSON: ${AGENT_WORKLOAD_CLIENTS_JSON:-}
       MCP_LOGS_URL: http://logs-server:8001/mcp
       MCP_GITHUB_URL: http://github-server:8002/mcp
       MCP_RUNBOOKS_URL: http://runbooks-server:8003/mcp
@@ -303,21 +316,19 @@ services:
       CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL:-postgresql://${CHECKPOINT_POSTGRES_USER:-mcp_checkpoint}:${CHECKPOINT_POSTGRES_PASSWORD:-local-dev-checkpoint-password-change-me}@checkpoint-postgres:5432/${CHECKPOINT_POSTGRES_DB:-mcp_checkpoint}}
       CHECKPOINT_SQLITE_PATH: ${CHECKPOINT_SQLITE_PATH:-/tmp/mcp_guardrail_checkpoints.db}
       AGENT_JWT_TOKEN: ${AGENT_JWT_TOKEN:-}
+      AGENT_CLIENT_ID: ${AGENT_CLIENT_ID:-}
+      AGENT_CLIENT_SECRET: ${AGENT_CLIENT_SECRET:-}
+      AGENT_TOKEN_URL: ${AGENT_TOKEN_URL:-http://gateway:8000/v1/auth/token}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       JWT_ISSUER: ${JWT_ISSUER:-mcp-guardrail}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-mcp-guardrail-gateway}
       LLM_PRIMARY_PROVIDER: ${LLM_PRIMARY_PROVIDER:-anthropic}
       LLM_FALLBACK_PROVIDER: ${LLM_FALLBACK_PROVIDER:-gemini}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-local-dev-placeholder-anthropic-key}
-      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-3-5-sonnet-latest}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-5-6}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-local-dev-placeholder-gemini-key}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
-    command:
-      [
-        "python",
-        "-c",
-        "import signal, time; signal.pause() if hasattr(signal, 'pause') else time.sleep(31536000)",
-      ]
+    command: ["python", "-m", "apps.agent_worker.worker", "serve"]
 
   prometheus:
     image: prom/prometheus:v2.55.1
