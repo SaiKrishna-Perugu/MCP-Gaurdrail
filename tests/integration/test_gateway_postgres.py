@@ -2490,6 +2490,7 @@ async def test_pg_dr_drill_export_restore_and_rollback(tmp_path: Path) -> None:
                     updated_at=now,
                 )
             )
+            await session.flush()
             session.add(
                 AgentJob(
                     id="job_pg_dr_1",
