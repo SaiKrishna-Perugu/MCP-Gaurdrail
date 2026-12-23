@@ -60,6 +60,24 @@ resource "google_compute_firewall" "allow_postgres_egress" {
   }
 }
 
+resource "google_compute_firewall" "allow_redis_egress" {
+  count       = var.enable_redis ? 1 : 0
+  project     = var.project_id
+  name        = "${local.name_prefix}-allow-redis-egress"
+  network     = google_compute_network.main.name
+  direction   = "EGRESS"
+  priority    = 1005
+  description = "Allow Memorystore Redis/TLS (6378, 6379) egress from tagged Gateway workloads to PSA range"
+
+  target_tags        = ["mcp-redis-client"]
+  destination_ranges = ["10.41.0.0/20"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["6378", "6379"]
+  }
+}
+
 resource "google_compute_firewall" "allow_https_egress" {
   project     = var.project_id
   name        = "${local.name_prefix}-allow-https-egress"

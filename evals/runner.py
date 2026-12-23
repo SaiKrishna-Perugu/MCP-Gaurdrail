@@ -205,6 +205,8 @@ async def _isolated_eval_env(
                 ENVIRONMENT="test",
                 JWT_SECRET=_EVAL_JWT_SECRET,
                 MAX_REQUEST_BYTES=262144,
+                REAPER_ENABLED=False,
+                DOWNSTREAM_REDISCOVERY_INTERVAL_SECONDS=0.0,
             )
             gateway_app = create_gateway_app(
                 settings=settings,

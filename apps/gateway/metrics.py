@@ -53,6 +53,21 @@ class GatewayMetrics:
             labelnames=["server"],
             registry=self.registry,
         )
+        self.circuit_breaker_backend_errors_total = Counter(
+            "mcp_gateway_circuit_breaker_backend_errors_total",
+            (
+                "Total Redis circuit breaker backend errors triggering fallback "
+                "or fail-closed rejection."
+            ),
+            labelnames=["server"],
+            registry=self.registry,
+        )
+        self.reaper_recovered_total = Counter(
+            "mcp_gateway_reaper_recovered_total",
+            "Total stuck or expired records recovered or purged by the background reaper.",
+            labelnames=["kind"],
+            registry=self.registry,
+        )
         self.tool_latency_seconds = Histogram(
             "mcp_gateway_tool_latency_seconds",
             "End-to-end latency of allowed downstream MCP tool calls in seconds.",

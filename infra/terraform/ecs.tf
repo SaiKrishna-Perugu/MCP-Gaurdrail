@@ -61,7 +61,7 @@ resource "aws_lb_target_group" "gateway" {
 
   health_check {
     enabled             = true
-    path                = "/healthz"
+    path                = "/readyz"
     port                = "traffic-port"
     protocol            = "HTTP"
     healthy_threshold   = 2

@@ -12,7 +12,7 @@ resource "google_sql_database_instance" "postgres" {
   settings {
     tier              = var.cloudsql_tier
     edition           = "ENTERPRISE"
-    availability_type = "ZONAL"
+    availability_type = var.cloudsql_availability_type
     disk_size         = var.cloudsql_disk_gb
     disk_type         = "PD_SSD"
     disk_autoresize   = true
@@ -32,6 +32,11 @@ resource "google_sql_database_instance" "postgres" {
       point_in_time_recovery_enabled = true
       start_time                     = "03:00"
       transaction_log_retention_days = 7
+
+      backup_retention_settings {
+        retained_backups = var.cloudsql_retained_backups
+        retention_unit   = "COUNT"
+      }
     }
 
     database_flags {
@@ -71,7 +76,7 @@ resource "google_sql_database_instance" "checkpoint_postgres" {
   settings {
     tier              = var.cloudsql_tier
     edition           = "ENTERPRISE"
-    availability_type = "ZONAL"
+    availability_type = var.cloudsql_availability_type
     disk_size         = var.cloudsql_disk_gb
     disk_type         = "PD_SSD"
     disk_autoresize   = true
@@ -91,6 +96,11 @@ resource "google_sql_database_instance" "checkpoint_postgres" {
       point_in_time_recovery_enabled = true
       start_time                     = "03:30"
       transaction_log_retention_days = 7
+
+      backup_retention_settings {
+        retained_backups = var.cloudsql_retained_backups
+        retention_unit   = "COUNT"
+      }
     }
 
     database_flags {

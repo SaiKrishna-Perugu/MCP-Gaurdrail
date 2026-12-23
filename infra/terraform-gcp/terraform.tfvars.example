@@ -9,10 +9,27 @@ environment  = "prod"
 
 container_image = "us-central1-docker.pkg.dev/my-gcp-project-id/mcp-guardrail/mcp-guardrail:v0.1.0"
 
-cloudsql_tier                = "db-f1-micro"
-cloudsql_disk_gb             = 10
+# Production HA defaults (for low-cost dev/sandbox, set cloudsql_tier="db-f1-micro",
+# cloudsql_disk_gb=10, cloudsql_availability_type="ZONAL", gateway_min_instances=0,
+# mcp_server_min_instances=0).
+cloudsql_tier                = "db-custom-2-4096"
+cloudsql_disk_gb             = 20
+cloudsql_availability_type   = "REGIONAL"
+cloudsql_retained_backups    = 14
 cloudsql_deletion_protection = true
 separate_checkpoint_instance = false
+
+gateway_min_instances        = 2
+gateway_max_instances        = 6
+mcp_server_min_instances     = 1
+mcp_server_max_instances     = 4
+ready_require_all_downstream = true
+
+# Optional Memorystore for Redis (STANDARD_HA + TLS SERVER_AUTHENTICATION + AUTH).
+enable_redis         = false
+redis_tier           = "STANDARD_HA"
+redis_memory_size_gb = 1
+redis_auth_enabled   = true
 
 enable_cloud_nat              = false
 cloud_run_deletion_protection = true

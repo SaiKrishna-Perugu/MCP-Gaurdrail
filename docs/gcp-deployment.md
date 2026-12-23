@@ -44,27 +44,57 @@ flowchart LR
 
 | Capability | AWS (`infra/terraform/`) | Google Cloud (`infra/terraform-gcp/`) |
 | :--- | :--- | :--- |
-| **Compute** | ECS Fargate (5 always-on services) | Cloud Run v2 Services (`min=0, max=2`) + Cloud Run v2 Jobs (`migrate`, `agent-worker`) |
+| **Compute** | ECS Fargate (5 always-on services) | Cloud Run v2 Services (HA defaults: Gateway `min=2, max=6`; south servers `min=1, max=4`) + Cloud Run v2 Jobs (`migrate`, `agent-worker`) |
 | **Container Registry** | Amazon ECR + PrivateLink VPC Endpoints | Artifact Registry (`DOCKER`) |
-| **Network Isolation** | `public`, `north_private`, `south_isolated` (no NAT) | Custom VPC (`north` `10.40.10.0/24`, `south` `10.40.20.0/24`) + Direct VPC Egress + tag-scoped firewall (`5432`, `443`) + optional Cloud NAT (`enable_cloud_nat = false`) |
+| **Network Isolation** | `public`, `north_private`, `south_isolated` (no NAT) | Custom VPC (`north` `10.40.10.0/24`, `south` `10.40.20.0/24`) + Direct VPC Egress + tag-scoped firewall (`5432`, `6378-6379` when Redis enabled, `443`) + optional Cloud NAT (`enable_cloud_nat = false`) |
 | **South Service Auth** | Cloud Map private DNS + SG + `X-Gateway-Service-Token` | `INGRESS_TRAFFIC_INTERNAL_ONLY` + `roles/run.invoker` (`X-Serverless-Authorization`) + `X-Gateway-Service-Token` |
-| **Database** | Dual KMS-encrypted RDS PostgreSQL 16.4 (`rds.force_ssl=1`) | Private-IP Cloud SQL PostgreSQL 16 (`pgvector`, `ENCRYPTED_ONLY`, PITR, `separate_checkpoint_instance` toggle) |
+| **Database** | Dual KMS-encrypted RDS PostgreSQL 16.4 (`rds.force_ssl=1`) | Private-IP Cloud SQL PostgreSQL 16 (`pgvector`, `ENCRYPTED_ONLY`, `REGIONAL` HA, 14 retained backups + PITR, `separate_checkpoint_instance` toggle) |
+| **Distributed State (Optional)** | ElastiCache Redis | Opt-in Memorystore for Redis (`enable_redis = true`, `STANDARD_HA`, `REDIS_7_0`, `SERVER_AUTHENTICATION` TLS + AUTH) |
 | **Secrets** | 15 KMS-encrypted Secrets Manager containers | 14 Secret Manager containers populated out-of-band via `scripts/gcp_bootstrap_secrets.py` |
 | **LLM Inference** | `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | Vertex AI via ADC (`GEMINI_USE_VERTEXAI=true`, `GEMINI_USE_ADC=true`, `roles/aiplatform.user`) + optional Anthropic fallback |
 
 ---
 
-## 3. Estimated Idle Cost (~$9–$12/month)
+## 3. Production HA Sizing vs. Low-Cost Dev/Sandbox Overrides
 
-| Resource | Configuration | Estimated Idle Monthly Cost |
+The Terraform blueprint defaults to **production HA** sizing (`cloudsql_tier = "db-custom-2-4096"`, `cloudsql_availability_type = "REGIONAL"`, `cloudsql_disk_gb = 20`, `cloudsql_retained_backups = 14`, `gateway_min_instances = 2` / `max = 6`, `mcp_server_min_instances = 1` / `max = 4`, `ready_require_all_downstream = true`).
+
+### Low-Cost Dev / Sandbox Overrides (~$9–$12/month idle)
+
+For non-production sandboxes, override the HA variables in `terraform.tfvars`:
+
+```hcl
+cloudsql_tier              = "db-f1-micro"
+cloudsql_disk_gb           = 10
+cloudsql_availability_type = "ZONAL"
+gateway_min_instances      = 0
+mcp_server_min_instances   = 0
+enable_redis               = false
+```
+
+With scale-to-zero (`min_instance_count = 0`) and a zonal `db-f1-micro` Cloud SQL instance:
+
+| Resource | Low-Cost Sandbox Configuration | Estimated Idle Monthly Cost |
 | :--- | :--- | ---: |
 | **Cloud Run v2 (`gateway`, 3 MCP servers, 2 jobs)** | `min_instance_count = 0` (scale-to-zero) | $0.00 |
 | **Cloud SQL PostgreSQL 16 (`postgres`)** | `db-f1-micro`, Zonal, 10 GB PD-SSD, private IP | ~$9.00 – $11.00 |
 | **Cloud NAT (`enable_cloud_nat = false`)** | Disabled by default (`mock` mode uses Private Google Access) | $0.00 |
-| **Artifact Registry & Secret Manager** | Single image + 14 secret containers | ~$0.20 – $1.00 |
+| **Artifact Registry & Secret Manager** | Single image + Secret Manager containers | ~$0.20 – $1.00 |
 | **Total Idle Baseline** | | **~$9 – $12 / month** |
 
-> Enabling `separate_checkpoint_instance = true` adds a second Cloud SQL instance (~$9–$11/mo at `db-f1-micro`), and enabling `enable_cloud_nat = true` (needed only when running live SaaS connectors such as GitHub/Datadog/OpenSearch from VPC-egress services) adds Cloud NAT hourly + per-GB charges.
+> Enabling `separate_checkpoint_instance = true` adds a second Cloud SQL instance, and enabling `enable_cloud_nat = true` (needed only when running live SaaS connectors such as GitHub/Datadog/OpenSearch from VPC-egress services) adds Cloud NAT hourly + per-GB charges.
+
+### Optional Memorystore for Redis (`enable_redis = true`)
+
+To enable distributed Redis rate limiting and circuit breaking across Gateway replicas (`RATE_LIMIT_BACKEND=redis`, `CIRCUIT_BREAKER_BACKEND=redis`):
+
+1. Set `enable_redis = true` (defaults: `redis_tier = "STANDARD_HA"`, `redis_memory_size_gb = 1`, `redis_auth_enabled = true`, `transit_encryption_mode = "SERVER_AUTHENTICATION"`).
+2. Memorystore provisions in Private Service Access (`10.41.0.0/20`) and Terraform attaches the `mcp-redis-client` egress firewall tag (`TCP 6378, 6379`) and `roles/secretmanager.secretAccessor` on `<prefix>-redis-url` **only** to `gateway-sa`.
+3. Populate `<prefix>-redis-url` out-of-band in Secret Manager (Terraform never outputs `auth_string`). Because `transit_encryption_mode = "SERVER_AUTHENTICATION"` uses a Memorystore-managed TLS CA, use `rediss://:<AUTH_STRING>@<REDIS_HOST>:<REDIS_PORT>/0?ssl_cert_reqs=required` with the Memorystore Server CA certificate mounted/configured in `ssl_ca_certs` (or verify the CA bundle in your container image).
+
+### `/readyz` Probe Behavior
+
+Cloud Run's startup probe on `gateway` targets `/readyz` (`port 8000`). With `READY_REQUIRE_ALL_DOWNSTREAM = true`, `/readyz` returns HTTP `200` only when PostgreSQL, Redis (if `RATE_LIMIT_BACKEND=redis` and fail-closed), and all three south MCP servers (`logs`, `github`, `runbooks`) have completed tool discovery and passed `/healthz`. Set `ready_require_all_downstream = false` only during degraded-mode maintenance if partial south availability is acceptable.
 
 ---
 

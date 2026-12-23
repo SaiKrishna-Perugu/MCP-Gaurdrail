@@ -506,6 +506,32 @@ class ApprovalRepo:
             status_code=409,
         )
 
+    async def expire_stale_approvals(
+        self,
+        now: datetime | None = None,
+        tenant_id: str | None = None,
+    ) -> int:
+        """Atomically mark expired pending or approved HITL approvals as expired."""
+        current = _utc_now(now)
+        stmt = (
+            sa.update(Approval)
+            .where(
+                Approval.status.in_([ApprovalStatus.PENDING.value, ApprovalStatus.APPROVED.value]),
+                Approval.expires_at <= current,
+            )
+            .values(
+                status=ApprovalStatus.EXPIRED.value,
+                updated_at=current,
+            )
+        )
+        if tenant_id is not None:
+            stmt = stmt.where(Approval.tenant_id == tenant_id)
+        result = await self.session.execute(stmt)
+        await self.session.flush()
+        if isinstance(result, CursorResult) and result.rowcount is not None:
+            return int(result.rowcount)
+        return 0
+
 
 class IdempotencyRepo:
     """Repository for idempotency claim, replay, unknown reconciliation, and conflict checks."""
@@ -2149,10 +2175,16 @@ class TokenRevocationRepo:
         )
         return list((await self.session.execute(stmt)).scalars().all())
 
-    async def purge_expired(self, now: datetime | None = None) -> int:
+    async def purge_expired(
+        self,
+        now: datetime | None = None,
+        tenant_id: str | None = None,
+    ) -> int:
         """Delete revoked token entries whose original token expiration has passed."""
         current = _utc_now(now)
         stmt = sa.delete(RevokedToken).where(RevokedToken.expires_at <= current)
+        if tenant_id is not None:
+            stmt = stmt.where(RevokedToken.tenant_id == tenant_id)
         res = await self.session.execute(stmt)
         await self.session.flush()
         if isinstance(res, CursorResult) and res.rowcount is not None:
@@ -2661,3 +2693,86 @@ class AgentJobRepo:
         )
         await self.session.execute(stmt)
         await self.session.flush()
+
+    async def reap_stale_running_jobs(
+        self,
+        now: datetime | None = None,
+        tenant_id: str | None = None,
+        base_backoff_seconds: int = 5,
+    ) -> tuple[int, int]:
+        """Reap expired running job leases into pending retries or dead_letter."""
+        current = _utc_now(now)
+
+        dead_stmt = (
+            sa.update(AgentJob)
+            .where(
+                AgentJob.status == AgentJobStatus.RUNNING.value,
+                AgentJob.lease_expires_at.is_not(None),
+                AgentJob.lease_expires_at <= current,
+                AgentJob.attempts >= AgentJob.max_attempts,
+            )
+            .values(
+                status=AgentJobStatus.DEAD_LETTER.value,
+                claimed_by=None,
+                lease_expires_at=None,
+                error_message=sa.func.coalesce(
+                    AgentJob.error_message,
+                    "Lease expired after exhausting max_attempts",
+                ),
+                updated_at=current,
+            )
+        )
+        if tenant_id is not None:
+            dead_stmt = dead_stmt.where(AgentJob.tenant_id == tenant_id)
+        dead_res = await self.session.execute(dead_stmt)
+        dead_letter_count = (
+            int(dead_res.rowcount)
+            if isinstance(dead_res, CursorResult) and dead_res.rowcount is not None
+            else 0
+        )
+
+        select_stmt = (
+            sa.select(AgentJob)
+            .where(
+                AgentJob.status == AgentJobStatus.RUNNING.value,
+                AgentJob.lease_expires_at.is_not(None),
+                AgentJob.lease_expires_at <= current,
+                AgentJob.attempts < AgentJob.max_attempts,
+            )
+            .order_by(AgentJob.lease_expires_at.asc(), AgentJob.created_at.asc())
+            .limit(100)
+        )
+        if tenant_id is not None:
+            select_stmt = select_stmt.where(AgentJob.tenant_id == tenant_id)
+        candidates = list((await self.session.execute(select_stmt)).scalars().all())
+
+        retried_count = 0
+        for row in candidates:
+            backoff = min(300, base_backoff_seconds * (2 ** max(0, row.attempts - 1)))
+            retry_stmt = (
+                sa.update(AgentJob)
+                .where(
+                    AgentJob.id == row.id,
+                    AgentJob.status == AgentJobStatus.RUNNING.value,
+                    AgentJob.lease_expires_at.is_not(None),
+                    AgentJob.lease_expires_at <= current,
+                    AgentJob.attempts == row.attempts,
+                )
+                .values(
+                    status=AgentJobStatus.PENDING.value,
+                    claimed_by=None,
+                    lease_expires_at=None,
+                    available_at=current + timedelta(seconds=backoff),
+                    error_message=sa.func.coalesce(
+                        AgentJob.error_message,
+                        "Lease expired; requeued for retry",
+                    ),
+                    updated_at=current,
+                )
+            )
+            retry_res = await self.session.execute(retry_stmt)
+            if isinstance(retry_res, CursorResult) and retry_res.rowcount == 1:
+                retried_count += 1
+
+        await self.session.flush()
+        return retried_count, dead_letter_count

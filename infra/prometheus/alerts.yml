@@ -1,0 +1,83 @@
+groups:
+  - name: mcp-guardrail-gateway
+    rules:
+      - alert: McpGatewayDown
+        expr: up{job="mcp-guardrail-gateway"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MCP Guardrail Gateway target is down"
+          description: "Prometheus cannot scrape the mcp-guardrail-gateway /metrics endpoint for over 1 minute."
+
+      - alert: McpDownstreamCircuitBreakerOpen
+        expr: mcp_gateway_circuit_breaker_state == 2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Downstream MCP circuit breaker is OPEN"
+          description: "Circuit breaker for downstream server {{ $labels.server }} has been OPEN (state=2) for over 1 minute."
+
+      - alert: McpGatewayHighDownstreamErrorRate
+        expr: (sum(rate(mcp_gateway_tool_calls_total{decision="downstream_error"}[5m])) / clamp_min(sum(rate(mcp_gateway_tool_calls_total[5m])), 0.001)) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High downstream MCP error rate (>5%)"
+          description: "More than 5% of MCP tool calls over the last 5 minutes ended with decision=downstream_error."
+
+      - alert: McpGatewayHighToolLatencyP99
+        expr: histogram_quantile(0.99, sum by (le, tool_name) (rate(mcp_gateway_tool_latency_seconds_bucket[5m]))) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High MCP tool p99 latency (>5s)"
+          description: "The 99th percentile latency for tool {{ $labels.tool_name }} has exceeded 5 seconds for 5 minutes."
+
+      - alert: McpGatewayPromptInjectionSpike
+        expr: sum(rate(mcp_gateway_injection_signals_total[5m])) * 60 > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prompt injection signal spike detected"
+          description: "Indirect prompt-injection signal detections exceed 5 signals/min over the last 5 minutes."
+
+      - alert: McpGatewayUnknownIdempotencyOutcome
+        expr: sum(increase(mcp_gateway_tool_calls_total{decision="idempotency_outcome_unknown"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Unknown idempotency outcome detected on write path"
+          description: "At least one mutating MCP tool call entered idempotency_outcome_unknown within the last 10 minutes; operator reconciliation may be needed."
+
+      - alert: McpGatewayBudgetExhaustionSpike
+        expr: sum(rate(mcp_gateway_tool_calls_total{decision="budget_exceeded"}[10m])) * 60 > 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High rate of budget-exceeded rejections"
+          description: "Budget-exceeded tool rejections exceed 3/min over the last 10 minutes."
+
+      - alert: McpGatewayDeadLetterJobs
+        expr: sum(increase(mcp_gateway_reaper_recovered_total{kind="job_dead_letter"}[15m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent worker jobs moved to dead_letter"
+          description: "Background reaper transitioned one or more agent_jobs to dead_letter within the last 15 minutes."
+
+      - alert: McpGatewayCircuitBreakerRedisErrors
+        expr: sum(rate(mcp_gateway_circuit_breaker_backend_errors_total[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis circuit breaker backend errors"
+          description: "Gateway is experiencing Redis backend errors on the distributed circuit breaker."

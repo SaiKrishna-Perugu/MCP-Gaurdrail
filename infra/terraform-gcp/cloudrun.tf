@@ -78,8 +78,8 @@ resource "google_cloud_run_v2_service" "logs_server" {
     service_account = google_service_account.logs_server.email
 
     scaling {
-      min_instance_count = 0
-      max_instance_count = 2
+      min_instance_count = var.mcp_server_min_instances
+      max_instance_count = var.mcp_server_max_instances
     }
 
     containers {
@@ -250,8 +250,8 @@ resource "google_cloud_run_v2_service" "github_server" {
     service_account = google_service_account.github_server.email
 
     scaling {
-      min_instance_count = 0
-      max_instance_count = 2
+      min_instance_count = var.mcp_server_min_instances
+      max_instance_count = var.mcp_server_max_instances
     }
 
     containers {
@@ -368,8 +368,8 @@ resource "google_cloud_run_v2_service" "runbooks_server" {
     service_account = google_service_account.runbooks_server.email
 
     scaling {
-      min_instance_count = 0
-      max_instance_count = 2
+      min_instance_count = var.mcp_server_min_instances
+      max_instance_count = var.mcp_server_max_instances
     }
 
     vpc_access {
@@ -485,8 +485,8 @@ resource "google_cloud_run_v2_service" "gateway" {
     service_account = google_service_account.gateway.email
 
     scaling {
-      min_instance_count = 0
-      max_instance_count = 2
+      min_instance_count = var.gateway_min_instances
+      max_instance_count = var.gateway_max_instances
     }
 
     vpc_access {
@@ -494,7 +494,7 @@ resource "google_cloud_run_v2_service" "gateway" {
       network_interfaces {
         network    = google_compute_network.main.id
         subnetwork = google_compute_subnetwork.north.id
-        tags       = ["mcp-db-client", "mcp-https-egress"]
+        tags       = var.enable_redis ? ["mcp-db-client", "mcp-https-egress", "mcp-redis-client"] : ["mcp-db-client", "mcp-https-egress"]
       }
     }
 
@@ -527,7 +527,7 @@ resource "google_cloud_run_v2_service" "gateway" {
         timeout_seconds       = 5
         failure_threshold     = 18
         http_get {
-          path = "/healthz"
+          path = "/readyz"
           port = 8000
         }
       }
@@ -585,6 +585,36 @@ resource "google_cloud_run_v2_service" "gateway" {
       env {
         name  = "MAX_TOKEN_TTL_SECONDS"
         value = tostring(var.max_token_ttl_seconds)
+      }
+      env {
+        name  = "READY_REQUIRE_ALL_DOWNSTREAM"
+        value = tostring(var.ready_require_all_downstream)
+      }
+      dynamic "env" {
+        for_each = var.enable_redis ? [1] : []
+        content {
+          name  = "RATE_LIMIT_BACKEND"
+          value = "redis"
+        }
+      }
+      dynamic "env" {
+        for_each = var.enable_redis ? [1] : []
+        content {
+          name  = "CIRCUIT_BREAKER_BACKEND"
+          value = "redis"
+        }
+      }
+      dynamic "env" {
+        for_each = var.enable_redis ? [1] : []
+        content {
+          name = "REDIS_URL"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.redis_url[0].secret_id
+              version = "latest"
+            }
+          }
+        }
       }
       env {
         name  = "MCP_USE_GCP_ID_TOKEN"
@@ -681,6 +711,7 @@ resource "google_cloud_run_v2_service" "gateway" {
   depends_on = [
     google_project_service.apis["run.googleapis.com"],
     google_secret_manager_secret_iam_member.gateway_secrets,
+    google_secret_manager_secret_iam_member.gateway_redis_secret,
     google_sql_database.gateway,
     google_cloud_run_v2_service.logs_server,
     google_cloud_run_v2_service.github_server,

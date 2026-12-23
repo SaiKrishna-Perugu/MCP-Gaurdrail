@@ -11,6 +11,7 @@ from apps.gateway.rate_limit import (
     RateLimiter,
     RedisRateLimiter,
     build_rate_limiter,
+    validate_redis_url,
 )
 from apps.shared.config import GatewaySettings
 from apps.shared.contracts import ErrorCode, GuardrailError
@@ -210,3 +211,25 @@ async def test_redis_rate_limiter_zero_limit_url_validation_and_owned_aclose(
 
     with pytest.raises(ValueError, match="RATE_LIMIT_BACKEND"):
         build_rate_limiter(GatewaySettings(RATE_LIMIT_BACKEND="unknown"), limit=5)
+
+
+async def test_redis_rate_limiter_ping_and_validate_redis_url() -> None:
+    with pytest.raises(ValueError, match="CIRCUIT_BREAKER_BACKEND='redis'"):
+        validate_redis_url("", backend_env_name="CIRCUIT_BREAKER_BACKEND")
+
+    class _PingClient(_FakeRedisSortedSetClient):
+        def __init__(self, *, ping_ok: bool = True, ping_err: BaseException | None = None) -> None:
+            super().__init__()
+            self._ping_ok = ping_ok
+            self._ping_err = ping_err
+
+        async def ping(self) -> bool:
+            if self._ping_err is not None:
+                raise self._ping_err
+            return self._ping_ok
+
+    ok_limiter = RedisRateLimiter(limit=5, client=_PingClient(ping_ok=True))
+    assert await ok_limiter.ping() is True
+
+    err_limiter = RedisRateLimiter(limit=5, client=_PingClient(ping_err=RedisError("down")))
+    assert await err_limiter.ping() is False

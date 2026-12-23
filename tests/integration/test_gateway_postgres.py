@@ -47,6 +47,7 @@ from apps.agent_worker.state import TriageInput
 from apps.gateway.app import create_gateway_app
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.policy import PolicyConfig, PolicyEngine
+from apps.gateway.reaper import BackgroundReaper
 from apps.mcp_servers.github_server import GitHubStore
 from apps.mcp_servers.github_server import create_app as create_github_app
 from apps.mcp_servers.github_server.backends import MockGitHubBackend
@@ -55,7 +56,13 @@ from apps.mcp_servers.logs_server import create_app as create_logs_app
 from apps.mcp_servers.runbooks_server import create_app as create_runbooks_app
 from apps.shared.canonical import compute_args_fingerprint
 from apps.shared.config import GatewaySettings, get_settings
-from apps.shared.contracts import ApprovalStatus, ErrorCode, GuardrailError
+from apps.shared.contracts import (
+    AgentJobStatus,
+    AgentJobType,
+    ApprovalStatus,
+    ErrorCode,
+    GuardrailError,
+)
 from apps.shared.db.engine import create_async_db_engine, create_session_factory
 from apps.shared.db.models import (
     AgentJob,
@@ -67,7 +74,14 @@ from apps.shared.db.models import (
     Incident,
     RevokedToken,
 )
-from apps.shared.db.repositories import ApprovalRepo, AuditRepo, TokenRevocationRepo
+from apps.shared.db.repositories import (
+    ApprovalRepo,
+    AuditRepo,
+    IncidentRepo,
+    RunbookRepo,
+    TokenRevocationRepo,
+)
+from scripts.dr_drill import export_backup, restore_backup, verify_all_audit_chains
 from tests.conftest import (
     TEST_GITHUB_TOKEN,
     TEST_JWT_SECRET,
@@ -354,6 +368,8 @@ async def build_pg_gateway_env(
                 METRICS_AUTH_TOKEN=metrics_auth_token,
                 ALERT_WEBHOOK_SECRET=alert_webhook_secret,
                 POLICY_PATH=str(_POLICY_PATH),
+                REAPER_ENABLED=False,
+                DOWNSTREAM_REDISCOVERY_INTERVAL_SECONDS=0.0,
             )
         )
 
@@ -2265,3 +2281,406 @@ async def test_pg_token_revocation_fail_closed_and_purge() -> None:
             assert await rev_repo.is_revoked("jti-pg-expired") is False
             assert await rev_repo.is_revoked("jti-pg-active") is True
             assert await rev_repo.is_revoked("jti-pg-rev-user") is True
+
+
+# ---------------------------------------------------------------------------
+# 14. /readyz + BackgroundReaper against Real PostgreSQL 16
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_readyz_and_background_reaper() -> None:
+    async with build_pg_gateway_env() as env:
+        async with env.http_client() as client:
+            ready_resp = await client.get("/readyz")
+            assert ready_resp.status_code == 200, ready_resp.text
+            assert ready_resp.json() == {
+                "status": "ready",
+                "checks": {
+                    "database": "ok",
+                    "redis": "skipped",
+                    "downstream_servers": {
+                        "logs": "ok",
+                        "github": "ok",
+                        "runbooks": "ok",
+                    },
+                },
+            }
+
+        now = env.clock.utc_now()
+        async with env.session_factory() as db_session:
+            inc = await IncidentRepo(db_session).create(
+                "default",
+                "payments-api",
+                "sev1",
+                "Reaper Postgres test",
+                "Seed expired leases and tokens",
+                "intake-pg-reaper",
+            )
+            inc_id = inc.id
+
+            db_session.add(
+                IdempotencyLedger(
+                    id="idem_pg_reap_exp",
+                    tenant_id="default",
+                    idempotency_key="idem-pg-reap-key",
+                    actor_sub="agent-pg",
+                    tool_name="github__create_issue",
+                    args_hash="a" * 64,
+                    status="in_progress",
+                    lease_expires_at=now - timedelta(seconds=15),
+                    expires_at=now + timedelta(hours=1),
+                    created_at=now - timedelta(minutes=2),
+                    updated_at=now - timedelta(minutes=2),
+                )
+            )
+            db_session.add_all(
+                [
+                    Approval(
+                        id="apr_pg_reap_pend",
+                        tenant_id="default",
+                        incident_id=inc_id,
+                        requested_by="agent-pg",
+                        tool_name="github__post_pr_comment",
+                        tool_schema_hash="s" * 64,
+                        args_hash="1" * 64,
+                        args_redacted={},
+                        risk_level="medium",
+                        status=ApprovalStatus.PENDING.value,
+                        expires_at=now - timedelta(seconds=5),
+                        created_at=now - timedelta(minutes=20),
+                        updated_at=now - timedelta(minutes=20),
+                    ),
+                    Approval(
+                        id="apr_pg_reap_app",
+                        tenant_id="default",
+                        incident_id=inc_id,
+                        requested_by="agent-pg",
+                        approved_by="approver-pg",
+                        tool_name="github__post_pr_comment",
+                        tool_schema_hash="s" * 64,
+                        args_hash="2" * 64,
+                        args_redacted={},
+                        risk_level="medium",
+                        status=ApprovalStatus.APPROVED.value,
+                        expires_at=now - timedelta(seconds=1),
+                        created_at=now - timedelta(minutes=20),
+                        updated_at=now - timedelta(minutes=10),
+                    ),
+                ]
+            )
+            db_session.add_all(
+                [
+                    AgentJob(
+                        id="job_pg_reap_retry",
+                        tenant_id="default",
+                        incident_id=inc_id,
+                        job_type=AgentJobType.TRIAGE.value,
+                        status=AgentJobStatus.RUNNING.value,
+                        thread_id="th-pg-reap-1",
+                        payload_json={},
+                        claimed_by="worker-1",
+                        lease_expires_at=now - timedelta(seconds=10),
+                        attempts=1,
+                        max_attempts=3,
+                        available_at=now - timedelta(minutes=1),
+                        created_at=now - timedelta(minutes=2),
+                        updated_at=now - timedelta(minutes=1),
+                    ),
+                    AgentJob(
+                        id="job_pg_reap_dead",
+                        tenant_id="default",
+                        incident_id=inc_id,
+                        job_type=AgentJobType.TRIAGE.value,
+                        status=AgentJobStatus.RUNNING.value,
+                        thread_id="th-pg-reap-2",
+                        payload_json={},
+                        claimed_by="worker-1",
+                        lease_expires_at=now - timedelta(seconds=10),
+                        attempts=3,
+                        max_attempts=3,
+                        available_at=now - timedelta(minutes=1),
+                        created_at=now - timedelta(minutes=2),
+                        updated_at=now - timedelta(minutes=1),
+                    ),
+                ]
+            )
+            db_session.add(
+                RevokedToken(
+                    jti="jti-pg-reap-expired",
+                    tenant_id="default",
+                    revoked_by="admin-pg",
+                    reason="expired cleanup",
+                    expires_at=now - timedelta(seconds=30),
+                    revoked_at=now - timedelta(minutes=10),
+                )
+            )
+            await db_session.commit()
+
+        reaper = BackgroundReaper(
+            env.session_factory,
+            utc_clock=env.clock.utc_now,
+        )
+        counts = await reaper.run_once()
+        assert counts == {
+            "idempotency": 1,
+            "approval": 2,
+            "job_retry": 1,
+            "job_dead_letter": 1,
+            "revoked_token": 1,
+        }
+
+        async with env.session_factory() as verify_session:
+            idem = await verify_session.get(IdempotencyLedger, "idem_pg_reap_exp")
+            assert idem is not None
+            assert idem.status == "unknown"
+            assert idem.lease_expires_at is None
+
+            apr_pend = await verify_session.get(Approval, "apr_pg_reap_pend")
+            apr_app = await verify_session.get(Approval, "apr_pg_reap_app")
+            assert apr_pend is not None and apr_pend.status == ApprovalStatus.EXPIRED.value
+            assert apr_app is not None and apr_app.status == ApprovalStatus.EXPIRED.value
+
+            job_retry = await verify_session.get(AgentJob, "job_pg_reap_retry")
+            job_dead = await verify_session.get(AgentJob, "job_pg_reap_dead")
+            assert job_retry is not None
+            assert job_retry.status == AgentJobStatus.PENDING.value
+            assert job_retry.claimed_by is None
+            assert job_retry.lease_expires_at is None
+            assert job_dead is not None
+            assert job_dead.status == AgentJobStatus.DEAD_LETTER.value
+            assert job_dead.claimed_by is None
+            assert job_dead.lease_expires_at is None
+
+            rev = await verify_session.get(RevokedToken, "jti-pg-reap-expired")
+            assert rev is None
+
+
+# ---------------------------------------------------------------------------
+# 10. DR Drill: Export, Tamper Reject, Restore, Hybrid Search, & Rollback
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_dr_drill_export_restore_and_rollback(tmp_path: Path) -> None:
+    async with isolated_postgres_db() as db_a:
+        now = datetime(2026, 12, 23, 15, 30, 45, 654321, tzinfo=UTC)
+        async with db_a.session_factory() as session:
+            inc = await IncidentRepo(session).create(
+                tenant_id="tenant-dr",
+                service="payments-api",
+                severity="sev1",
+                title="Postgres DR drill incident",
+                description="Verify full export/restore and Alembic rollback",
+                created_by="intake-dr",
+            )
+            session.add(
+                Approval(
+                    id="apr_pg_dr_1",
+                    tenant_id="tenant-dr",
+                    incident_id=inc.id,
+                    requested_by="agent-dr",
+                    tool_name="github__post_pr_comment",
+                    tool_schema_hash="a" * 64,
+                    args_hash="b" * 64,
+                    args_redacted={"repo": "acme/payments-api", "pr_number": 99},
+                    risk_level="medium",
+                    status=ApprovalStatus.APPROVED.value,
+                    approved_by="approver-dr",
+                    expires_at=now + timedelta(minutes=15),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                AgentJob(
+                    id="job_pg_dr_1",
+                    tenant_id="tenant-dr",
+                    incident_id=inc.id,
+                    job_type=AgentJobType.TRIAGE.value,
+                    status=AgentJobStatus.PENDING.value,
+                    thread_id="th-pg-dr-1",
+                    approval_id="apr_pg_dr_1",
+                    payload_json={"incident_id": inc.id},
+                    attempts=0,
+                    max_attempts=3,
+                    available_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                IdempotencyLedger(
+                    id="idem_pg_dr_1",
+                    tenant_id="tenant-dr",
+                    idempotency_key="idem-key-pg-dr-1",
+                    actor_sub="agent-dr",
+                    tool_name="github__post_pr_comment",
+                    args_hash="b" * 64,
+                    status="completed",
+                    response_payload={"ok": True},
+                    expires_at=now + timedelta(hours=1),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                BudgetUsage(
+                    id="bdg_pg_dr_1",
+                    tenant_id="tenant-dr",
+                    incident_id=inc.id,
+                    tool_calls_count=1,
+                    llm_input_tokens=200,
+                    llm_output_tokens=100,
+                    cost_microusd=900,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                DailyBudgetUsage(
+                    id="dbdg_pg_dr_1",
+                    tenant_id="tenant-dr",
+                    scope_type="tenant",
+                    scope_id="tenant-dr",
+                    usage_date="2026-12-23",
+                    tool_calls_count=1,
+                    llm_input_tokens=200,
+                    llm_output_tokens=100,
+                    cost_microusd=900,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                RevokedToken(
+                    jti="jti-pg-dr-1",
+                    tenant_id="tenant-dr",
+                    revoked_by="admin-dr",
+                    reason="pg dr drill",
+                    expires_at=now + timedelta(hours=2),
+                    revoked_at=now,
+                )
+            )
+
+            audit_repo = AuditRepo(session)
+            for idx in range(3):
+                await audit_repo.append_event(
+                    tenant_id="tenant-dr",
+                    event_type="tool_call",
+                    actor_sub="agent-dr",
+                    correlation_id=f"cid-pg-dr-{idx}",
+                    decision="allowed",
+                    payload={"seq_index": idx},
+                    now=now + timedelta(microseconds=idx * 111111),
+                )
+
+            await RunbookRepo(session).upsert_chunks(
+                "tenant-dr",
+                [
+                    {
+                        "doc_id": "rb-pg-dr-1",
+                        "chunk_index": 0,
+                        "service": "payments-api",
+                        "title": "PostgreSQL Connection Exhaustion",
+                        "content": "Drain worker pool and verify pgbouncer transaction limits.",
+                    }
+                ],
+                now=now,
+            )
+            await session.commit()
+
+        backup_path = tmp_path / "pg_backup.json"
+        export_summary = await export_backup(db_a.url, backup_path)
+        assert export_summary["row_counts"]["incidents"] == 1
+        assert export_summary["row_counts"]["approvals"] == 1
+        assert export_summary["row_counts"]["audit_events"] == 3
+        assert export_summary["row_counts"]["agent_jobs"] == 1
+        assert export_summary["row_counts"]["idempotency_ledger"] == 1
+        assert export_summary["row_counts"]["budget_usage"] == 1
+        assert export_summary["row_counts"]["daily_budget_usage"] == 1
+        assert export_summary["row_counts"]["revoked_tokens"] == 1
+        assert export_summary["row_counts"]["runbook_chunks"] == 1
+
+        async with isolated_postgres_db() as db_b:
+            tampered_path = tmp_path / "pg_tampered.json"
+            tampered_doc = json.loads(backup_path.read_text(encoding="utf-8"))
+            tampered_doc["tables"]["audit_events"][0]["decision"] = "denied"
+            tampered_path.write_text(json.dumps(tampered_doc), encoding="utf-8")
+
+            with pytest.raises(ValueError, match="Backup checksum mismatch"):
+                await restore_backup(db_b.url, tampered_path)
+
+            restore_summary = await restore_backup(db_b.url, backup_path)
+            assert restore_summary["restored"] is True
+            assert restore_summary["row_counts"] == export_summary["row_counts"]
+
+            async with db_b.session_factory() as session_b:
+                for model_cls, expected_cnt in (
+                    (Incident, 1),
+                    (Approval, 1),
+                    (AuditEvent, 3),
+                    (AgentJob, 1),
+                    (IdempotencyLedger, 1),
+                    (BudgetUsage, 1),
+                    (DailyBudgetUsage, 1),
+                    (RevokedToken, 1),
+                ):
+                    actual_cnt = await session_b.scalar(
+                        sa.select(sa.func.count()).select_from(model_cls)
+                    )
+                    assert actual_cnt == expected_cnt
+
+                hits = await RunbookRepo(session_b).hybrid_search(
+                    "tenant-dr",
+                    "pgbouncer connection exhaustion",
+                    service="payments-api",
+                )
+                assert len(hits) == 1
+                assert hits[0].chunk.doc_id == "rb-pg-dr-1"
+
+            verify_b = await verify_all_audit_chains(db_b.url)
+            assert verify_b == {
+                "verified": True,
+                "tenants": {
+                    "tenant-dr": {"ok": True, "count": 3, "error": None},
+                },
+            }
+
+            # Alembic rollback drill on DB B: downgrade 0003_security_blockers -> upgrade head
+            await db_b.engine.dispose()
+            await _run_alembic(db_b.url, "downgrade", "0003_security_blockers")
+
+            check_engine = create_async_db_engine(db_b.url)
+            try:
+                async with check_engine.connect() as conn:
+                    assert (
+                        await conn.scalar(sa.text("SELECT to_regclass('public.agent_jobs')"))
+                        is None
+                    )
+                    assert (
+                        await conn.scalar(sa.text("SELECT to_regclass('public.revoked_tokens')"))
+                        is None
+                    )
+            finally:
+                await check_engine.dispose()
+
+            await _run_alembic(db_b.url, "upgrade", "head")
+
+            recheck_engine = create_async_db_engine(db_b.url)
+            try:
+                async with recheck_engine.connect() as conn:
+                    assert (
+                        await conn.scalar(sa.text("SELECT to_regclass('public.agent_jobs')"))
+                        == "agent_jobs"
+                    )
+                    assert (
+                        await conn.scalar(sa.text("SELECT to_regclass('public.revoked_tokens')"))
+                        == "revoked_tokens"
+                    )
+            finally:
+                await recheck_engine.dispose()
+
+            verify_after_rollback = await verify_all_audit_chains(db_b.url)
+            assert verify_after_rollback == {
+                "verified": True,
+                "tenants": {
+                    "tenant-dr": {"ok": True, "count": 3, "error": None},
+                },
+            }

@@ -73,14 +73,22 @@ class _RedisEvalClient(Protocol):
         ...
 
 
-def _validate_redis_url(redis_url: str | None) -> str:
+def validate_redis_url(
+    redis_url: str | None,
+    *,
+    backend_env_name: str = "RATE_LIMIT_BACKEND",
+) -> str:
+    """Validate that a Redis URL is present and uses redis:// or rediss:// with a hostname."""
     if not redis_url or not redis_url.strip():
-        raise ValueError("REDIS_URL must be configured when RATE_LIMIT_BACKEND='redis'")
+        raise ValueError(f"REDIS_URL must be configured when {backend_env_name}='redis'")
     cleaned = redis_url.strip()
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme.lower() not in {"redis", "rediss"} or not parsed.hostname:
         raise ValueError("REDIS_URL must use redis:// or rediss:// scheme with a valid hostname")
     return cleaned
+
+
+_validate_redis_url = validate_redis_url
 
 
 class RateLimiter:
@@ -179,7 +187,7 @@ class RedisRateLimiter:
             self._client: _RedisEvalClient | None = client
             self._owns_client = False
         else:
-            self._redis_url = _validate_redis_url(redis_url)
+            self._redis_url = validate_redis_url(redis_url, backend_env_name="RATE_LIMIT_BACKEND")
             self._client = None
             self._owns_client = True
 
@@ -271,6 +279,14 @@ class RedisRateLimiter:
     async def check_or_raise(self, tenant_id: str, principal_sub: str) -> None:
         """Record a request if under the sliding-window limit, else raise RATE_LIMITED."""
         await self.check_and_consume(tenant_id, principal_sub)
+
+    async def ping(self) -> bool:
+        """Check Redis connectivity using PING, returning False on transport/Redis errors."""
+        try:
+            client = cast(Any, self._get_client())
+            return bool(await client.ping())
+        except (RedisError, OSError, TimeoutError):
+            return False
 
     async def aclose(self) -> None:
         """Close the Redis client only if created and owned by this instance."""

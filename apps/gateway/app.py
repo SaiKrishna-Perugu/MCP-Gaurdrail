@@ -1,10 +1,11 @@
 """FastAPI application factory wiring north-facing /mcp Streamable HTTP and Control Plane."""
 
+import asyncio
 import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
 
@@ -25,13 +26,15 @@ from apps.gateway.auth import (
     extract_bearer_token,
     request_context_var,
 )
+from apps.gateway.circuit_breaker import create_shared_redis_client
 from apps.gateway.downstream.client import DownstreamClientManager
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.mcp_proxy import create_mcp_server
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.oidc import OIDCClient
 from apps.gateway.policy import PolicyEngine
-from apps.gateway.rate_limit import AsyncRateLimiter, build_rate_limiter
+from apps.gateway.rate_limit import AsyncRateLimiter, build_rate_limiter, validate_redis_url
+from apps.gateway.reaper import BackgroundReaper
 from apps.gateway.routes_control import build_control_router
 from apps.mcp_servers.auth_middleware import resolve_service_token
 from apps.shared.config import GatewaySettings, get_settings, validate_metrics_token
@@ -54,8 +57,11 @@ from apps.shared.telemetry import (
     configure_tracing,
     correlation_id_var,
     extract_trace_context,
+    get_logger,
     shutdown_tracing,
 )
+
+logger = get_logger(__name__)
 
 
 def _default_downstream_configs(settings: GatewaySettings) -> list[DownstreamServerConfig]:
@@ -379,10 +385,29 @@ def create_gateway_app(
     configs = (
         downstream_configs if downstream_configs is not None else _default_downstream_configs(cfg)
     )
+    cb_redis_client: Any | None = None
+    if cfg.CIRCUIT_BREAKER_BACKEND == "redis":
+        validated_cb_redis_url = validate_redis_url(
+            cfg.REDIS_URL,
+            backend_env_name="CIRCUIT_BREAKER_BACKEND",
+        )
+        cb_redis_client = create_shared_redis_client(validated_cb_redis_url)
+
     downstream = DownstreamClientManager(
         configs,
         metrics=active_metrics,
         clock=monotonic_clock,
+        circuit_breaker_backend=cfg.CIRCUIT_BREAKER_BACKEND,
+        circuit_breaker_fail_closed=cfg.CIRCUIT_BREAKER_FAIL_CLOSED,
+        redis_client=cb_redis_client,
+        owns_redis_client=cb_redis_client is not None,
+    )
+    reaper = BackgroundReaper(
+        active_session_factory,
+        metrics=active_metrics,
+        interval_seconds=cfg.REAPER_INTERVAL_SECONDS,
+        job_retry_base_backoff_seconds=cfg.JOB_RETRY_BASE_BACKOFF_SECONDS,
+        utc_clock=utc_clock,
     )
 
     mcp_server = create_mcp_server(
@@ -402,8 +427,31 @@ def create_gateway_app(
         max_request_body_size=cfg.MAX_REQUEST_BYTES,
     )
 
+    rediscovery_stop = asyncio.Event()
+    rediscovery_task: asyncio.Task[None] | None = None
+
+    async def _rediscovery_loop() -> None:
+        while not rediscovery_stop.is_set():
+            try:
+                await asyncio.wait_for(
+                    rediscovery_stop.wait(),
+                    timeout=cfg.DOWNSTREAM_REDISCOVERY_INTERVAL_SECONDS,
+                )
+                break
+            except TimeoutError:
+                pass
+            if rediscovery_stop.is_set():
+                break
+            try:
+                await downstream.refresh_unhealthy_servers()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("downstream_rediscovery_failed", error=str(exc))
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal rediscovery_task
         tracing_enabled = bool(
             cfg.OTEL_EXPORTER_OTLP_ENDPOINT and cfg.OTEL_EXPORTER_OTLP_ENDPOINT.strip()
         )
@@ -415,10 +463,25 @@ def create_gateway_app(
         try:
             if owned_engine is not None and owned_engine.dialect.name == "sqlite":
                 await init_db_schema(owned_engine)
-            await downstream.discover_tools()
+            await downstream.discover_tools(fail_fast=False)
+            if cfg.DOWNSTREAM_REDISCOVERY_INTERVAL_SECONDS > 0:
+                rediscovery_task = asyncio.create_task(
+                    _rediscovery_loop(),
+                    name="mcp-guardrail-downstream-rediscovery",
+                )
+            if cfg.REAPER_ENABLED:
+                reaper.start()
             async with session_manager.run():
                 yield
         finally:
+            rediscovery_stop.set()
+            if rediscovery_task is not None:
+                rediscovery_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await rediscovery_task
+                rediscovery_task = None
+            await reaper.stop()
+            await downstream.aclose()
             if owned_rate_limiter:
                 await active_rate_limiter.aclose()
             if owned_engine is not None:
@@ -433,6 +496,7 @@ def create_gateway_app(
     )
     app.state.session_factory = active_session_factory
     app.state.downstream = downstream
+    app.state.reaper = reaper
     app.state.policy = active_policy
     app.state.metrics = active_metrics
     app.state.authenticator = active_authenticator

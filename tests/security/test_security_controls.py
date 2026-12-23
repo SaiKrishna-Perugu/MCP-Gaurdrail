@@ -1037,11 +1037,15 @@ def test_gap6_docker_compose_redis_network_and_env_isolation() -> None:
     assert "RATE_LIMIT_BACKEND" in gw_env
     assert "REDIS_URL" in gw_env
     assert "RATE_LIMIT_FAIL_CLOSED" in gw_env
+    assert "CIRCUIT_BREAKER_BACKEND" in gw_env
+    assert "CIRCUIT_BREAKER_FAIL_CLOSED" in gw_env
 
     worker_env = services["agent-worker"]["environment"]
     assert "REDIS_URL" not in worker_env
     assert "RATE_LIMIT_BACKEND" not in worker_env
     assert "RATE_LIMIT_FAIL_CLOSED" not in worker_env
+    assert "CIRCUIT_BREAKER_BACKEND" not in worker_env
+    assert "CIRCUIT_BREAKER_FAIL_CLOSED" not in worker_env
 
 
 def _generate_rsa_keypair_pem() -> tuple[str, str]:

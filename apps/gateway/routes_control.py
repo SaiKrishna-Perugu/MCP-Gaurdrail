@@ -1,5 +1,6 @@
 """Control Plane REST API routes for incidents, HITL approvals, audit chain, and metrics."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
+import sqlalchemy as sa
 from fastapi import APIRouter, Body, Header, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -27,7 +29,7 @@ from apps.gateway.auth import (
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.oidc import OIDCClient
 from apps.gateway.policy import PolicyEngine
-from apps.gateway.rate_limit import AsyncRateLimiter, RateLimiter
+from apps.gateway.rate_limit import AsyncRateLimiter, RateLimiter, RedisRateLimiter
 from apps.shared.config import GatewaySettings, get_settings, validate_metrics_token
 from apps.shared.contracts import (
     MAX_APPROVAL_ID_LEN,
@@ -550,6 +552,89 @@ def build_control_router(
     @router.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "mcp-guardrail-gateway"}
+
+    @router.get("/readyz")
+    async def readyz(request: Request) -> JSONResponse:
+        probe_timeout = cfg.READY_PROBE_TIMEOUT_SECONDS
+        session_factory = request.app.state.session_factory
+        db_status = "degraded"
+        try:
+            async with asyncio.timeout(probe_timeout):
+                async with session_factory() as s:
+                    await s.execute(sa.text("SELECT 1"))
+            db_status = "ok"
+        except Exception:
+            db_status = "degraded"
+
+        rate_limit_uses_redis = cfg.RATE_LIMIT_BACKEND.strip().lower() == "redis"
+        cb_uses_redis = cfg.CIRCUIT_BREAKER_BACKEND.strip().lower() == "redis"
+        redis_status: str
+        if not rate_limit_uses_redis and not cb_uses_redis:
+            redis_status = "skipped"
+        else:
+            redis_ok = True
+            probed_any = False
+            try:
+                async with asyncio.timeout(probe_timeout):
+                    if rate_limit_uses_redis:
+                        active_limiter = _get_rate_limiter(request)
+                        if isinstance(active_limiter, RedisRateLimiter):
+                            probed_any = True
+                            if not await active_limiter.ping():
+                                redis_ok = False
+                    if cb_uses_redis:
+                        downstream_mgr = getattr(request.app.state, "downstream", None)
+                        if downstream_mgr is not None:
+                            cb_ping = await downstream_mgr.ping_redis()
+                            if cb_ping is not None:
+                                probed_any = True
+                                if not cb_ping:
+                                    redis_ok = False
+            except Exception:
+                redis_ok = False
+            redis_status = "ok" if (probed_any and redis_ok) else "degraded"
+
+        redis_fail_closed = (rate_limit_uses_redis and cfg.RATE_LIMIT_FAIL_CLOSED) or (
+            cb_uses_redis and cfg.CIRCUIT_BREAKER_FAIL_CLOSED
+        )
+        redis_ready = redis_status != "degraded" or not redis_fail_closed
+
+        downstream_mgr = getattr(request.app.state, "downstream", None)
+        downstream_status: dict[str, str] = {}
+        configured_servers = (
+            len(downstream_mgr.get_server_health()) if downstream_mgr is not None else 0
+        )
+        if downstream_mgr is not None:
+            try:
+                downstream_status = await downstream_mgr.check_readiness(
+                    timeout_seconds=probe_timeout
+                )
+            except Exception:
+                downstream_status = {
+                    name: "degraded" for name in downstream_mgr.get_server_health()
+                }
+
+        if configured_servers == 0:
+            downstream_ready = True
+        elif not downstream_status:
+            downstream_ready = False
+        elif cfg.READY_REQUIRE_ALL_DOWNSTREAM:
+            downstream_ready = all(state == "ok" for state in downstream_status.values())
+        else:
+            downstream_ready = any(state == "ok" for state in downstream_status.values())
+
+        is_ready = (db_status == "ok") and redis_ready and downstream_ready
+        return JSONResponse(
+            status_code=200 if is_ready else 503,
+            content={
+                "status": "ready" if is_ready else "not_ready",
+                "checks": {
+                    "database": db_status,
+                    "redis": redis_status,
+                    "downstream_servers": downstream_status,
+                },
+            },
+        )
 
     @router.get("/v1/auth/config")
     async def auth_config() -> dict[str, Any]:

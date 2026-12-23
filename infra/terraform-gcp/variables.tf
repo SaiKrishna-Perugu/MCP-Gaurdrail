@@ -37,19 +37,125 @@ variable "container_image" {
 }
 
 variable "cloudsql_tier" {
-  description = "Cloud SQL PostgreSQL 16 machine tier (e.g., db-f1-micro for dev/staging, db-custom-2-4096 for prod)."
+  description = "Cloud SQL PostgreSQL 16 machine tier (e.g., db-custom-2-4096 for prod HA, db-f1-micro for dev/sandbox)."
   type        = string
-  default     = "db-f1-micro"
+  default     = "db-custom-2-4096"
 }
 
 variable "cloudsql_disk_gb" {
   description = "Initial Cloud SQL PD-SSD disk size in GB."
   type        = number
-  default     = 10
+  default     = 20
+}
+
+variable "cloudsql_availability_type" {
+  description = "Cloud SQL high availability mode ('REGIONAL' for prod HA, 'ZONAL' for dev/sandbox)."
+  type        = string
+  default     = "REGIONAL"
+
+  validation {
+    condition     = contains(["ZONAL", "REGIONAL"], var.cloudsql_availability_type)
+    error_message = "cloudsql_availability_type must be either 'ZONAL' or 'REGIONAL'."
+  }
+}
+
+variable "cloudsql_retained_backups" {
+  description = "Number of automated Cloud SQL backups to retain (1..365)."
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = var.cloudsql_retained_backups >= 1 && var.cloudsql_retained_backups <= 365
+    error_message = "cloudsql_retained_backups must be between 1 and 365."
+  }
 }
 
 variable "cloudsql_deletion_protection" {
   description = "Enable deletion protection on Cloud SQL PostgreSQL instances."
+  type        = bool
+  default     = true
+}
+
+variable "gateway_min_instances" {
+  description = "Minimum Cloud Run v2 instance count for the north-facing Gateway (2 for prod HA, 0 for dev)."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.gateway_min_instances >= 0
+    error_message = "gateway_min_instances must be >= 0."
+  }
+}
+
+variable "gateway_max_instances" {
+  description = "Maximum Cloud Run v2 instance count for the north-facing Gateway."
+  type        = number
+  default     = 6
+
+  validation {
+    condition     = var.gateway_max_instances >= 1
+    error_message = "gateway_max_instances must be >= 1."
+  }
+}
+
+variable "mcp_server_min_instances" {
+  description = "Minimum Cloud Run v2 instance count for each south MCP server (1 for prod HA, 0 for dev)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.mcp_server_min_instances >= 0
+    error_message = "mcp_server_min_instances must be >= 0."
+  }
+}
+
+variable "mcp_server_max_instances" {
+  description = "Maximum Cloud Run v2 instance count for each south MCP server."
+  type        = number
+  default     = 4
+
+  validation {
+    condition     = var.mcp_server_max_instances >= 1
+    error_message = "mcp_server_max_instances must be >= 1."
+  }
+}
+
+variable "ready_require_all_downstream" {
+  description = "Require all downstream MCP servers to be healthy for Gateway /readyz to return 200."
+  type        = bool
+  default     = true
+}
+
+variable "enable_redis" {
+  description = "Provision Memorystore for Redis (TLS + AUTH) for distributed rate limiting and circuit breaking."
+  type        = bool
+  default     = false
+}
+
+variable "redis_tier" {
+  description = "Memorystore for Redis service tier ('STANDARD_HA' or 'BASIC')."
+  type        = string
+  default     = "STANDARD_HA"
+
+  validation {
+    condition     = contains(["BASIC", "STANDARD_HA"], var.redis_tier)
+    error_message = "redis_tier must be either 'BASIC' or 'STANDARD_HA'."
+  }
+}
+
+variable "redis_memory_size_gb" {
+  description = "Memorystore for Redis capacity in GB (1..300)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.redis_memory_size_gb >= 1 && var.redis_memory_size_gb <= 300
+    error_message = "redis_memory_size_gb must be between 1 and 300."
+  }
+}
+
+variable "redis_auth_enabled" {
+  description = "Enable Redis AUTH on the Memorystore for Redis instance."
   type        = bool
   default     = true
 }

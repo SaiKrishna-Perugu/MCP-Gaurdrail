@@ -920,7 +920,12 @@ async def test_gateway_e2e_with_live_connectors(logs_variant: str) -> None:
             transport=httpx.MockTransport(_os_handler),
         )
 
-    settings = GatewaySettings(ENVIRONMENT="test", JWT_SECRET=TEST_JWT_SECRET)
+    settings = GatewaySettings(
+        ENVIRONMENT="test",
+        JWT_SECRET=TEST_JWT_SECRET,
+        REAPER_ENABLED=False,
+        DOWNSTREAM_REDISCOVERY_INTERVAL_SECONDS=0.0,
+    )
     async with AsyncExitStack() as stack:
         logs_app = create_logs_app(backend=live_logs, service_token=TEST_LOGS_TOKEN)
         github_app = create_github_app(backend=live_gh, service_token=TEST_GITHUB_TOKEN)

@@ -60,5 +60,21 @@ output "secret_ids" {
     datadog_app_key         = google_secret_manager_secret.datadog_app_key.secret_id
     opensearch_username     = google_secret_manager_secret.opensearch_username.secret_id
     opensearch_password     = google_secret_manager_secret.opensearch_password.secret_id
+    redis_url               = var.enable_redis ? google_secret_manager_secret.redis_url[0].secret_id : null
   }
+}
+
+output "redis_host" {
+  description = "Private IP address of the Memorystore Redis instance (null when enable_redis=false)."
+  value       = var.enable_redis ? google_redis_instance.main[0].host : null
+}
+
+output "redis_port" {
+  description = "Port of the Memorystore Redis instance (null when enable_redis=false)."
+  value       = var.enable_redis ? google_redis_instance.main[0].port : null
+}
+
+output "redis_url_secret_id" {
+  description = "Secret Manager secret ID for REDIS_URL (null when enable_redis=false)."
+  value       = var.enable_redis ? google_secret_manager_secret.redis_url[0].secret_id : null
 }

@@ -93,6 +93,14 @@ resource "google_secret_manager_secret_iam_member" "gateway_secrets" {
   member    = "serviceAccount:${google_service_account.gateway.email}"
 }
 
+resource "google_secret_manager_secret_iam_member" "gateway_redis_secret" {
+  count     = var.enable_redis ? 1 : 0
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.redis_url[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.gateway.email}"
+}
+
 resource "google_secret_manager_secret_iam_member" "logs_server_secrets" {
   for_each  = local.logs_server_secrets
   project   = var.project_id

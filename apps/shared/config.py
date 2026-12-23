@@ -1,6 +1,7 @@
 """Runtime configuration for the MCP Guardrail gateway and workers."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -171,6 +172,13 @@ class GatewaySettings(BaseSettings):
     RATE_LIMIT_BACKEND: str = "memory"
     REDIS_URL: str | None = None
     RATE_LIMIT_FAIL_CLOSED: bool = True
+    CIRCUIT_BREAKER_BACKEND: Literal["memory", "redis"] = "memory"
+    CIRCUIT_BREAKER_FAIL_CLOSED: bool = False
+    REAPER_ENABLED: bool = True
+    REAPER_INTERVAL_SECONDS: float = Field(default=30.0, gt=0.0, le=3600.0)
+    READY_REQUIRE_ALL_DOWNSTREAM: bool = True
+    READY_PROBE_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0.0, le=30.0)
+    DOWNSTREAM_REDISCOVERY_INTERVAL_SECONDS: float = Field(default=15.0, ge=0.0, le=300.0)
     IDEMPOTENCY_IN_PROGRESS_LEASE_SECONDS: int | None = None
     EMBEDDING_BACKEND: str = "semantic_local"
     EMBEDDING_MODEL: str = "gemini-embedding-001"

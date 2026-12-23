@@ -249,6 +249,8 @@ services:
       RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-memory}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       RATE_LIMIT_FAIL_CLOSED: ${RATE_LIMIT_FAIL_CLOSED:-true}
+      CIRCUIT_BREAKER_BACKEND: ${CIRCUIT_BREAKER_BACKEND:-memory}
+      CIRCUIT_BREAKER_FAIL_CLOSED: ${CIRCUIT_BREAKER_FAIL_CLOSED:-false}
     command:
       [
         "uvicorn",
@@ -265,7 +267,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)",
         ]
       interval: 10s
       timeout: 5s
@@ -344,6 +346,7 @@ services:
       METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:-}
     volumes:
       - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     entrypoint:
       [
         "/bin/sh",

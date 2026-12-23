@@ -4,21 +4,26 @@ import asyncio
 import base64
 import json
 import time
-from collections.abc import Awaitable, Callable
-from typing import Any
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
 from mcp import ClientSession, types
 from mcp.client.streamable_http import streamablehttp_client
+from redis.exceptions import RedisError
 
-from apps.gateway.circuit_breaker import CircuitBreaker
+from apps.gateway.circuit_breaker import AsyncCircuitBreaker, build_circuit_breaker
 from apps.gateway.downstream.registry import DownstreamServerConfig, DownstreamToolEntry
 from apps.gateway.metrics import GatewayMetrics
 from apps.mcp_servers.auth_middleware import SERVICE_TOKEN_HEADER
 from apps.shared.canonical import compute_schema_hash
 from apps.shared.contracts import ErrorCode, GuardrailError
-from apps.shared.telemetry import inject_trace_headers
+from apps.shared.telemetry import get_logger, inject_trace_headers
+
+logger = get_logger(__name__)
 
 _GCP_METADATA_IDENTITY_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
@@ -152,6 +157,26 @@ def _extract_error_message(result: types.CallToolResult) -> str:
     return "\n".join(parts) if parts else "Downstream MCP tool returned an error"
 
 
+@dataclass
+class ServerHealth:
+    """Tracks per-downstream server discovery health and tool registration count."""
+
+    healthy: bool = False
+    tools_count: int = 0
+    last_error: str | None = None
+    last_checked_at: datetime | None = None
+
+
+def _build_server_sub_url(cfg: DownstreamServerConfig, suffix: str) -> str:
+    """Build a sub-path URL for a downstream server by stripping trailing /mcp."""
+    parsed = urlsplit(cfg.url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/mcp"):
+        path = path[:-4]
+    normalized_suffix = suffix if suffix.startswith("/") else f"/{suffix}"
+    return f"{parsed.scheme}://{parsed.netloc}{path}{normalized_suffix}"
+
+
 class DownstreamClientManager:
     """Manages connections, tool discovery, namespacing, and circuit breakers for MCP servers."""
 
@@ -161,14 +186,23 @@ class DownstreamClientManager:
         *,
         metrics: GatewayMetrics | None = None,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
         id_token_provider: Callable[[str], Awaitable[str]] | None = None,
+        circuit_breaker_backend: Literal["memory", "redis"] = "memory",
+        circuit_breaker_fail_closed: bool = False,
+        redis_client: Any | None = None,
+        owns_redis_client: bool = False,
     ) -> None:
         self._configs: dict[str, DownstreamServerConfig] = {}
-        self._breakers: dict[str, CircuitBreaker] = {}
+        self._breakers: dict[str, AsyncCircuitBreaker] = {}
         self._tools: dict[str, DownstreamToolEntry] = {}
+        self._server_health: dict[str, ServerHealth] = {}
+        self._discovery_lock = asyncio.Lock()
         self._metrics = metrics
         self._id_token_cache = GcpIdTokenCache()
         self._id_token_provider = id_token_provider
+        self._redis_client = redis_client
+        self._owns_redis_client = owns_redis_client
 
         for cfg in configs:
             if "__" in cfg.name:
@@ -176,22 +210,50 @@ class DownstreamClientManager:
             if cfg.name in self._configs:
                 raise ValueError(f"Duplicate downstream server name: {cfg.name!r}")
             self._configs[cfg.name] = cfg
-            breaker = CircuitBreaker(
+            self._server_health[cfg.name] = ServerHealth()
+            breaker = build_circuit_breaker(
                 name=cfg.name,
+                backend=circuit_breaker_backend,
                 failure_threshold=cfg.failure_threshold,
                 recovery_timeout_seconds=cfg.recovery_timeout_seconds,
+                redis_client=self._redis_client,
+                owns_redis_client=False,
+                fail_closed=circuit_breaker_fail_closed,
                 clock=clock,
+                wall_clock=wall_clock,
+                on_backend_error=self._on_breaker_backend_error,
             )
             self._breakers[cfg.name] = breaker
             self._sync_breaker_metric(cfg.name, breaker)
 
-    def _sync_breaker_metric(self, server_name: str, breaker: CircuitBreaker) -> None:
+    def _on_breaker_backend_error(self, server_name: str) -> None:
+        if self._metrics is not None:
+            self._metrics.circuit_breaker_backend_errors_total.labels(server=server_name).inc()
+
+    def _sync_breaker_metric(self, server_name: str, breaker: AsyncCircuitBreaker) -> None:
         if self._metrics is not None:
             self._metrics.circuit_breaker_state.labels(server=server_name).set(int(breaker.state))
 
-    def get_circuit_breaker(self, server_name: str) -> CircuitBreaker | None:
-        """Return the CircuitBreaker for a configured downstream server."""
+    def get_circuit_breaker(self, server_name: str) -> AsyncCircuitBreaker | None:
+        """Return the AsyncCircuitBreaker for a configured downstream server."""
         return self._breakers.get(server_name)
+
+    async def ping_redis(self) -> bool | None:
+        """Ping the shared Redis client if configured, or return None when unset."""
+        if self._redis_client is None:
+            return None
+        try:
+            return bool(await self._redis_client.ping())
+        except (RedisError, OSError, TimeoutError):
+            return False
+
+    async def aclose(self) -> None:
+        """Close breakers and release the shared Redis client if owned by this manager."""
+        for breaker in self._breakers.values():
+            await breaker.aclose()
+        if self._owns_redis_client and self._redis_client is not None:
+            await self._redis_client.aclose()
+            self._redis_client = None
 
     async def _client_kwargs(self, cfg: DownstreamServerConfig) -> dict[str, Any]:
         headers: dict[str, str] = {SERVICE_TOKEN_HEADER: cfg.service_token}
@@ -217,48 +279,168 @@ class DownstreamClientManager:
             kwargs["httpx_client_factory"] = _make_asgi_client_factory(cfg.asgi_app)
         return kwargs
 
-    async def discover_tools(self) -> dict[str, DownstreamToolEntry]:
-        """Connect to all configured servers, validate tool names, and cache schemas."""
-        discovered: dict[str, DownstreamToolEntry] = {}
+    async def discover_tools(
+        self,
+        *,
+        fail_fast: bool = False,
+        server_names: Iterable[str] | None = None,
+    ) -> dict[str, DownstreamToolEntry]:
+        """Connect to configured servers, validate tool names, and cache schemas."""
+        target_names = set(server_names) if server_names is not None else None
+        async with self._discovery_lock:
+            for cfg in self._configs.values():
+                if target_names is not None and cfg.name not in target_names:
+                    continue
 
-        for cfg in self._configs.values():
+                async def _fetch(server_cfg: DownstreamServerConfig = cfg) -> list[types.Tool]:
+                    client_kwargs = await self._client_kwargs(server_cfg)
+                    async with (
+                        streamablehttp_client(**client_kwargs) as (
+                            read_stream,
+                            write_stream,
+                            _get_session_id,
+                        ),
+                        ClientSession(read_stream, write_stream) as session,
+                    ):
+                        await session.initialize()
+                        listed = await session.list_tools()
+                        return list(listed.tools)
 
-            async def _fetch(server_cfg: DownstreamServerConfig = cfg) -> list[types.Tool]:
-                client_kwargs = await self._client_kwargs(server_cfg)
-                async with (
-                    streamablehttp_client(**client_kwargs) as (
-                        read_stream,
-                        write_stream,
-                        _get_session_id,
-                    ),
-                    ClientSession(read_stream, write_stream) as session,
-                ):
-                    await session.initialize()
-                    listed = await session.list_tools()
-                    return list(listed.tools)
-
-            tools = await asyncio.wait_for(_fetch(), timeout=cfg.timeout_seconds)
-            for raw_tool in tools:
-                if "__" in raw_tool.name:
-                    raise ValueError(
-                        f"Downstream tool {raw_tool.name!r} on server {cfg.name!r} "
-                        "contains forbidden '__' delimiter"
+                try:
+                    tools = await asyncio.wait_for(_fetch(), timeout=cfg.timeout_seconds)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._server_health[cfg.name] = ServerHealth(
+                        healthy=False,
+                        tools_count=0,
+                        last_error=type(exc).__name__,
+                        last_checked_at=datetime.now(UTC),
                     )
-                qualified_name = f"{cfg.name}__{raw_tool.name}"
-                input_schema = dict(raw_tool.inputSchema or {"type": "object"})
-                namespaced_tool = raw_tool.model_copy(update={"name": qualified_name})
-                entry = DownstreamToolEntry(
-                    qualified_name=qualified_name,
-                    server_name=cfg.name,
-                    raw_name=raw_tool.name,
-                    tool=namespaced_tool,
-                    input_schema=input_schema,
-                    schema_hash=compute_schema_hash(input_schema),
-                )
-                discovered[qualified_name] = entry
+                    logger.warning(
+                        "downstream_discovery_failed",
+                        server=cfg.name,
+                        error=str(exc),
+                    )
+                    if fail_fast:
+                        raise
+                    continue
 
-        self._tools = discovered
-        return dict(self._tools)
+                server_tools: dict[str, DownstreamToolEntry] = {}
+                for raw_tool in tools:
+                    if "__" in raw_tool.name:
+                        raise ValueError(
+                            f"Downstream tool {raw_tool.name!r} on server {cfg.name!r} "
+                            "contains forbidden '__' delimiter"
+                        )
+                    qualified_name = f"{cfg.name}__{raw_tool.name}"
+                    input_schema = dict(raw_tool.inputSchema or {"type": "object"})
+                    namespaced_tool = raw_tool.model_copy(update={"name": qualified_name})
+                    server_tools[qualified_name] = DownstreamToolEntry(
+                        qualified_name=qualified_name,
+                        server_name=cfg.name,
+                        raw_name=raw_tool.name,
+                        tool=namespaced_tool,
+                        input_schema=input_schema,
+                        schema_hash=compute_schema_hash(input_schema),
+                    )
+
+                new_tools = {k: v for k, v in self._tools.items() if v.server_name != cfg.name}
+                new_tools.update(server_tools)
+                self._tools = new_tools
+
+                prev_healthy = self._server_health[cfg.name].healthy
+                now_healthy = len(server_tools) > 0
+                self._server_health[cfg.name] = ServerHealth(
+                    healthy=now_healthy,
+                    tools_count=len(server_tools),
+                    last_error=None,
+                    last_checked_at=datetime.now(UTC),
+                )
+                if not prev_healthy and now_healthy:
+                    logger.info(
+                        "downstream_discovery_recovered",
+                        server=cfg.name,
+                        tools_count=len(server_tools),
+                    )
+
+            return dict(self._tools)
+
+    async def refresh_unhealthy_servers(self) -> dict[str, bool]:
+        """Re-run discovery for servers currently marked unhealthy or with zero tools."""
+        unhealthy = [
+            name
+            for name, health in self._server_health.items()
+            if not health.healthy or health.tools_count == 0
+        ]
+        if unhealthy:
+            await self.discover_tools(fail_fast=False, server_names=unhealthy)
+        return {name: self._server_health[name].healthy for name in self._configs}
+
+    def get_server_health(self) -> dict[str, ServerHealth]:
+        """Return shallow copies of per-server discovery health states."""
+        return {name: replace(health) for name, health in self._server_health.items()}
+
+    async def check_readiness(self, timeout_seconds: float = 2.0) -> dict[str, str]:
+        """Concurrently probe /healthz on all configured downstream servers."""
+
+        async def _probe(cfg: DownstreamServerConfig) -> tuple[str, str]:
+            health = self._server_health[cfg.name]
+            healthz_url = _build_server_sub_url(cfg, "/healthz")
+            headers: dict[str, str] = {}
+            if cfg.use_gcp_id_token:
+                parsed = urlsplit(cfg.url)
+                if not parsed.scheme or not parsed.netloc:
+                    return (cfg.name, "degraded")
+                audience = f"{parsed.scheme}://{parsed.netloc}"
+                provider = (
+                    self._id_token_provider
+                    if self._id_token_provider is not None
+                    else self._id_token_cache.get_token
+                )
+                id_token = await asyncio.wait_for(provider(audience), timeout=timeout_seconds)
+                headers["X-Serverless-Authorization"] = f"Bearer {id_token}"
+
+            client_kwargs: dict[str, Any] = {
+                "timeout": httpx.Timeout(timeout_seconds),
+                "follow_redirects": False,
+            }
+            if cfg.asgi_app is not None:
+                client_kwargs["transport"] = httpx.ASGITransport(app=cfg.asgi_app)
+
+            async with (
+                asyncio.timeout(timeout_seconds),
+                httpx.AsyncClient(**client_kwargs) as client,
+            ):
+                response = await client.get(healthz_url, headers=headers)
+
+            is_ok = response.status_code == 200 and health.tools_count > 0
+            return (cfg.name, "ok" if is_ok else "degraded")
+
+        async def _safe_probe(cfg: DownstreamServerConfig) -> tuple[str, str]:
+            try:
+                return await _probe(cfg)
+            except Exception:
+                return (cfg.name, "degraded")
+
+        configs = list(self._configs.values())
+        if not configs:
+            return {}
+
+        results = await asyncio.gather(
+            *(_safe_probe(cfg) for cfg in configs),
+            return_exceptions=True,
+        )
+        status_map: dict[str, str] = {}
+        for cfg, result in zip(configs, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                status_map[cfg.name] = "degraded"
+            else:
+                name, state = result
+                status_map[name] = state
+        return status_map
 
     def list_all_tools(self) -> list[types.Tool]:
         """Return all discovered namespaced MCP tools."""
@@ -365,11 +547,8 @@ class DownstreamClientManager:
         if cfg is None:
             return {"status": "not_found"}
 
+        reconcile_url = _build_server_sub_url(cfg, "/internal/reconcile")
         parsed = urlsplit(cfg.url)
-        path = parsed.path.rstrip("/")
-        if path.endswith("/mcp"):
-            path = path[:-4]
-        reconcile_url = f"{parsed.scheme}://{parsed.netloc}{path}/internal/reconcile"
 
         headers: dict[str, str] = {SERVICE_TOKEN_HEADER: cfg.service_token}
         inject_trace_headers(headers)

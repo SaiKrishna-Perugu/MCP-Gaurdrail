@@ -60,10 +60,27 @@ check "cloud_run_dns_label_length" {
   }
 }
 
+check "cloud_run_scaling_bounds" {
+  assert {
+    condition = (
+      var.gateway_max_instances >= var.gateway_min_instances &&
+      var.mcp_server_max_instances >= var.mcp_server_min_instances
+    )
+    error_message = "Cloud Run max_instances must be >= min_instances for both gateway and south MCP servers."
+  }
+}
+
 resource "google_project_service" "apis" {
   for_each = local.required_apis
 
   project            = var.project_id
   service            = each.value
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "redis" {
+  count              = var.enable_redis ? 1 : 0
+  project            = var.project_id
+  service            = "redis.googleapis.com"
   disable_on_destroy = false
 }

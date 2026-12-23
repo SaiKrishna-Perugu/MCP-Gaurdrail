@@ -188,6 +188,8 @@ async def build_gateway_test_env(
             ENVIRONMENT="test",
             JWT_SECRET=TEST_JWT_SECRET,
             MAX_REQUEST_BYTES=max_request_bytes,
+            REAPER_ENABLED=False,
+            DOWNSTREAM_REDISCOVERY_INTERVAL_SECONDS=0.0,
         )
     )
 
