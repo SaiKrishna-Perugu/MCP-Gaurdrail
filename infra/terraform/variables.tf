@@ -353,3 +353,21 @@ variable "enable_audit_worm_bucket" {
   type        = bool
   default     = true
 }
+
+variable "enable_redis" {
+  description = "Provision ElastiCache for Redis so all Gateway tasks share one rate limit and circuit breaker."
+  type        = bool
+  default     = false
+}
+
+variable "redis_node_type" {
+  description = "ElastiCache node type when enable_redis is true."
+  type        = string
+  default     = "cache.t4g.small"
+}
+
+variable "alert_email" {
+  description = "Email address for CloudWatch alarms. Leave empty to create no alarms."
+  type        = string
+  default     = ""
+}

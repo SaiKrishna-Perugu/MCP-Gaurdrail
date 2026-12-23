@@ -147,10 +147,10 @@ flowchart LR
 | Role | Control-Plane Permissions | MCP Tool Rules & Constraints |
 | :--- | :--- | :--- |
 | **`viewer`** | `incidents:read`, `approvals:read`, `audit:read` | Read-only access to all `logs__*`, `github__get_*`/`github__list_*`, and `runbooks__*` tools (all `risk_level: low`). |
-| **`triage_agent`** | `incidents:read`, `incidents:create`, `approvals:request`, `approvals:read` | Explicit deny on `github__merge_pr` and `github__update_branch_protection`. Bounded reads (`limit: 1..100`, `top_k: 1..10`, `repo` matching `^acme/(payments\|checkout\|auth)-[a-z0-9-]+$`). Medium-risk writes (`github__post_pr_comment`, `github__create_issue`) require `requires_hitl: true` and `require_idempotency_key: true`. |
-| **`responder`** | `incidents:read`, `incidents:create`, `incidents:update`, `approvals:request`, `approvals:read` | Explicit deny on `github__update_branch_protection`. Same bounded reads and HITL medium-risk writes as `triage_agent`, plus `github__merge_pr` (`risk_level: high`, `requires_hitl: true`, `require_idempotency_key: true`, `repo` allowlisted). |
+| **`triage_agent`** | `incidents:read`, `incidents:report_usage`, `approvals:request`, `approvals:read`, `jobs:claim`, `jobs:update`, `jobs:read` | Explicit deny on `github__merge_pr` and `github__update_branch_protection`. Bounded reads (`limit: 1..100`, `top_k: 1..10`, `repo` matching `^acme/(payments\|checkout\|auth)-[a-z0-9-]+$`). Medium-risk writes (`github__post_pr_comment`, `github__create_issue`) require `requires_hitl: true` and `require_idempotency_key: true`. |
+| **`responder`** | `incidents:read`, `incidents:update`, `incidents:report_usage`, `approvals:request`, `approvals:read`, `jobs:claim`, `jobs:update`, `jobs:read` | Explicit deny on `github__update_branch_protection`. Same bounded reads and HITL medium-risk writes as `triage_agent`, plus `github__merge_pr` (`risk_level: high`, `requires_hitl: true`, `require_idempotency_key: true`, `repo` allowlisted). |
 | **`approver`** | `incidents:read`, `approvals:read`, `approvals:approve`, `approvals:reject`, `audit:read` | `rules: []` (zero MCP tool access). Enforces `forbid_self_approval: true`. |
-| **`admin`** | `incidents:read`, `incidents:create`, `incidents:update`, `approvals:read`, `approvals:request`, `approvals:approve`, `approvals:reject`, `audit:read`, `audit:verify`, `policy:read`, `policy:reload` | `rules: []` (zero MCP tool access). Enforces `forbid_self_approval: true`. Sole role with `audit:verify`. |
+| **`admin`** | `incidents:read`, `incidents:create`, `incidents:update`, `jobs:read`, `approvals:read`, `approvals:request`, `approvals:approve`, `approvals:reject`, `audit:read`, `audit:verify`, `metrics:read`, `policy:read`, `policy:reload`, `auth:revoke` | `rules: []` (zero MCP tool access). Enforces `forbid_self_approval: true`. Sole role with `audit:verify`. |
 
 ---
 
@@ -367,7 +367,7 @@ flowchart TD
 5. **Step 5 — Non-Mutating Idempotency Peek:** Write tools with `require_idempotency_key: true` require `Idempotency-Key` (or `_meta.idempotency_key`), returning `IDEMPOTENCY_KEY_REQUIRED` if absent. `_peek_idempotency` checks active ledger entries without mutating DB state: mismatched `(tool_name, args_hash)` returns `IDEMPOTENCY_CONFLICT`, active `in_progress` returns `IDEMPOTENCY_IN_PROGRESS`, and `completed` replays the cached response (verifying `approval_id` ownership/binding if HITL-gated).
 6. **Step 6 — HITL Gate & Single-Use Atomic CAS:** If `requires_hitl` and no `approval_id` is supplied, Gateway creates a `pending` `Approval` (storing `args_redacted` and `args_hash`, TTL `900s`) and returns `APPROVAL_REQUIRED` with `approval_id`. When `approval_id` is supplied, `ApprovalRepo.consume_approved_atomic` executes a single conditional SQL `UPDATE ... WHERE status='approved' AND consumed_at IS NULL AND expires_at > now AND tenant_id=... AND requested_by=... AND tool_name=... AND args_hash=...`. Any mismatch or reuse returns `APPROVAL_TAMPERED`, `APPROVAL_ALREADY_CONSUMED`, `APPROVAL_EXPIRED`, or `APPROVAL_NOT_APPROVED`.
 7. **Step 7 — Incident Budget & Scoped Idempotency Claim:** If `incident_id` is supplied, `BudgetRepo.check_and_increment_tool_call` atomically checks `tool_calls_count < 20` and `cost_microusd <= 500000` (`BUDGET_EXCEEDED` on breach). `IdempotencyRepo.claim_or_get` then inserts an `in_progress` claim and commits **before** downstream I/O so concurrent retries see `in_progress`.
-8. **Step 8 — Outbound Redaction & Circuit-Broken Downstream Call:** Write tools send `args_redacted` (never raw secrets) to the downstream server via `DownstreamClientManager.call_tool`, guarded by a per-server `CircuitBreaker` (`failure_threshold=5`, `recovery_timeout_seconds=30.0`) and `DOWNSTREAM_TIMEOUT_SECONDS` (`15.0s`). Downstream errors mark the idempotency entry `failed` (allowing safe retry).
+8. **Step 8 — Outbound Redaction & Circuit-Broken Downstream Call:** Write tools send `args_redacted` (never raw secrets) to the downstream server via `DownstreamClientManager.call_tool`, guarded by a per-server `CircuitBreaker` (`failure_threshold=5`, `recovery_timeout_seconds=30.0`) and `DOWNSTREAM_TIMEOUT_SECONDS` (`15.0s`). If the call was never sent, the entry is marked `failed` (safe to retry). Otherwise the write may have been applied: the entry becomes `unknown`, never expires, and is reconciled against GitHub before any retry. An identical write sent under a new key continues the `unknown` entry instead of running again.
 9. **Step 9 — Inbound Redaction, Untrusted Sanitization & Audit Hash Chain:** `redact_value` masks secrets/PII in the downstream response. For read tools (`logs__*`, `github__get_*`, `github__list_*`, `runbooks__*`), `sanitize_and_wrap_untrusted` neutralizes ChatML/Llama/Markdown system delimiters with `[NEUTRALIZED_DELIMITER]`, emits `injection_signal` audit events and `mcp_gateway_injection_signals_total` metrics if triggered, and attaches `_provenance`. Finally, `IdempotencyRepo.complete` caches `final_payload` and `AuditRepo.append_event` extends the tenant's SHA-256 hash chain.
 
 #### 7-Table PostgreSQL Schema & Integrity Constraints (`0001_initial_schema.py`)
@@ -600,16 +600,17 @@ print(create_access_token(sub='sec-admin-1', tenant_id='default', roles=['admin'
 #### Step 2: Create a Tracked Incident via the Gateway Control Plane
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8000/v1/incidents \
-  -H "Authorization: Bearer ${TRIAGE_JWT}" \
+# Requires incidents:create (admin or intake); the Gateway assigns the incident ID.
+INCIDENT_ID=$(curl -sS -X POST http://127.0.0.1:8000/v1/incidents \
+  -H "Authorization: Bearer ${ADMIN_JWT}" \
   -H "Content-Type: application/json" \
   -d '{
-    "incident_id": "inc-e2e-1001",
     "service": "payments-api",
     "severity": "sev1",
     "title": "QueuePool saturation on capture",
     "description": "HTTP 500 spikes starting after PR #42"
-  }' | python -m json.tool
+  }' | python -c "import json,sys; print(json.load(sys.stdin)['id'])")
+echo "${INCIDENT_ID}"
 ```
 
 #### Step 3: Run Read-Only Triage (Completes Autonomously)
@@ -621,7 +622,7 @@ docker compose exec -T \
   agent-worker python -m apps.agent_worker.worker \
   --gateway-url http://gateway:8000 \
   --checkpoint-backend postgres \
-  --incident-id inc-e2e-1001 \
+  --incident-id "${INCIDENT_ID}" \
   --thread-id triage-ro-1001
 ```
 
@@ -634,7 +635,7 @@ docker compose exec -T \
   agent-worker python -m apps.agent_worker.worker \
   --gateway-url http://gateway:8000 \
   --checkpoint-backend postgres \
-  --incident-id inc-e2e-1001 \
+  --incident-id "${INCIDENT_ID}" \
   --thread-id triage-hitl-1001 \
   --require-write
 ```
@@ -687,7 +688,9 @@ curl -sS "http://127.0.0.1:8000/v1/audit/events?limit=20" \
   -H "Authorization: Bearer ${ADMIN_JWT}" | python -m json.tool
 
 # Scrape raw Prometheus exposition metrics or open http://127.0.0.1:9090
-curl -sS http://127.0.0.1:8000/metrics | head -n 30
+# (requires metrics:read or METRICS_AUTH_TOKEN)
+curl -sS http://127.0.0.1:8000/metrics \
+  -H "Authorization: Bearer ${ADMIN_JWT}" | head -n 30
 ```
 
 ---
@@ -764,8 +767,8 @@ docker compose down -v
 | `GET /ui` | Unauthenticated static shell | None | Serves Control Plane Review UI HTML (`control_plane.html`) with strict CSP (no `'unsafe-inline'`), `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. |
 | `GET /ui/control_plane.js` | Unauthenticated static asset | None | Serves DOM-safe Control Plane client JS (`control_plane.js`) with identical security headers. |
 | `GET /ui/control_plane.css` | Unauthenticated static asset | None | Serves Control Plane stylesheet (`control_plane.css`) with identical security headers. |
-| `GET /metrics` | Unauthenticated | None | Prometheus exposition metrics (`CONTENT_TYPE_LATEST`). |
-| `POST /v1/incidents` | `incidents:create` | JSON `{service, severity, title, description, incident_id?}` + optional `X-Correlation-Id` | HTTP `201` `IncidentDTO`; records `incident_created` audit event. |
+| `GET /metrics` | `metrics:read` or `METRICS_AUTH_TOKEN` bearer | None | Prometheus exposition metrics (`CONTENT_TYPE_LATEST`). |
+| `POST /v1/incidents` | `incidents:create` | JSON `{service, severity, title, description}` + optional `X-Correlation-Id` | HTTP `201` `IncidentDTO`; records `incident_created` audit event. |
 | `GET /v1/incidents` | `incidents:read` | `limit` (`1..200`, default `50`) | Tenant-scoped `list[IncidentDTO]` ordered newest-first. |
 | `GET /v1/incidents/{incident_id}` | `incidents:read` | Path `incident_id` | `IncidentDTO` or `404 NOT_FOUND`. |
 | `GET /v1/approvals` | `approvals:read` | `status?`, `limit` (`1..200`, default `50`) | Tenant-scoped `list[ApprovalDTO]` with `args_redacted` and `args_hash`. |
@@ -779,7 +782,7 @@ docker compose down -v
 
 | Metric Name | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
-| `mcp_gateway_tool_calls_total` | `Counter` | `tool_name`, `decision`, `tenant_id` | Total MCP tool call outcomes (`allowed`, `denied`, `rate_limited`, `validation_error`, `idempotency_key_required`, `idempotency_conflict`, `idempotent_replay`, `approval_required`, `budget_exceeded`, `downstream_error`). |
+| `mcp_gateway_tool_calls_total` | `Counter` | `tool_name`, `decision` | Total MCP tool call outcomes (`allowed`, `denied`, `rate_limited`, `validation_error`, `idempotency_key_required`, `idempotency_conflict`, `idempotent_replay`, `approval_required`, `budget_exceeded`, `downstream_error`). |
 | `mcp_gateway_hitl_approvals_total` | `Counter` | `status`, `risk_level` | HITL transitions (`pending`, `approved`, `rejected`, `consumed`). |
 | `mcp_gateway_redactions_total` | `Counter` | `category`, `direction` | Secret/PII redactions (`outbound`, `inbound`). |
 | `mcp_gateway_injection_signals_total` | `Counter` | `source`, `pattern` | Prompt-injection signals detected in untrusted read outputs. |
@@ -790,7 +793,7 @@ docker compose down -v
 
 - **North `/mcp` Streamable HTTP Endpoint:** Accepts `Bearer <JWT>` in `Authorization`. Supports guardrail headers `Idempotency-Key`, `X-Approval-Id`, `X-Incident-Id`, and `X-Correlation-Id`. For `tools/call`, `_meta.idempotency_key`, `_meta.approval_id`, and `_meta.incident_id` serve as fallbacks when HTTP headers are absent.
 - **South `/mcp` Endpoints (`8001`, `8002`, `8003`):** Require `X-Gateway-Service-Token` (`hmac.compare_digest`) and allowlisted `Host` headers (`TransportSecuritySettings`). Exact `/mcp` paths are internally normalized to `/mcp/` without issuing `307` redirects.
-- **Canonical `ErrorCode` Values ([`apps/shared/contracts.py`](apps/shared/contracts.py)):** `UNAUTHORIZED`, `FORBIDDEN`, `POLICY_DENIED`, `APPROVAL_REQUIRED`, `APPROVAL_NOT_FOUND`, `APPROVAL_EXPIRED`, `APPROVAL_ALREADY_CONSUMED`, `APPROVAL_TAMPERED`, `APPROVAL_NOT_APPROVED`, `SELF_APPROVAL_FORBIDDEN`, `IDEMPOTENCY_CONFLICT`, `IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_KEY_REQUIRED`, `BUDGET_EXCEEDED`, `RATE_LIMITED`, `VALIDATION_ERROR`, `PAYLOAD_TOO_LARGE`, `DOWNSTREAM_ERROR`, `INJECTION_DETECTED`, `NOT_FOUND`, `INTERNAL_ERROR`.
+- **Canonical `ErrorCode` Values ([`apps/shared/contracts.py`](apps/shared/contracts.py)):** `UNAUTHORIZED`, `FORBIDDEN`, `POLICY_DENIED`, `APPROVAL_REQUIRED`, `APPROVAL_NOT_FOUND`, `APPROVAL_EXPIRED`, `APPROVAL_ALREADY_CONSUMED`, `APPROVAL_TAMPERED`, `APPROVAL_NOT_APPROVED`, `SELF_APPROVAL_FORBIDDEN`, `IDEMPOTENCY_CONFLICT`, `IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_KEY_REQUIRED`, `IDEMPOTENCY_OUTCOME_UNKNOWN`, `BUDGET_EXCEEDED`, `RATE_LIMITED`, `VALIDATION_ERROR`, `PAYLOAD_TOO_LARGE`, `DOWNSTREAM_ERROR`, `INJECTION_DETECTED`, `NOT_FOUND`, `INTERNAL_ERROR`.
 
 ### CLI Reference: `apps.agent_worker.worker` (All 20 Flags)
 

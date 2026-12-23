@@ -84,6 +84,12 @@ With scale-to-zero (`min_instance_count = 0`) and a zonal `db-f1-micro` Cloud SQ
 
 > Enabling `separate_checkpoint_instance = true` adds a second Cloud SQL instance, and enabling `enable_cloud_nat = true` (needed only when running live SaaS connectors such as GitHub/Datadog/OpenSearch from VPC-egress services) adds Cloud NAT hourly + per-GB charges.
 
+### Agent worker schedule and alerts
+
+- Cloud Scheduler starts the `agent-worker` job on `worker_schedule` (default: every minute). Each run drains the queue and exits after 60 idle seconds. A slower schedule costs less but makes new incidents and approved writes wait longer.
+- Set `alert_email` to create Cloud Monitoring alerts for Gateway 5xx responses and failed worker runs.
+- Live GitHub, Datadog and OpenSearch backends need `enable_cloud_nat = true`.
+
 ### Optional Memorystore for Redis (`enable_redis = true`)
 
 To enable distributed Redis rate limiting and circuit breaking across Gateway replicas (`RATE_LIMIT_BACKEND=redis`, `CIRCUIT_BREAKER_BACKEND=redis`):

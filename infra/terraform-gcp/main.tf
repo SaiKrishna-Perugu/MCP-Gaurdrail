@@ -48,6 +48,8 @@ locals {
     "cloudresourcemanager.googleapis.com",
     "logging.googleapis.com",
     "storage.googleapis.com",
+    "cloudscheduler.googleapis.com",
+    "monitoring.googleapis.com",
   ])
 }
 
@@ -70,6 +72,20 @@ check "cloud_run_scaling_bounds" {
       var.mcp_server_max_instances >= var.mcp_server_min_instances
     )
     error_message = "Cloud Run max_instances must be >= min_instances for both gateway and south MCP servers."
+  }
+}
+
+check "shared_rate_limits" {
+  assert {
+    condition     = var.enable_redis || var.gateway_max_instances <= 1
+    error_message = "enable_redis is false with more than one Gateway instance: every instance enforces its own rate limit, so the effective limit is multiplied by the instance count."
+  }
+}
+
+check "live_backend_egress" {
+  assert {
+    condition     = var.enable_cloud_nat || (var.github_backend == "mock" && var.logs_backend == "mock")
+    error_message = "Live GitHub, Datadog or OpenSearch backends need outbound internet access: set enable_cloud_nat = true."
   }
 }
 

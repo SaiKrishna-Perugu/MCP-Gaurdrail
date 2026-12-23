@@ -322,3 +322,15 @@ variable "audit_worm_lock_retention_policy" {
   type        = bool
   default     = false
 }
+
+variable "worker_schedule" {
+  description = "Cron schedule (UTC) that starts the agent-worker job. Bounds how long a queued job or approval waits."
+  type        = string
+  default     = "* * * * *"
+}
+
+variable "alert_email" {
+  description = "Email address for Cloud Monitoring alerts. Leave empty to create no alert policies."
+  type        = string
+  default     = ""
+}

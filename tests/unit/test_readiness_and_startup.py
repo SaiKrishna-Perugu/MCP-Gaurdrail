@@ -418,6 +418,7 @@ async def test_discover_tools_fail_fast_and_forbidden_double_underscore() -> Non
 async def test_check_readiness_attaches_gcp_id_token_and_never_service_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "test")
     cloud_run_host = "logs-probe.us-central1.run.app"
     monkeypatch.setenv("MCP_ALLOWED_HOSTS", f"{cloud_run_host},{cloud_run_host}:*")
     inner_app = create_logs_app(service_token=TEST_LOGS_TOKEN)
