@@ -1,5 +1,7 @@
 """Prometheus metrics registry and helpers for the MCP Guardrail gateway."""
 
+from collections.abc import Set as AbstractSet
+
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
@@ -8,6 +10,11 @@ from prometheus_client import (
     Histogram,
     generate_latest,
 )
+
+
+def normalize_tool_name(tool_name: str, known_tools: AbstractSet[str]) -> str:
+    """Return tool_name if registered on a downstream server, else 'unknown'."""
+    return tool_name if tool_name in known_tools else "unknown"
 
 
 class GatewayMetrics:
@@ -19,7 +26,7 @@ class GatewayMetrics:
         self.tool_calls_total = Counter(
             "mcp_gateway_tool_calls_total",
             "Total MCP tool call attempts processed by the policy gateway.",
-            labelnames=["tool_name", "decision", "tenant_id"],
+            labelnames=["tool_name", "decision"],
             registry=self.registry,
         )
         self.hitl_approvals_total = Counter(

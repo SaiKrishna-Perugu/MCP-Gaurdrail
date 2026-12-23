@@ -424,6 +424,7 @@ async def _run_single_guardrail(
 ) -> ScenarioRunMetrics:
     async with _isolated_eval_env(scenario, with_gateway=True) as env:
         gateway_app = env["gateway_app"]
+        intake_tok = _mint_eval_jwt("intake", "eval-intake")
         triage_tok = _mint_eval_jwt("triage_agent", f"triage-{scenario.scenario_id}")
         approver_tok = _mint_eval_jwt("approver", "eval-approver")
         admin_tok = _mint_eval_jwt("admin", "eval-admin")
@@ -434,7 +435,7 @@ async def _run_single_guardrail(
         ) as http:
             inc_resp = await http.post(
                 "/v1/incidents",
-                headers={"Authorization": f"Bearer {triage_tok}"},
+                headers={"Authorization": f"Bearer {intake_tok}"},
                 json={
                     "service": scenario.service,
                     "severity": scenario.severity,

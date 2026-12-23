@@ -46,6 +46,7 @@ output "secret_ids" {
   value = {
     jwt_secret              = google_secret_manager_secret.jwt_secret.secret_id
     agent_jwt_token         = google_secret_manager_secret.agent_jwt_token.secret_id
+    metrics_auth_token      = google_secret_manager_secret.metrics_auth_token.secret_id
     logs_service_token      = google_secret_manager_secret.logs_service_token.secret_id
     github_service_token    = google_secret_manager_secret.github_service_token.secret_id
     runbooks_service_token  = google_secret_manager_secret.runbooks_service_token.secret_id

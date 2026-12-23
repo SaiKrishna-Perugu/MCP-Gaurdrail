@@ -15,7 +15,18 @@ import httpx
 import jwt
 from pydantic import BaseModel
 
-from apps.shared.contracts import ErrorCode, GuardrailError, Principal
+from apps.shared.config import validate_jwt_secret
+from apps.shared.contracts import (
+    MAX_EMAIL_LEN,
+    MAX_JTI_LEN,
+    MAX_ROLE_LEN,
+    MAX_SUB_LEN,
+    MAX_TENANT_ID_LEN,
+    ErrorCode,
+    GuardrailError,
+    Principal,
+    validate_bounded_identifier,
+)
 from apps.shared.http_utils import validate_base_url
 
 _SYMMETRIC_ALGORITHMS: frozenset[str] = frozenset({"HS256", "HS384", "HS512"})
@@ -317,8 +328,7 @@ class JWTAuthenticator:
                 raise ValueError(
                     "Cannot mix symmetric JWT algorithm with asymmetric public_key/jwks config"
                 )
-            if not has_secret:
-                raise ValueError("JWT secret must not be empty")
+            validate_jwt_secret(secret, algorithm=algorithm, environment="test")
             self._secret = secret
         else:
             if has_secret:
@@ -427,62 +437,129 @@ class JWTAuthenticator:
                 status_code=401,
             ) from exc
 
-        sub = claims.get("sub")
-        if not isinstance(sub, str) or not sub.strip():
+        raw_sub = claims.get("sub")
+        if not isinstance(raw_sub, str):
             raise GuardrailError(
                 ErrorCode.UNAUTHORIZED,
                 "JWT missing valid 'sub' claim",
                 status_code=401,
             )
+        try:
+            sub = validate_bounded_identifier(raw_sub, MAX_SUB_LEN, "sub")
+        except GuardrailError as exc:
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                f"JWT invalid 'sub' claim: {exc.message}",
+                status_code=401,
+            ) from exc
 
-        tenant_id = claims.get("tenant_id")
-        if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raw_tenant_id = claims.get("tenant_id")
+        if not isinstance(raw_tenant_id, str):
             raise GuardrailError(
                 ErrorCode.UNAUTHORIZED,
                 "JWT missing required 'tenant_id' claim",
                 status_code=401,
             )
+        try:
+            tenant_id = validate_bounded_identifier(raw_tenant_id, MAX_TENANT_ID_LEN, "tenant_id")
+        except GuardrailError as exc:
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                f"JWT invalid 'tenant_id' claim: {exc.message}",
+                status_code=401,
+            ) from exc
 
-        jti = claims.get("jti")
-        if not isinstance(jti, str) or not jti.strip():
+        raw_jti = claims.get("jti")
+        if not isinstance(raw_jti, str):
             raise GuardrailError(
                 ErrorCode.UNAUTHORIZED,
                 "JWT missing valid 'jti' claim",
                 status_code=401,
             )
+        try:
+            jti = validate_bounded_identifier(raw_jti, MAX_JTI_LEN, "jti")
+        except GuardrailError as exc:
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                f"JWT invalid 'jti' claim: {exc.message}",
+                status_code=401,
+            ) from exc
 
         raw_roles = claims.get("roles")
         if (
             not isinstance(raw_roles, list)
             or not raw_roles
-            or any(not isinstance(r, str) or not r.strip() for r in raw_roles)
+            or len(raw_roles) > 32
+            or any(not isinstance(r, str) for r in raw_roles)
         ):
             raise GuardrailError(
                 ErrorCode.UNAUTHORIZED,
-                "JWT missing non-empty 'roles' claim",
+                "JWT missing valid bounded 'roles' claim",
                 status_code=401,
             )
-        roles = [r.strip() for r in raw_roles]
-
-        raw_scopes = claims.get("scopes", [])
-        if not isinstance(raw_scopes, list) or any(not isinstance(s, str) for s in raw_scopes):
+        try:
+            roles = [validate_bounded_identifier(r, MAX_ROLE_LEN, "role") for r in raw_roles]
+        except GuardrailError as exc:
             raise GuardrailError(
                 ErrorCode.UNAUTHORIZED,
-                "JWT 'scopes' claim must be a list of strings",
+                f"JWT invalid 'roles' claim: {exc.message}",
+                status_code=401,
+            ) from exc
+
+        raw_scopes = claims.get("scopes", [])
+        if (
+            not isinstance(raw_scopes, list)
+            or len(raw_scopes) > 64
+            or any(not isinstance(s, str) for s in raw_scopes)
+        ):
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED,
+                "JWT 'scopes' claim must be a bounded list of strings",
                 status_code=401,
             )
+        scopes: list[str] = []
+        for s in raw_scopes:
+            try:
+                scopes.append(validate_bounded_identifier(s, 128, "scope"))
+            except GuardrailError as exc:
+                raise GuardrailError(
+                    ErrorCode.UNAUTHORIZED,
+                    f"JWT invalid 'scopes' claim: {exc.message}",
+                    status_code=401,
+                ) from exc
 
         raw_email = claims.get("email")
-        email = raw_email if isinstance(raw_email, str) else None
+        email: str | None = None
+        if raw_email is not None:
+            if not isinstance(raw_email, str):
+                raise GuardrailError(
+                    ErrorCode.UNAUTHORIZED,
+                    "JWT 'email' claim must be a string",
+                    status_code=401,
+                )
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_email):
+                raise GuardrailError(
+                    ErrorCode.UNAUTHORIZED,
+                    "JWT 'email' claim must not contain control characters",
+                    status_code=401,
+                )
+            cleaned_email = raw_email.strip()
+            if len(cleaned_email) > MAX_EMAIL_LEN:
+                raise GuardrailError(
+                    ErrorCode.UNAUTHORIZED,
+                    f"JWT 'email' claim exceeds maximum length ({MAX_EMAIL_LEN})",
+                    status_code=401,
+                )
+            email = cleaned_email or None
 
         return Principal(
-            sub=sub.strip(),
-            tenant_id=tenant_id.strip(),
+            sub=sub,
+            tenant_id=tenant_id,
             role=roles[0],
             roles=roles,
-            scopes=list(raw_scopes),
+            scopes=scopes,
             email=email,
-            jti=jti.strip(),
+            jti=jti,
         )
 
     async def averify_token(self, token: str) -> Principal:

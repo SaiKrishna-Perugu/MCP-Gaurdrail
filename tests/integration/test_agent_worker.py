@@ -32,17 +32,18 @@ from tests.conftest import GatewayTestEnv, MutableClock
 
 async def _create_incident(
     gateway_env: GatewayTestEnv,
-    token: str,
+    _token: str,
     *,
     service: str = "payments-api",
     severity: str = "sev1",
     title: str = "QueuePool saturation on capture",
     description: str = "500 spikes starting after PR #42",
 ) -> str:
+    intake_tok = gateway_env.mint_jwt(role="intake", sub="intake-worker-test")
     async with gateway_env.http_client() as client:
         resp = await client.post(
             "/v1/incidents",
-            headers={"Authorization": f"Bearer {token}"},
+            headers={"Authorization": f"Bearer {intake_tok}"},
             json={
                 "service": service,
                 "severity": severity,

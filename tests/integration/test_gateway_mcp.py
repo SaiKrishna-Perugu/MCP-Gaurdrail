@@ -72,11 +72,12 @@ async def test_mcp_ping_and_role_filtered_tools_list(gateway_env: GatewayTestEnv
 async def test_mcp_end_to_end_read_routing_across_all_three_servers(
     gateway_env: GatewayTestEnv,
 ) -> None:
+    intake_tok = gateway_env.mint_jwt(role="intake", sub="intake-1")
     triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-1")
     async with gateway_env.http_client() as client:
         inc_resp = await client.post(
             "/v1/incidents",
-            headers={"Authorization": f"Bearer {triage_tok}"},
+            headers={"Authorization": f"Bearer {intake_tok}"},
             json={
                 "service": "payments-api",
                 "severity": "sev1",
@@ -122,6 +123,7 @@ async def test_mcp_end_to_end_read_routing_across_all_three_servers(
 async def test_control_plane_incidents_hitl_approval_audit_health_and_metrics(
     gateway_env: GatewayTestEnv,
 ) -> None:
+    intake_tok = gateway_env.mint_jwt(role="intake", sub="intake-operator")
     triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-agent-1")
     approver_tok = gateway_env.mint_jwt(role="approver", sub="oncall-human")
     admin_tok = gateway_env.mint_jwt(role="admin", sub="sec-admin")
@@ -135,7 +137,7 @@ async def test_control_plane_incidents_hitl_approval_audit_health_and_metrics(
         # Create, list, and fetch incident
         create_inc = await client.post(
             "/v1/incidents",
-            headers={"Authorization": f"Bearer {triage_tok}"},
+            headers={"Authorization": f"Bearer {intake_tok}"},
             json={
                 "service": "payments-api",
                 "severity": "sev1",
@@ -217,7 +219,8 @@ async def test_control_plane_incidents_hitl_approval_audit_health_and_metrics(
         )
         assert not exec_res.isError
         exec_data = _parse_tool_result(exec_res)
-        assert exec_data["comment"]["body"] == comment_args["body"]
+        assert exec_data["comment"]["body"].startswith(comment_args["body"])
+        assert "<!-- mcp-guardrail-idempotency:idem_" in exec_data["comment"]["body"]
 
     assert len(gateway_env.github_store.mutations) == 1
 
@@ -264,8 +267,11 @@ async def test_control_plane_incidents_hitl_approval_audit_health_and_metrics(
         )
         assert forbidden_verify.status_code == 403
 
-        # Prometheus metrics exposition
-        metrics_resp = await client.get("/metrics")
+        # Prometheus metrics exposition (protected by admin JWT / METRICS_AUTH_TOKEN)
+        metrics_resp = await client.get(
+            "/metrics",
+            headers={"Authorization": f"Bearer {admin_tok}"},
+        )
         assert metrics_resp.status_code == 200
         body_text = metrics_resp.text
         assert "mcp_gateway_tool_calls_total" in body_text

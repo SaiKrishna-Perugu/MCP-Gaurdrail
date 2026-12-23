@@ -30,6 +30,13 @@ resource "aws_secretsmanager_secret" "agent_jwt_token" {
   recovery_window_in_days = 7
 }
 
+resource "aws_secretsmanager_secret" "metrics_auth_token" {
+  name                    = "${local.name_prefix}/metrics-auth-token"
+  description             = "Bearer token authorizing Prometheus scraping of Gateway /metrics"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
 resource "aws_secretsmanager_secret" "db_password" {
   name                    = "${local.name_prefix}/rds-master-password"
   description             = "PostgreSQL database password for mcp-guardrail"

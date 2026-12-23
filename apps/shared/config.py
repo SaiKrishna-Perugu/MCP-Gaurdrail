@@ -5,6 +5,80 @@ from functools import lru_cache
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_SYMMETRIC_MIN_SECRET_LENGTHS: dict[str, int] = {
+    "HS256": 32,
+    "HS384": 48,
+    "HS512": 64,
+}
+_WEAK_EXACT_SECRETS: frozenset[str] = frozenset(
+    {
+        "local-dev-jwt-secret-change-me-at-least-32-bytes",
+        "secret",
+        "changeme",
+        "change-me",
+        "password",
+        "default",
+        "dev-secret",
+        "jwt-secret",
+    }
+)
+_WEAK_SECRET_SUBSTRINGS: tuple[str, ...] = (
+    "local-dev-jwt-secret",
+    "change-me",
+    "changeme",
+    "placeholder",
+    "your-secret",
+)
+_NON_PROD_SECRET_PREFIXES: tuple[str, ...] = ("ci-test-", "test-", "eval-")
+
+
+def validate_jwt_secret(
+    secret: str | None,
+    *,
+    algorithm: str = "HS256",
+    environment: str = "production",
+) -> str:
+    """Validate that a symmetric JWT secret meets length, entropy, and non-default rules."""
+    if not isinstance(secret, str) or not secret:
+        raise ValueError("JWT_SECRET must be configured via environment or test fixture")
+    if secret != secret.strip():
+        raise ValueError("JWT_SECRET must not have leading or trailing whitespace")
+
+    min_len = _SYMMETRIC_MIN_SECRET_LENGTHS.get(algorithm, 32)
+    if len(secret) < min_len:
+        raise ValueError(
+            f"JWT_SECRET length ({len(secret)}) is below minimum {min_len} for {algorithm}"
+        )
+    if len(set(secret)) < 8:
+        raise ValueError("JWT_SECRET has insufficient character entropy (need >= 8 unique chars)")
+
+    lowered = secret.lower()
+    if lowered in _WEAK_EXACT_SECRETS or any(sub in lowered for sub in _WEAK_SECRET_SUBSTRINGS):
+        raise ValueError("JWT_SECRET uses a known weak/default placeholder value")
+
+    env_norm = environment.strip().lower()
+    if env_norm not in {"test", "testing"} and lowered.startswith(_NON_PROD_SECRET_PREFIXES):
+        raise ValueError(
+            f"JWT_SECRET with test/eval prefix is forbidden in environment {environment!r}"
+        )
+    return secret
+
+
+def validate_metrics_token(token: str | None) -> str | None:
+    """Validate an optional METRICS_AUTH_TOKEN when configured."""
+    if token is None or token == "":
+        return None
+    if token != token.strip():
+        raise ValueError("METRICS_AUTH_TOKEN must not have leading or trailing whitespace")
+    if len(token) < 32:
+        raise ValueError("METRICS_AUTH_TOKEN must be at least 32 characters")
+    if len(set(token)) < 8:
+        raise ValueError("METRICS_AUTH_TOKEN has insufficient character entropy")
+    lowered = token.lower()
+    if lowered in _WEAK_EXACT_SECRETS or any(sub in lowered for sub in _WEAK_SECRET_SUBSTRINGS):
+        raise ValueError("METRICS_AUTH_TOKEN uses a known weak/default placeholder value")
+    return token
+
 
 class GatewaySettings(BaseSettings):
     """Environment-backed settings for mcp-guardrail."""
@@ -15,7 +89,7 @@ class GatewaySettings(BaseSettings):
         extra="ignore",
     )
 
-    ENVIRONMENT: str = "development"
+    ENVIRONMENT: str = "production"
     LOG_LEVEL: str = "INFO"
     OTEL_SERVICE_NAME: str = "mcp-guardrail"
     OTEL_EXPORTER_OTLP_ENDPOINT: str | None = None
@@ -29,6 +103,7 @@ class GatewaySettings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_ISSUER: str = "mcp-guardrail"
     JWT_AUDIENCE: str = "mcp-guardrail-gateway"
+    METRICS_AUTH_TOKEN: str | None = None
 
     POLICY_PATH: str = "policies/rbac.yaml"
 
@@ -100,10 +175,12 @@ class GatewaySettings(BaseSettings):
     OPENSEARCH_PASSWORD: str | None = None
 
     def require_jwt_secret(self) -> str:
-        """Return configured JWT secret or raise if missing."""
-        if not self.JWT_SECRET:
-            raise ValueError("JWT_SECRET must be configured via environment or test fixture")
-        return self.JWT_SECRET
+        """Return validated JWT secret or raise if missing or weak."""
+        return validate_jwt_secret(
+            self.JWT_SECRET,
+            algorithm=self.JWT_ALGORITHM,
+            environment=self.ENVIRONMENT,
+        )
 
 
 @lru_cache

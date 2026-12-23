@@ -6,6 +6,9 @@ scrape_configs:
   - job_name: "mcp-guardrail-gateway"
     scrape_interval: 15s
     metrics_path: "/metrics"
+    authorization:
+      type: Bearer
+      credentials_file: /tmp/metrics_token
     static_configs:
       - targets: ["gateway:8000"]
         labels:

@@ -264,6 +264,10 @@ class DownstreamClientManager:
         """Return all discovered namespaced MCP tools."""
         return [entry.tool for entry in self._tools.values()]
 
+    def known_tool_names(self) -> frozenset[str]:
+        """Return the set of registered qualified tool names."""
+        return frozenset(self._tools.keys())
+
     def get_tool(self, qualified_name: str) -> DownstreamToolEntry | None:
         """Return a discovered tool entry by qualified <server>__<tool> name."""
         return self._tools.get(qualified_name)
@@ -276,12 +280,15 @@ class DownstreamClientManager:
                 ErrorCode.NOT_FOUND,
                 f"Unknown downstream tool '{qualified_name}'",
                 status_code=404,
+                details={"write_outcome": "not_sent"},
             )
 
         cfg = self._configs[entry.server_name]
         breaker = self._breakers[entry.server_name]
+        call_tool_sent = False
 
         async def _invoke() -> types.CallToolResult:
+            nonlocal call_tool_sent
             client_kwargs = await self._client_kwargs(cfg)
             async with (
                 streamablehttp_client(**client_kwargs) as (
@@ -292,22 +299,48 @@ class DownstreamClientManager:
                 ClientSession(read_stream, write_stream) as session,
             ):
                 await session.initialize()
+                call_tool_sent = True
                 return await session.call_tool(entry.raw_name, arguments)
 
         try:
             result = await breaker.call(
                 lambda: asyncio.wait_for(_invoke(), timeout=cfg.timeout_seconds)
             )
-        except GuardrailError:
+        except GuardrailError as exc:
             self._sync_breaker_metric(entry.server_name, breaker)
-            raise
+            details = dict(exc.details)
+            details.setdefault("write_outcome", "unknown" if call_tool_sent else "not_sent")
+            raise GuardrailError(
+                exc.code,
+                exc.message,
+                status_code=exc.status_code,
+                details=details,
+            ) from exc
+        except asyncio.CancelledError as exc:
+            self._sync_breaker_metric(entry.server_name, breaker)
+            outcome = "unknown" if call_tool_sent else "not_sent"
+            raise GuardrailError(
+                ErrorCode.DOWNSTREAM_ERROR,
+                f"Downstream call to '{qualified_name}' was cancelled",
+                status_code=502,
+                details={
+                    "server": entry.server_name,
+                    "tool_name": qualified_name,
+                    "write_outcome": outcome,
+                },
+            ) from exc
         except Exception as exc:
             self._sync_breaker_metric(entry.server_name, breaker)
+            outcome = "unknown" if call_tool_sent else "not_sent"
             raise GuardrailError(
                 ErrorCode.DOWNSTREAM_ERROR,
                 f"Downstream call to '{qualified_name}' failed: {exc}",
                 status_code=502,
-                details={"server": entry.server_name, "tool_name": qualified_name},
+                details={
+                    "server": entry.server_name,
+                    "tool_name": qualified_name,
+                    "write_outcome": outcome,
+                },
             ) from exc
 
         self._sync_breaker_metric(entry.server_name, breaker)
@@ -317,7 +350,61 @@ class DownstreamClientManager:
                 ErrorCode.DOWNSTREAM_ERROR,
                 _extract_error_message(result),
                 status_code=502,
-                details={"server": entry.server_name, "tool_name": qualified_name},
+                details={
+                    "server": entry.server_name,
+                    "tool_name": qualified_name,
+                    "write_outcome": "unknown",
+                },
             )
 
         return _extract_call_tool_payload(result)
+
+    async def reconcile_github_write(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Query GitHub MCP server's /internal/reconcile endpoint to check write outcome."""
+        cfg = self._configs.get("github")
+        if cfg is None:
+            return {"status": "not_found"}
+
+        parsed = urlsplit(cfg.url)
+        path = parsed.path.rstrip("/")
+        if path.endswith("/mcp"):
+            path = path[:-4]
+        reconcile_url = f"{parsed.scheme}://{parsed.netloc}{path}/internal/reconcile"
+
+        headers: dict[str, str] = {SERVICE_TOKEN_HEADER: cfg.service_token}
+        inject_trace_headers(headers)
+        if cfg.use_gcp_id_token:
+            audience = f"{parsed.scheme}://{parsed.netloc}"
+            provider = (
+                self._id_token_provider
+                if self._id_token_provider is not None
+                else self._id_token_cache.get_token
+            )
+            id_token = await provider(audience)
+            headers["X-Serverless-Authorization"] = f"Bearer {id_token}"
+
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(cfg.timeout_seconds),
+            "follow_redirects": False,
+        }
+        if cfg.asgi_app is not None:
+            client_kwargs["transport"] = httpx.ASGITransport(app=cfg.asgi_app)
+
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                response = await client.post(reconcile_url, headers=headers, json=payload)
+        except Exception as exc:
+            raise GuardrailError(
+                ErrorCode.DOWNSTREAM_ERROR,
+                f"GitHub reconciliation request failed: {exc}",
+                status_code=502,
+            ) from exc
+
+        if response.status_code >= 400:
+            raise GuardrailError(
+                ErrorCode.DOWNSTREAM_ERROR,
+                f"GitHub reconciliation returned HTTP {response.status_code}",
+                status_code=502,
+            )
+        data = response.json()
+        return dict(data) if isinstance(data, dict) else {"status": "not_found"}

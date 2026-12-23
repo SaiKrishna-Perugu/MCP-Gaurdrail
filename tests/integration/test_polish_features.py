@@ -260,11 +260,12 @@ async def test_gateway_emits_mcp_tool_span_and_records_exception(
     )
 
     try:
+        intake_tok = gateway_env.mint_jwt(role="intake", sub="intake-otel-1")
         triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-otel-1")
         async with gateway_env.http_client() as client:
             inc_resp = await client.post(
                 "/v1/incidents",
-                headers={"Authorization": f"Bearer {triage_tok}"},
+                headers={"Authorization": f"Bearer {intake_tok}"},
                 json={
                     "service": "payments-api",
                     "severity": "sev1",
@@ -332,11 +333,12 @@ async def test_w3c_traceparent_propagation_round_trip_and_gateway(
             assert extracted_sc.trace_id == parent_trace_id
 
         exporter.clear()
+        intake_tok = gateway_env.mint_jwt(role="intake", sub="intake-trace-1")
         triage_tok = gateway_env.mint_jwt(role="triage_agent", sub="triage-trace-1")
         async with gateway_env.http_client() as client:
             inc_resp = await client.post(
                 "/v1/incidents",
-                headers={"Authorization": f"Bearer {triage_tok}"},
+                headers={"Authorization": f"Bearer {intake_tok}"},
                 json={
                     "service": "payments-api",
                     "severity": "sev1",

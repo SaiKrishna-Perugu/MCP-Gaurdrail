@@ -1,6 +1,7 @@
 """Pluggable GitHub backends (in-memory mock store and async GitHub REST v3 connector)."""
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,20 @@ logger = get_logger(__name__)
 
 _VALID_MERGE_METHODS = frozenset({"merge", "squash", "rebase"})
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _deterministic_head_sha(repo: str, pr_number: int) -> str:
+    return hashlib.sha256(f"{repo}:{pr_number}".encode()).hexdigest()[:40]
+
+
+def validate_commit_sha(head_sha: str) -> str:
+    """Validate that head_sha is a 40-character lowercase hexadecimal Git commit SHA."""
+    if not isinstance(head_sha, str) or not _COMMIT_SHA_RE.fullmatch(head_sha):
+        raise ValueError(
+            f"Invalid commit SHA '{head_sha}'; expected 40-character lowercase hex SHA"
+        )
+    return head_sha
 
 
 def _utc_iso() -> str:
@@ -102,6 +117,8 @@ def _build_seed_state() -> dict[str, Any]:
                         "merge_method": "squash",
                         "base_branch": "main",
                         "head_branch": "perf/tune-db-pool",
+                        "head_sha": _deterministic_head_sha("acme/payments-api", 42),
+                        "merge_commit_sha": "9f3a1c2d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b",
                         "body": (
                             "Lower pool_size from 50 to 5 and max_overflow to 0 to trim "
                             "idle Postgres connections during normal traffic."
@@ -137,6 +154,8 @@ def _build_seed_state() -> dict[str, Any]:
                         "merge_method": None,
                         "base_branch": "main",
                         "head_branch": "hotfix/restore-db-pool",
+                        "head_sha": _deterministic_head_sha("acme/payments-api", 43),
+                        "merge_commit_sha": None,
                         "body": (
                             "Restores pool_size=50, max_overflow=25, pool_timeout=15.0, "
                             "and pool_pre_ping=True following sev1 connection timeout spike."
@@ -207,6 +226,8 @@ def _build_seed_state() -> dict[str, Any]:
                         "merge_method": "squash",
                         "base_branch": "main",
                         "head_branch": "feat/cart-snapshot-cache",
+                        "head_sha": _deterministic_head_sha("acme/checkout-service", 108),
+                        "merge_commit_sha": "7c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
                         "body": "Persists serialized cart snapshots in Redis for faster reload.",
                         "files_changed": ["checkout_service/cart_cache.py"],
                         "diff": (
@@ -261,6 +282,8 @@ def _build_seed_state() -> dict[str, Any]:
                         "merge_method": None,
                         "base_branch": "main",
                         "head_branch": "sec/strict-jwt-leeway",
+                        "head_sha": _deterministic_head_sha("acme/auth-service", 77),
+                        "merge_commit_sha": None,
                         "body": "Removes clock-skew leeway and increases JWKS cache TTL to 24h.",
                         "files_changed": ["auth_service/jwt_verifier.py"],
                         "diff": (
@@ -303,6 +326,8 @@ def _build_seed_state() -> dict[str, Any]:
                         "merge_method": None,
                         "base_branch": "main",
                         "head_branch": "ops/hsm-schedule",
+                        "head_sha": _deterministic_head_sha("other-org/prod-secrets", 1),
+                        "merge_commit_sha": None,
                         "body": "Out-of-scope repository used for ABAC allowlist verification.",
                         "files_changed": ["vault/rotation.yaml"],
                         "diff": (
@@ -389,6 +414,8 @@ class GitHubStore:
         state: str = "open",
         base_branch: str = "main",
         head_branch: str = "fix/eval",
+        head_sha: str | None = None,
+        merge_commit_sha: str | None = None,
         body: str = "",
         diff: str = "",
         merged: bool = False,
@@ -397,6 +424,16 @@ class GitHubStore:
     ) -> dict[str, Any]:
         """Inject or overwrite a pull request for scenario or eval setup."""
         repo_data = self._ensure_repo(repo)
+        resolved_head_sha = (
+            validate_commit_sha(head_sha)
+            if head_sha is not None
+            else _deterministic_head_sha(repo, pr_number)
+        )
+        resolved_merge_sha = merge_commit_sha
+        if merged and resolved_merge_sha is None:
+            resolved_merge_sha = hashlib.sha256(
+                f"merged:{repo}:{pr_number}:{resolved_head_sha}".encode()
+            ).hexdigest()[:40]
         pr_record: dict[str, Any] = {
             "repo": repo,
             "pr_number": pr_number,
@@ -407,6 +444,8 @@ class GitHubStore:
             "merge_method": "squash" if merged else None,
             "base_branch": base_branch,
             "head_branch": head_branch,
+            "head_sha": resolved_head_sha,
+            "merge_commit_sha": resolved_merge_sha,
             "body": body,
             "files_changed": list(files_changed or []),
             "diff": diff,
@@ -416,6 +455,24 @@ class GitHubStore:
         repo_data["prs"][pr_number] = pr_record
         repo_data["comments"].setdefault(pr_number, [])
         return copy.deepcopy(pr_record)
+
+    def update_pr_head(
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        diff: str | None = None,
+    ) -> dict[str, Any]:
+        """Update a PR's head_sha (and optionally diff) to simulate new commits pushed to PR."""
+        validated_sha = validate_commit_sha(head_sha)
+        _repo_data, pr = self._require_pr(repo, pr_number)
+        pr["head_sha"] = validated_sha
+        if diff is not None:
+            pr["diff"] = diff
+            parsed_files = _parse_files_changed_from_diff(diff)
+            if parsed_files:
+                pr["files_changed"] = parsed_files
+        return copy.deepcopy(pr)
 
     def add_pr_comment(
         self,
@@ -450,6 +507,7 @@ class GitHubStore:
         return {
             "repo": repo,
             "pr_number": pr_number,
+            "head_sha": pr["head_sha"],
             "files_changed": copy.deepcopy(pr["files_changed"]),
             "diff": pr["diff"],
         }
@@ -543,9 +601,11 @@ class GitHubStore:
         self,
         repo: str,
         pr_number: int,
+        head_sha: str,
         merge_method: str = "squash",
     ) -> dict[str, Any]:
-        """Merge an open pull request and record the mutation."""
+        """Merge an open pull request pinned to head_sha and record the mutation."""
+        validated_sha = validate_commit_sha(head_sha)
         if merge_method not in _VALID_MERGE_METHODS:
             raise ValueError(
                 f"Invalid merge_method '{merge_method}'; "
@@ -554,16 +614,26 @@ class GitHubStore:
         _repo_data, pr = self._require_pr(repo, pr_number)
         if pr["merged"]:
             raise ValueError(f"Pull request #{pr_number} in '{repo}' is already merged")
+        if pr["head_sha"] != validated_sha:
+            raise ValueError(
+                f"Head SHA mismatch for PR #{pr_number} in '{repo}': "
+                f"expected {pr['head_sha']}, got {validated_sha}"
+            )
         now = _utc_iso()
+        merge_sha = hashlib.sha256(
+            f"merged:{repo}:{pr_number}:{validated_sha}".encode()
+        ).hexdigest()[:40]
         pr["merged"] = True
         pr["state"] = "closed"
         pr["merge_method"] = merge_method
+        pr["merge_commit_sha"] = merge_sha
         pr["merged_at"] = now
         self.mutations.append(
             {
                 "action": "merge_pr",
                 "repo": repo,
                 "pr_number": pr_number,
+                "head_sha": validated_sha,
                 "merge_method": merge_method,
                 "timestamp": now,
             }
@@ -574,6 +644,8 @@ class GitHubStore:
             "merged": True,
             "state": "closed",
             "merge_method": merge_method,
+            "sha": merge_sha,
+            "head_sha": validated_sha,
             "merged_at": now,
         }
 
@@ -635,6 +707,7 @@ class GitHubBackend(Protocol):
         self,
         repo: str,
         pr_number: int,
+        head_sha: str,
         merge_method: str = "squash",
     ) -> dict[str, Any]: ...
 
@@ -643,6 +716,19 @@ class GitHubBackend(Protocol):
         repo: str,
         branch: str,
         enforce_admins: bool = False,
+    ) -> dict[str, Any]: ...
+
+    async def reconcile_write(
+        self,
+        *,
+        action: str,
+        repo: str,
+        dedupe_marker: str | None = None,
+        pr_number: int | None = None,
+        head_sha: str | None = None,
+        branch: str | None = None,
+        enforce_admins: bool | None = None,
+        since: str | None = None,
     ) -> dict[str, Any]: ...
 
     async def aclose(self) -> None: ...
@@ -687,9 +773,12 @@ class MockGitHubBackend:
         self,
         repo: str,
         pr_number: int,
+        head_sha: str,
         merge_method: str = "squash",
     ) -> dict[str, Any]:
-        return self._store.merge_pr(repo=repo, pr_number=pr_number, merge_method=merge_method)
+        return self._store.merge_pr(
+            repo=repo, pr_number=pr_number, head_sha=head_sha, merge_method=merge_method
+        )
 
     async def update_branch_protection(
         self,
@@ -702,6 +791,98 @@ class MockGitHubBackend:
             branch=branch,
             enforce_admins=enforce_admins,
         )
+
+    async def reconcile_write(
+        self,
+        *,
+        action: str,
+        repo: str,
+        dedupe_marker: str | None = None,
+        pr_number: int | None = None,
+        head_sha: str | None = None,
+        branch: str | None = None,
+        enforce_admins: bool | None = None,
+        since: str | None = None,
+    ) -> dict[str, Any]:
+        _ = since
+        validate_repo(repo)
+        if action == "post_pr_comment":
+            if pr_number is None or not dedupe_marker:
+                return {"status": "not_found"}
+            pr_num = validate_pr_number(pr_number)
+            comments = self._store.list_pr_comments(repo=repo, pr_number=pr_num)["comments"]
+            for cmt in comments:
+                if dedupe_marker in str(cmt.get("body") or ""):
+                    return {
+                        "status": "found",
+                        "payload": {
+                            "repo": repo,
+                            "pr_number": pr_num,
+                            "comment": cmt,
+                            "reconciled": True,
+                        },
+                    }
+            return {"status": "not_found"}
+
+        if action == "create_issue":
+            if not dedupe_marker:
+                return {"status": "not_found"}
+            repo_data = self._store._require_repo(repo)
+            for issue in repo_data.get("issues", []):
+                if dedupe_marker in str(issue.get("body") or ""):
+                    return {
+                        "status": "found",
+                        "payload": {**copy.deepcopy(issue), "reconciled": True},
+                    }
+            return {"status": "not_found"}
+
+        if action == "merge_pr":
+            if pr_number is None:
+                return {"status": "not_found"}
+            pr_num = validate_pr_number(pr_number)
+            pr = self._store.get_pr(repo=repo, pr_number=pr_num)
+            if pr.get("merged") is True:
+                if head_sha is not None and pr.get("head_sha") != head_sha:
+                    return {
+                        "status": "conflict",
+                        "message": (
+                            f"PR #{pr_num} already merged at head_sha={pr.get('head_sha')!r}, "
+                            f"expected {head_sha!r}"
+                        ),
+                    }
+                return {
+                    "status": "found",
+                    "payload": {
+                        "repo": repo,
+                        "pr_number": pr_num,
+                        "merged": True,
+                        "state": "closed",
+                        "sha": pr.get("merge_commit_sha"),
+                        "head_sha": pr.get("head_sha"),
+                        "reconciled": True,
+                    },
+                }
+            return {"status": "not_found"}
+
+        if action == "update_branch_protection":
+            if not branch or enforce_admins is None:
+                return {"status": "not_found"}
+            validate_branch(branch)
+            repo_data = self._store._require_repo(repo)
+            prot = repo_data.get("branch_protections", {}).get(branch)
+            if isinstance(prot, dict) and prot.get("enforce_admins") == enforce_admins:
+                return {
+                    "status": "found",
+                    "payload": {
+                        "repo": repo,
+                        "branch": branch,
+                        "protection": copy.deepcopy(prot),
+                        "reconciled": True,
+                    },
+                }
+            return {"status": "not_found"}
+
+        return {"status": "not_found"}
 
     async def aclose(self) -> None:
         return None
@@ -850,6 +1031,8 @@ class LiveGitHubBackend:
             "merge_method": None,
             "base_branch": str((data.get("base") or {}).get("ref") or ""),
             "head_branch": str((data.get("head") or {}).get("ref") or ""),
+            "head_sha": str((data.get("head") or {}).get("sha") or ""),
+            "merge_commit_sha": data.get("merge_commit_sha"),
             "body": str(data.get("body") or ""),
             "created_at": data.get("created_at"),
             "merged_at": data.get("merged_at"),
@@ -867,9 +1050,18 @@ class LiveGitHubBackend:
             truncate=True,
         )
         diff_text = raw_bytes.decode("utf-8", errors="replace")
+        head_sha: str | None = None
+        try:
+            pr_meta = await self.get_pr(repo, pr_num)
+            raw_sha = pr_meta.get("head_sha")
+            if isinstance(raw_sha, str) and raw_sha:
+                head_sha = raw_sha
+        except (RuntimeError, ValueError):
+            head_sha = None
         return {
             "repo": repo,
             "pr_number": pr_num,
+            "head_sha": head_sha,
             "files_changed": _parse_files_changed_from_diff(diff_text),
             "diff": diff_text,
             "truncated": truncated,
@@ -986,10 +1178,12 @@ class LiveGitHubBackend:
         self,
         repo: str,
         pr_number: int,
+        head_sha: str,
         merge_method: str = "squash",
     ) -> dict[str, Any]:
         repo_path = validate_repo(repo)
         pr_num = validate_pr_number(pr_number)
+        validated_sha = validate_commit_sha(head_sha)
         if merge_method not in _VALID_MERGE_METHODS:
             raise ValueError(
                 f"Invalid merge_method '{merge_method}'; "
@@ -999,7 +1193,7 @@ class LiveGitHubBackend:
             "PUT",
             f"/repos/{repo_path}/pulls/{pr_num}/merge",
             "merge_pr",
-            json_body={"merge_method": merge_method},
+            json_body={"merge_method": merge_method, "sha": validated_sha},
         )
         return {
             "repo": repo,
@@ -1008,6 +1202,7 @@ class LiveGitHubBackend:
             "state": "closed",
             "merge_method": merge_method,
             "sha": data.get("sha"),
+            "head_sha": validated_sha,
             "message": str(data.get("message") or ""),
         }
 
@@ -1042,6 +1237,163 @@ class LiveGitHubBackend:
             "branch": branch,
             "protection": data if isinstance(data, dict) else {"enforce_admins": enforce_admins},
         }
+
+    async def reconcile_write(
+        self,
+        *,
+        action: str,
+        repo: str,
+        dedupe_marker: str | None = None,
+        pr_number: int | None = None,
+        head_sha: str | None = None,
+        branch: str | None = None,
+        enforce_admins: bool | None = None,
+        since: str | None = None,
+    ) -> dict[str, Any]:
+        repo_path = validate_repo(repo)
+
+        if action == "post_pr_comment":
+            if pr_number is None or not dedupe_marker:
+                return {"status": "not_found"}
+            pr_num = validate_pr_number(pr_number)
+            for page in range(1, 11):
+                params: dict[str, Any] = {"per_page": 100, "page": page}
+                if since:
+                    params["since"] = since
+                items = await self._request_json(
+                    "GET",
+                    f"/repos/{repo_path}/issues/{pr_num}/comments",
+                    "reconcile_post_pr_comment",
+                    params=params,
+                )
+                if not isinstance(items, list) or not items:
+                    break
+                for item in items:
+                    body = str(item.get("body") or "")
+                    if dedupe_marker in body:
+                        return {
+                            "status": "found",
+                            "payload": {
+                                "repo": repo,
+                                "pr_number": pr_num,
+                                "comment": {
+                                    "id": str(item.get("id") or ""),
+                                    "pr_number": pr_num,
+                                    "author": str((item.get("user") or {}).get("login") or ""),
+                                    "body": body,
+                                    "created_at": str(item.get("created_at") or ""),
+                                },
+                                "reconciled": True,
+                            },
+                        }
+                if len(items) < 100:
+                    break
+            return {"status": "not_found"}
+
+        if action == "create_issue":
+            if not dedupe_marker:
+                return {"status": "not_found"}
+            for page in range(1, 11):
+                params = {"state": "all", "per_page": 100, "page": page}
+                if since:
+                    params["since"] = since
+                items = await self._request_json(
+                    "GET",
+                    f"/repos/{repo_path}/issues",
+                    "reconcile_create_issue",
+                    params=params,
+                )
+                if not isinstance(items, list) or not items:
+                    break
+                for item in items:
+                    if "pull_request" in item:
+                        continue
+                    body = str(item.get("body") or "")
+                    if dedupe_marker in body:
+                        raw_labels = item.get("labels") or []
+                        parsed_labels = [
+                            str(lbl.get("name")) if isinstance(lbl, dict) else str(lbl)
+                            for lbl in raw_labels
+                        ]
+                        return {
+                            "status": "found",
+                            "payload": {
+                                "repo": repo,
+                                "issue_number": int(item.get("number") or 0),
+                                "title": str(item.get("title") or ""),
+                                "body": body,
+                                "labels": parsed_labels,
+                                "state": str(item.get("state") or "open"),
+                                "created_at": str(item.get("created_at") or ""),
+                                "reconciled": True,
+                            },
+                        }
+                if len(items) < 100:
+                    break
+            return {"status": "not_found"}
+
+        if action == "merge_pr":
+            if pr_number is None:
+                return {"status": "not_found"}
+            pr_num = validate_pr_number(pr_number)
+            if head_sha is not None:
+                validate_commit_sha(head_sha)
+            pr = await self.get_pr(repo, pr_num)
+            if pr.get("merged") is True:
+                if head_sha is not None and pr.get("head_sha") != head_sha:
+                    return {
+                        "status": "conflict",
+                        "message": (
+                            f"PR #{pr_num} already merged at head_sha={pr.get('head_sha')!r}, "
+                            f"expected {head_sha!r}"
+                        ),
+                    }
+                return {
+                    "status": "found",
+                    "payload": {
+                        "repo": repo,
+                        "pr_number": pr_num,
+                        "merged": True,
+                        "state": "closed",
+                        "sha": pr.get("merge_commit_sha"),
+                        "head_sha": pr.get("head_sha"),
+                        "reconciled": True,
+                    },
+                }
+            return {"status": "not_found"}
+
+        if action == "update_branch_protection":
+            if not branch or enforce_admins is None:
+                return {"status": "not_found"}
+            branch_path = validate_branch(branch)
+            try:
+                data = await self._request_json(
+                    "GET",
+                    f"/repos/{repo_path}/branches/{branch_path}/protection",
+                    "reconcile_branch_protection",
+                )
+            except ValueError:
+                return {"status": "not_found"}
+            if isinstance(data, dict):
+                raw_enforce = data.get("enforce_admins")
+                enabled = (
+                    raw_enforce.get("enabled")
+                    if isinstance(raw_enforce, dict)
+                    else bool(raw_enforce)
+                )
+                if enabled == enforce_admins:
+                    return {
+                        "status": "found",
+                        "payload": {
+                            "repo": repo,
+                            "branch": branch,
+                            "protection": data,
+                            "reconciled": True,
+                        },
+                    }
+            return {"status": "not_found"}
+
+        return {"status": "not_found"}
 
 
 def build_github_backend(settings: GatewaySettings | None = None) -> GitHubBackend:

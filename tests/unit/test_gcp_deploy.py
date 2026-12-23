@@ -51,6 +51,7 @@ def test_generate_secret_payloads_creates_valid_jwt_and_csprng_tokens() -> None:
     expected_keys = {
         "mcp-guardrail-prod-jwt-secret",
         "mcp-guardrail-prod-agent-jwt-token",
+        "mcp-guardrail-prod-metrics-auth-token",
         "mcp-guardrail-prod-logs-service-token",
         "mcp-guardrail-prod-github-service-token",
         "mcp-guardrail-prod-runbooks-service-token",
@@ -90,7 +91,7 @@ def test_bootstrap_secrets_dry_run_emits_no_secret_values(
 
     captured = capsys.readouterr()
     assert pushed == []
-    assert len(updated) == 7
+    assert len(updated) == 8
     assert "mcp-guardrail-prod-jwt-secret" in captured.out
     assert "postgresql+asyncpg://" not in captured.out
     assert "postgresql://" not in captured.out
@@ -118,7 +119,7 @@ def test_bootstrap_secrets_skip_existing_and_push_only_missing(
     captured = capsys.readouterr()
     assert "mcp-guardrail-prod-jwt-secret" not in pushed
     assert "mcp-guardrail-prod-jwt-secret" not in updated
-    assert len(pushed) == 6
+    assert len(pushed) == 7
     assert "[skip]" in captured.out
     assert "postgresql+asyncpg://" not in captured.out
     assert "eyJ" not in captured.out

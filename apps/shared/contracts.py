@@ -6,6 +6,21 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+MAX_TENANT_ID_LEN = 64
+MAX_SUB_LEN = 128
+MAX_ROLE_LEN = 64
+MAX_JTI_LEN = 128
+MAX_EMAIL_LEN = 256
+MAX_INCIDENT_ID_LEN = 64
+MAX_APPROVAL_ID_LEN = 64
+MAX_IDEMPOTENCY_KEY_LEN = 128
+MAX_CORRELATION_ID_LEN = 128
+MAX_TOOL_NAME_LEN = 128
+MAX_SERVICE_LEN = 128
+MAX_TITLE_LEN = 256
+MAX_DESCRIPTION_LEN = 8192
+MAX_REASON_LEN = 1024
+
 
 class ErrorCode(StrEnum):
     """Canonical machine-readable error codes for mcp-guardrail."""
@@ -23,6 +38,7 @@ class ErrorCode(StrEnum):
     IDEMPOTENCY_CONFLICT = "IDEMPOTENCY_CONFLICT"
     IDEMPOTENCY_IN_PROGRESS = "IDEMPOTENCY_IN_PROGRESS"
     IDEMPOTENCY_KEY_REQUIRED = "IDEMPOTENCY_KEY_REQUIRED"
+    IDEMPOTENCY_OUTCOME_UNKNOWN = "IDEMPOTENCY_OUTCOME_UNKNOWN"
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
     RATE_LIMITED = "RATE_LIMITED"
     VALIDATION_ERROR = "VALIDATION_ERROR"
@@ -58,6 +74,36 @@ class GuardrailError(Exception):
         self.message = message
         self.status_code = status_code
         self.details = details or {}
+
+
+def validate_bounded_identifier(value: str, max_len: int, field_name: str) -> str:
+    """Validate that an identifier string is non-empty, bounded, and free of control chars."""
+    if not isinstance(value, str):
+        raise GuardrailError(
+            ErrorCode.VALIDATION_ERROR,
+            f"{field_name} must be a string",
+            status_code=400,
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise GuardrailError(
+            ErrorCode.VALIDATION_ERROR,
+            f"{field_name} must not contain control characters",
+            status_code=400,
+        )
+    cleaned = value.strip()
+    if not cleaned:
+        raise GuardrailError(
+            ErrorCode.VALIDATION_ERROR,
+            f"{field_name} must not be empty",
+            status_code=400,
+        )
+    if len(cleaned) > max_len:
+        raise GuardrailError(
+            ErrorCode.VALIDATION_ERROR,
+            f"{field_name} exceeds maximum length ({max_len})",
+            status_code=400,
+        )
+    return cleaned
 
 
 class Principal(BaseModel):

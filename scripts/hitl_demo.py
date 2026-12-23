@@ -320,7 +320,6 @@ async def run_hitl_demo(
     triage_jwt: str | None = None,
     approver_jwt: str | None = None,
     admin_jwt: str | None = None,
-    incident_id: str | None = None,
     tenant_id: str = "default",
     service: str = "payments-api",
     repo: str = "acme/payments-api",
@@ -352,19 +351,17 @@ async def run_hitl_demo(
         ) as ctx_raw:
             ctx = cast(_DemoContext, ctx_raw)
 
-            # 1. Create incident via POST /v1/incidents
+            # 1. Create incident via POST /v1/incidents (using intake/admin credentials)
             inc_payload: dict[str, Any] = {
                 "service": service,
                 "severity": "sev1",
                 "title": "QueuePool saturation on capture",
                 "description": f"HTTP 500 spikes following PR #{pr_number}",
             }
-            if incident_id is not None:
-                inc_payload["incident_id"] = incident_id
 
             inc_resp = await ctx.http_client.post(
                 "/v1/incidents",
-                headers={"Authorization": f"Bearer {ctx.triage_jwt}"},
+                headers={"Authorization": f"Bearer {ctx.admin_jwt}"},
                 json=inc_payload,
             )
             if inc_resp.status_code != 201:
@@ -606,7 +603,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--triage-jwt", default=None)
     parser.add_argument("--approver-jwt", default=None)
     parser.add_argument("--admin-jwt", default=None)
-    parser.add_argument("--incident-id", default=None)
     parser.add_argument("--tenant-id", default="default")
     parser.add_argument("--service", default="payments-api")
     parser.add_argument("--repo", default="acme/payments-api")
@@ -624,7 +620,6 @@ async def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         triage_jwt=cast(str | None, args.triage_jwt),
         approver_jwt=cast(str | None, args.approver_jwt),
         admin_jwt=cast(str | None, args.admin_jwt),
-        incident_id=cast(str | None, args.incident_id),
         tenant_id=str(args.tenant_id),
         service=str(args.service),
         repo=str(args.repo),

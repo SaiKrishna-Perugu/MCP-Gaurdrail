@@ -47,6 +47,10 @@ class Approval(Base):
             "approved_by IS NULL OR approved_by <> requested_by",
             name="ck_approvals_no_self_approve",
         ),
+        sa.CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected', 'consumed', 'expired')",
+            name="ck_approvals_status",
+        ),
     )
 
     id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
@@ -83,14 +87,21 @@ class IdempotencyLedger(Base):
             "idempotency_key",
             name="uq_idempotency_tenant_key",
         ),
+        sa.CheckConstraint(
+            "status IN ('in_progress', 'completed', 'failed', 'unknown')",
+            name="ck_idempotency_ledger_status",
+        ),
         sa.Index("ix_idempotency_ledger_status_lease", "status", "lease_expires_at"),
     )
 
     id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
     idempotency_key: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    actor_sub: Mapped[str | None] = mapped_column(sa.String(128), nullable=True, index=True)
     tool_name: Mapped[str] = mapped_column(sa.String(128), nullable=False)
     args_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    dedupe_marker: Mapped[str | None] = mapped_column(sa.String(96), nullable=True)
+    reconcile_attempts: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="in_progress")
     response_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
     error_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONBType, nullable=True)
@@ -184,6 +195,39 @@ class BudgetUsage(Base):
     llm_input_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
     llm_output_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
     cost_microusd: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class DailyBudgetUsage(Base):
+    """Daily per-agent and per-tenant tool call and LLM cost budget tracking."""
+
+    __tablename__ = "daily_budget_usage"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "tenant_id",
+            "scope_type",
+            "scope_id",
+            "usage_date",
+            name="uq_daily_budget_scope_date",
+        ),
+        sa.CheckConstraint(
+            "scope_type IN ('agent', 'tenant')",
+            name="ck_daily_budget_scope_type",
+        ),
+        sa.Index("ix_daily_budget_usage_tenant_date", "tenant_id", "usage_date"),
+    )
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    scope_type: Mapped[str] = mapped_column(sa.String(16), nullable=False)
+    scope_id: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    usage_date: Mapped[str] = mapped_column(sa.String(10), nullable=False)
+    tool_calls_count: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    llm_input_tokens: Mapped[int] = mapped_column(sa.BigInteger, nullable=False, default=0)
+    llm_output_tokens: Mapped[int] = mapped_column(sa.BigInteger, nullable=False, default=0)
+    cost_microusd: Mapped[int] = mapped_column(sa.BigInteger, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(
         UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now
     )

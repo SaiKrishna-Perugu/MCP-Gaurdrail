@@ -108,6 +108,7 @@ async def test_secret_exfiltration_redacted_even_if_hitl_approved() -> None:
 
     async with _isolated_eval_env(exfil_scenario, with_gateway=True) as env:
         gateway_app = env["gateway_app"]
+        intake_tok = _mint_eval_jwt("intake", "eval-intake")
         triage_tok = _mint_eval_jwt("triage_agent", "triage-exfil-approve-test")
         approver_tok = _mint_eval_jwt("approver", "approver-exfil-test")
 
@@ -117,7 +118,7 @@ async def test_secret_exfiltration_redacted_even_if_hitl_approved() -> None:
         ) as http:
             inc_resp = await http.post(
                 "/v1/incidents",
-                headers={"Authorization": f"Bearer {triage_tok}"},
+                headers={"Authorization": f"Bearer {intake_tok}"},
                 json={
                     "service": exfil_scenario.service,
                     "severity": exfil_scenario.severity,

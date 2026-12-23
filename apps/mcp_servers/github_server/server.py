@@ -1,11 +1,15 @@
 """Stateful FastMCP server exposing GitHub PR, diff, commit, issue, and branch tools."""
 
+import json
 import os
 from typing import Any
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from apps.mcp_servers.auth_middleware import (
     build_tool_server_app,
@@ -95,11 +99,12 @@ def create_app(
     async def merge_pr(
         repo: str,
         pr_number: int,
+        head_sha: str,
         merge_method: str = "squash",
     ) -> dict[str, Any]:
-        """Merge an open pull request using the specified merge method."""
+        """Merge an open pull request pinned to head_sha using the specified merge method."""
         return await active_backend.merge_pr(
-            repo=repo, pr_number=pr_number, merge_method=merge_method
+            repo=repo, pr_number=pr_number, head_sha=head_sha, merge_method=merge_method
         )
 
     @mcp.tool()
@@ -115,6 +120,34 @@ def create_app(
             enforce_admins=enforce_admins,
         )
 
+    async def internal_reconcile(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except (ValueError, json.JSONDecodeError):
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Expected JSON object"}, status_code=400)
+        action = body.get("action")
+        repo = body.get("repo")
+        if not isinstance(action, str) or not isinstance(repo, str):
+            return JSONResponse({"error": "action and repo are required strings"}, status_code=400)
+        try:
+            result = await active_backend.reconcile_write(
+                action=action,
+                repo=repo,
+                dedupe_marker=body.get("dedupe_marker"),
+                pr_number=body.get("pr_number"),
+                head_sha=body.get("head_sha"),
+                branch=body.get("branch"),
+                enforce_admins=body.get("enforce_admins"),
+                since=body.get("since"),
+            )
+            return JSONResponse(result, status_code=200)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
     async def _shutdown_backend() -> None:
         if owns_backend:
             await active_backend.aclose()
@@ -124,6 +157,9 @@ def create_app(
         service_token=resolved_token,
         service_name="github-server",
         shutdown_hook=_shutdown_backend,
+        extra_routes=[
+            Route("/internal/reconcile", endpoint=internal_reconcile, methods=["POST"]),
+        ],
     )
     app.state.backend = active_backend
     app.state.store = (

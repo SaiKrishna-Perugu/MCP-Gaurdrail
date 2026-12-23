@@ -71,7 +71,7 @@ def resolve_service_token(
     explicit_token: str | None,
     env_var: str,
     settings_token: str | None,
-    environment: str = "development",
+    environment: str = "production",
 ) -> str:
     """Resolve a non-empty service token from explicit arg, env var, settings, or dev ephemeral."""
     if explicit_token is not None:
@@ -90,12 +90,17 @@ def resolve_service_token(
     return secrets.token_urlsafe(32)
 
 
-def _is_mcp_path(path: str) -> bool:
-    return path == "/mcp" or path.startswith("/mcp/")
+def _is_protected_path(path: str) -> bool:
+    return (
+        path == "/mcp"
+        or path.startswith("/mcp/")
+        or path == "/internal"
+        or path.startswith("/internal/")
+    )
 
 
 class ServiceTokenAuthMiddleware:
-    """ASGI middleware requiring X-Gateway-Service-Token on /mcp and all /mcp/* subpaths."""
+    """ASGI middleware requiring X-Gateway-Service-Token on /mcp/* and /internal/* paths."""
 
     def __init__(self, app: ASGIApp, service_token: str) -> None:
         if not service_token:
@@ -117,7 +122,7 @@ class ServiceTokenAuthMiddleware:
             return
 
         path = str(scope.get("path", ""))
-        if not _is_mcp_path(path):
+        if not _is_protected_path(path):
             await self.app(scope, receive, send)
             return
 
@@ -157,6 +162,7 @@ def build_tool_server_app(
     service_name: str,
     startup_hook: Callable[[], Awaitable[None]] | None = None,
     shutdown_hook: Callable[[], Awaitable[None]] | None = None,
+    extra_routes: list[Route] | None = None,
 ) -> Starlette:
     """Wrap a FastMCP server in a Starlette app with /healthz and /mcp service-token auth."""
     if not service_token:
@@ -177,11 +183,13 @@ def build_tool_server_app(
                     await shutdown_hook()
 
     mcp_asgi_app = mcp.streamable_http_app()
+    routes = [
+        Route("/healthz", endpoint=healthz, methods=["GET"]),
+        *(extra_routes or []),
+        Mount("/mcp", app=mcp_asgi_app),
+    ]
     return Starlette(
-        routes=[
-            Route("/healthz", endpoint=healthz, methods=["GET"]),
-            Mount("/mcp", app=mcp_asgi_app),
-        ],
+        routes=routes,
         middleware=[
             Middleware(ServiceTokenAuthMiddleware, service_token=service_token),
         ],

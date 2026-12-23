@@ -107,6 +107,7 @@ data "aws_iam_policy_document" "gateway_secrets" {
     ]
     resources = [
       aws_secretsmanager_secret.jwt_secret.arn,
+      aws_secretsmanager_secret.metrics_auth_token.arn,
       aws_secretsmanager_secret.db_password.arn,
       aws_secretsmanager_secret.database_url.arn,
       aws_secretsmanager_secret.logs_service_token.arn,

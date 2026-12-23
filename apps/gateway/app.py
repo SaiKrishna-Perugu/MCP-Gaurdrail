@@ -33,8 +33,16 @@ from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import AsyncRateLimiter, build_rate_limiter
 from apps.gateway.routes_control import build_control_router
 from apps.mcp_servers.auth_middleware import resolve_service_token
-from apps.shared.config import GatewaySettings, get_settings
-from apps.shared.contracts import ErrorCode, GuardrailError
+from apps.shared.config import GatewaySettings, get_settings, validate_metrics_token
+from apps.shared.contracts import (
+    MAX_APPROVAL_ID_LEN,
+    MAX_CORRELATION_ID_LEN,
+    MAX_IDEMPOTENCY_KEY_LEN,
+    MAX_INCIDENT_ID_LEN,
+    ErrorCode,
+    GuardrailError,
+    validate_bounded_identifier,
+)
 from apps.shared.db.engine import (
     create_async_db_engine,
     create_session_factory,
@@ -218,18 +226,58 @@ class _McpGuardMiddleware:
                 return {"type": "http.request", "body": full_body, "more_body": False}
             return await receive()
 
-        cid_header = headers.get("x-correlation-id")
-        correlation_id = (
-            cid_header.strip()
-            if cid_header and cid_header.strip()
-            else f"cid_{uuid.uuid4().hex[:16]}"
-        )
+        try:
+            cid_header = headers.get("x-correlation-id")
+            if cid_header is not None and (
+                any(ord(ch) < 32 or ord(ch) == 127 for ch in cid_header) or cid_header.strip()
+            ):
+                correlation_id = validate_bounded_identifier(
+                    cid_header, MAX_CORRELATION_ID_LEN, "x-correlation-id"
+                )
+            else:
+                correlation_id = f"cid_{uuid.uuid4().hex[:16]}"
+
+            raw_idem = headers.get("idempotency-key")
+            idempotency_key = (
+                validate_bounded_identifier(raw_idem, MAX_IDEMPOTENCY_KEY_LEN, "idempotency-key")
+                if raw_idem is not None
+                and (any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_idem) or raw_idem.strip())
+                else None
+            )
+
+            raw_apr = headers.get("x-approval-id")
+            approval_id = (
+                validate_bounded_identifier(raw_apr, MAX_APPROVAL_ID_LEN, "x-approval-id")
+                if raw_apr is not None
+                and (any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_apr) or raw_apr.strip())
+                else None
+            )
+
+            raw_inc = headers.get("x-incident-id")
+            incident_id = (
+                validate_bounded_identifier(raw_inc, MAX_INCIDENT_ID_LEN, "x-incident-id")
+                if raw_inc is not None
+                and (any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_inc) or raw_inc.strip())
+                else None
+            )
+        except GuardrailError as exc:
+            await _send_json_error(
+                scope,
+                receive,
+                send,
+                code=exc.code,
+                message=exc.message,
+                status_code=exc.status_code,
+                details=exc.details,
+            )
+            return
+
         ctx = RequestContext(
             principal=principal,
             correlation_id=correlation_id,
-            idempotency_key=headers.get("idempotency-key"),
-            approval_id=headers.get("x-approval-id"),
-            incident_id=headers.get("x-incident-id"),
+            idempotency_key=idempotency_key,
+            approval_id=approval_id,
+            incident_id=incident_id,
             jti=principal.jti,
         )
 
@@ -277,6 +325,7 @@ def create_gateway_app(
 ) -> FastAPI:
     """Create the FastAPI MCP Policy Gateway + Control Plane application."""
     cfg = settings if settings is not None else get_settings()
+    metrics_auth_token = validate_metrics_token(cfg.METRICS_AUTH_TOKEN)
 
     active_authenticator = authenticator if authenticator is not None else _build_authenticator(cfg)
     active_policy = policy if policy is not None else PolicyEngine.from_yaml_file(cfg.POLICY_PATH)
@@ -397,6 +446,7 @@ def create_gateway_app(
         authenticator=active_authenticator,
         policy=active_policy,
         metrics=active_metrics,
+        metrics_auth_token=metrics_auth_token,
         utc_clock=utc_clock,
     )
     app.include_router(control_router)

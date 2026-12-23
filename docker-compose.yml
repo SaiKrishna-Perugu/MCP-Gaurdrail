@@ -220,10 +220,11 @@ services:
       PORT: "8000"
       POLICY_PATH: ${POLICY_PATH:-policies/rbac.yaml}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mcp_guardrail}:${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
-      JWT_SECRET: ${JWT_SECRET:-local-dev-jwt-secret-change-me-at-least-32-bytes}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to a random >=32-char string}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       JWT_ISSUER: ${JWT_ISSUER:-mcp-guardrail}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-mcp-guardrail-gateway}
+      METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:-}
       MCP_LOGS_URL: http://logs-server:8001/mcp
       MCP_GITHUB_URL: http://github-server:8002/mcp
       MCP_RUNBOOKS_URL: http://runbooks-server:8003/mcp
@@ -328,12 +329,16 @@ services:
     depends_on:
       gateway:
         condition: service_healthy
+    environment:
+      METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:-}
     volumes:
       - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-    command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
-      - "--storage.tsdb.path=/prometheus"
-      - "--web.enable-lifecycle"
+    entrypoint:
+      [
+        "/bin/sh",
+        "-c",
+        "umask 077 && printf '%s' \"$METRICS_AUTH_TOKEN\" > /tmp/metrics_token && exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus",
+      ]
 
   jaeger:
     image: jaegertracing/all-in-one:1.63.0

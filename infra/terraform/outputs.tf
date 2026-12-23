@@ -33,6 +33,7 @@ output "secret_arns" {
   value = {
     jwt_secret              = aws_secretsmanager_secret.jwt_secret.arn
     agent_jwt_token         = aws_secretsmanager_secret.agent_jwt_token.arn
+    metrics_auth_token      = aws_secretsmanager_secret.metrics_auth_token.arn
     db_password             = aws_secretsmanager_secret.db_password.arn
     database_url            = aws_secretsmanager_secret.database_url.arn
     checkpoint_database_url = aws_secretsmanager_secret.checkpoint_database_url.arn

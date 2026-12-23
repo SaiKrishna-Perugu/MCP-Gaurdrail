@@ -378,22 +378,55 @@ async def test_idempotency_lease_recovery_conflict_race_and_reaper(
     )
     assert status_active == "in_progress"
 
-    # Mutated args_hash still yields conflict even after lease expires
+    # Stale lease transitions to unknown (no blind reclaim)
     t_stale = t0 + timedelta(seconds=61)
     status_conflict, _ = await repo.claim_or_get(
         "t1", "k-lease", "github__create_issue", h2, lease_seconds=60, now=t_stale
     )
     assert status_conflict == "conflict"
 
-    # Concurrent stale lease reclaim race across two sessions: exactly one wins
+    status_unknown, unknown_entry = await repo.claim_or_get(
+        "t1", "k-lease", "github__create_issue", h1, lease_seconds=60, now=t_stale
+    )
+    assert status_unknown == "unknown"
+    assert unknown_entry.status == "unknown"
+    assert unknown_entry.lease_expires_at is None
+    await session.commit()
+
+    # Within grace period, claim_unknown_retry stays unknown
+    still_unknown, _ = await repo.claim_unknown_retry(
+        "t1",
+        "k-lease",
+        "github__create_issue",
+        h1,
+        lease_seconds=60,
+        now=t_stale + timedelta(seconds=5),
+        grace_seconds=10,
+    )
+    assert still_unknown == "unknown"
+
+    # Concurrent claim_unknown_retry race across two sessions after grace period: exactly one wins
+    t_retry = t_stale + timedelta(seconds=11)
     factory = create_session_factory(engine)
     async with factory() as s1, factory() as s2:
         r1, r2 = await asyncio.gather(
-            IdempotencyRepo(s1).claim_or_get(
-                "t1", "k-lease", "github__create_issue", h1, lease_seconds=60, now=t_stale
+            IdempotencyRepo(s1).claim_unknown_retry(
+                "t1",
+                "k-lease",
+                "github__create_issue",
+                h1,
+                lease_seconds=60,
+                now=t_retry,
+                grace_seconds=10,
             ),
-            IdempotencyRepo(s2).claim_or_get(
-                "t1", "k-lease", "github__create_issue", h1, lease_seconds=60, now=t_stale
+            IdempotencyRepo(s2).claim_unknown_retry(
+                "t1",
+                "k-lease",
+                "github__create_issue",
+                h1,
+                lease_seconds=60,
+                now=t_retry,
+                grace_seconds=10,
             ),
         )
         await s1.commit()
@@ -402,14 +435,14 @@ async def test_idempotency_lease_recovery_conflict_race_and_reaper(
     assert statuses == ["claimed", "in_progress"]
 
     # complete() and fail() clear lease_expires_at
-    completed = await repo.complete("t1", "k-lease", {"ok": True}, now=t_stale)
+    completed = await repo.complete("t1", "k-lease", {"ok": True}, now=t_retry)
     assert completed.lease_expires_at is None
 
     await repo.claim_or_get("t1", "k-fail", "github__create_issue", h1, lease_seconds=60, now=t0)
     failed = await repo.fail("t1", "k-fail", {"code": "DOWNSTREAM_ERROR"}, now=t0)
     assert failed.lease_expires_at is None
 
-    # Reaper only transitions expired in_progress rows for the requested tenant
+    # Reaper only transitions expired in_progress rows to unknown for the requested tenant
     await repo.claim_or_get(
         "t1", "k-reap-stale", "github__create_issue", h1, lease_seconds=30, now=t0
     )
@@ -425,7 +458,7 @@ async def test_idempotency_lease_recovery_conflict_race_and_reaper(
 
     reaped_entry = await repo._get_entry("t1", "k-reap-stale")
     assert reaped_entry is not None
-    assert reaped_entry.status == "failed"
+    assert reaped_entry.status == "unknown"
     assert reaped_entry.lease_expires_at is None
     assert reaped_entry.error_payload is not None
     assert reaped_entry.error_payload["code"] == "LEASE_EXPIRED"

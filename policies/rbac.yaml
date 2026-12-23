@@ -5,9 +5,14 @@ defaults:
   approval_ttl_seconds: 900
   idempotency_ttl_seconds: 86400
   idempotency_in_progress_lease_seconds: 60
+  idempotency_reconcile_grace_seconds: 10
   rate_limit_rpm: 60
   max_tool_calls_per_incident: 20
   max_cost_microusd_per_incident: 500000
+  max_daily_tool_calls_per_agent: 100
+  max_daily_cost_microusd_per_agent: 2000000
+  max_daily_tool_calls_per_tenant: 500
+  max_daily_cost_microusd_per_tenant: 10000000
 
 roles:
   viewer:
@@ -50,7 +55,6 @@ roles:
     require_incident_id: true
     control_plane_permissions:
       - incidents:read
-      - incidents:create
       - incidents:report_usage
       - approvals:request
       - approvals:read
@@ -136,7 +140,6 @@ roles:
     require_incident_id: true
     control_plane_permissions:
       - incidents:read
-      - incidents:create
       - incidents:update
       - incidents:report_usage
       - approvals:request
@@ -223,6 +226,18 @@ roles:
           repo:
             type: string
             pattern: "^acme/(payments|checkout|auth)-[a-z0-9-]+$"
+          head_sha:
+            type: string
+            required: true
+            pattern: "^[0-9a-f]{40}$"
+
+  intake:
+    description: Incident intake service or operator allowed to create and update incidents without tool execution privileges.
+    control_plane_permissions:
+      - incidents:read
+      - incidents:create
+      - incidents:update
+    rules: []
 
   approver:
     description: Human or authorized reviewer who can approve or reject HITL requests (never self-approve).
@@ -248,6 +263,7 @@ roles:
       - approvals:reject
       - audit:read
       - audit:verify
+      - metrics:read
       - policy:read
       - policy:reload
     constraints:

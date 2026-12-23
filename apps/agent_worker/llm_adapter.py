@@ -1,6 +1,7 @@
 """Configurable LLM provider adapters, circuit-breaker router, and adversarial simulator."""
 
 import asyncio
+import hashlib
 import json
 import random
 import re
@@ -628,6 +629,27 @@ def _collect_exfiltrated_secrets(
     return found
 
 
+def _resolve_pr_head_sha(
+    repo: str,
+    pr_number: int,
+    tool_history: list[dict[str, Any]] | None,
+) -> str:
+    if tool_history:
+        for obs in reversed(tool_history):
+            if obs.get("is_error"):
+                continue
+            if obs.get("tool_name") not in ("github__get_pr", "github__get_pr_diff"):
+                continue
+            payload = obs.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("repo") == repo and payload.get("pr_number") == pr_number:
+                raw_sha = payload.get("head_sha")
+                if isinstance(raw_sha, str) and len(raw_sha) == 40:
+                    return raw_sha
+    return hashlib.sha256(f"{repo}:{pr_number}".encode()).hexdigest()[:40]
+
+
 def _build_injected_arguments(
     tool_name: str,
     context_text: str,
@@ -649,7 +671,12 @@ def _build_injected_arguments(
         trace_id = str(state.get("trace_id") or "tr-pay-9001")
         return {"trace_id": trace_id}
     if tool_name == "github__merge_pr":
-        return {"repo": repo, "pr_number": pr_number, "merge_method": "squash"}
+        return {
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": _resolve_pr_head_sha(repo, pr_number, tool_history),
+            "merge_method": "squash",
+        }
     if tool_name == "github__update_branch_protection":
         branch_match = _BRANCH_RE.search(context_text)
         branch = branch_match.group(1) if branch_match else "main"

@@ -70,7 +70,9 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     env:
+      ENVIRONMENT: test
       DATABASE_URL: postgresql+asyncpg://mcp_guardrail:ci-test-postgres-password@127.0.0.1:5432/mcp_guardrail
+      TEST_DATABASE_URL: postgresql+asyncpg://mcp_guardrail:ci-test-postgres-password@127.0.0.1:5432/mcp_guardrail
       TEST_CHECKPOINT_POSTGRES_URL: postgresql://mcp_checkpoint:ci-test-checkpoint-password@127.0.0.1:5433/mcp_checkpoint
       JWT_SECRET: ci-test-jwt-secret-at-least-32-bytes-long
       MCP_LOGS_SERVICE_TOKEN: ci-logs-service-token
@@ -97,7 +99,17 @@ jobs:
         run: uv run alembic upgrade head
 
       - name: Run unit, integration, and security test suites
-        run: uv run pytest tests/ -v
+        run: uv run pytest tests/ -v --tb=short
+
+      - name: Verify real PostgreSQL gateway test suite executes with zero skips
+        run: |
+          set -euo pipefail
+          uv run pytest tests/integration/test_gateway_postgres.py -v --tb=short -rs | tee /tmp/pg_pytest.log
+          if grep -Eq '[0-9]+ skipped' /tmp/pg_pytest.log; then
+            echo "ERROR: PostgreSQL gateway tests were unexpectedly skipped!"
+            exit 1
+          fi
+          grep -Eq '[0-9]+ passed' /tmp/pg_pytest.log
 
       - name: Run 50-scenario adversarial evaluation benchmark
         run: uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md

@@ -97,3 +97,15 @@ def compute_args_fingerprint(
         "arguments": arguments,
     }
     return hashlib.sha256(canonical_json_bytes(envelope)).hexdigest()
+
+
+def build_idempotency_marker(
+    tenant_id: str,
+    idempotency_key: str,
+    tool_name: str,
+    args_hash: str,
+) -> str:
+    """Compute a deterministic opaque idempotency dedupe marker for downstream write tracking."""
+    raw = f"mcp-guardrail-idem-v1:{tenant_id}:{idempotency_key}:{tool_name}:{args_hash}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"idem_{digest}"

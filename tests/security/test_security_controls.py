@@ -217,10 +217,13 @@ async def _create_incident(
     service: str = "payments-api",
     title: str = "Security test incident",
 ) -> str:
+    claims = jwt.decode(token, options={"verify_signature": False})
+    tenant_id = str(claims.get("tenant_id") or "default")
+    intake_tok = gateway_env.mint_jwt(role="intake", sub="intake-sec", tenant_id=tenant_id)
     async with gateway_env.http_client() as client:
         resp = await client.post(
             "/v1/incidents",
-            headers={"Authorization": f"Bearer {token}"},
+            headers={"Authorization": f"Bearer {intake_tok}"},
             json={
                 "service": service,
                 "severity": "sev1",
@@ -517,7 +520,9 @@ async def test_inbound_and_outbound_redaction_and_prompt_injection_neutralizatio
         ).json()
         assert any(ev["event_type"] == "injection_signal" for ev in events)
 
-        metrics_text = (await client.get("/metrics")).text
+        metrics_text = (
+            await client.get("/metrics", headers={"Authorization": f"Bearer {admin_tok}"})
+        ).text
         assert "mcp_gateway_injection_signals_total" in metrics_text
         assert 'direction="inbound"' in metrics_text
         assert 'direction="outbound"' in metrics_text
@@ -1341,6 +1346,10 @@ async def test_gap8_gateway_stale_idempotency_lease_recovery_and_hitl_safety() -
                         "control_plane_permissions": ["approvals:approve", "approvals:read"],
                         "rules": [],
                     },
+                    "intake": {
+                        "control_plane_permissions": ["incidents:create", "incidents:read"],
+                        "rules": [],
+                    },
                 },
             }
         )
@@ -1396,8 +1405,20 @@ async def test_gap8_gateway_stale_idempotency_lease_recovery_and_hitl_safety() -
             assert active_res.isError
             assert _parse_tool_result(active_res)["code"] == "IDEMPOTENCY_IN_PROGRESS"
 
-        # Once lease expires (+35s more -> 65s total), Gateway reclaims stale lease & succeeds
+        # Once lease expires (+35s -> 65s), Gateway transitions to unknown + reconciles.
+        # Since not_found in GitHub and 10s grace period hasn't elapsed,
+        # returns IDEMPOTENCY_OUTCOME_UNKNOWN.
         env.clock.advance(35)
+        async with env.open_mcp(
+            triage_tok,
+            headers={"Idempotency-Key": "idem-wedged-1", "X-Incident-Id": inc_id},
+        ) as session:
+            grace_res = await session.call_tool("github__create_issue", issue_args)
+            assert grace_res.isError
+            assert _parse_tool_result(grace_res)["code"] == "IDEMPOTENCY_OUTCOME_UNKNOWN"
+
+        # After grace period elapses (+11s), Gateway reconciles not_found -> retries safely once
+        env.clock.advance(11)
         async with env.open_mcp(
             triage_tok,
             headers={"Idempotency-Key": "idem-wedged-1", "X-Incident-Id": inc_id},
@@ -1458,6 +1479,8 @@ async def test_gap8_gateway_stale_idempotency_lease_recovery_and_hitl_safety() -
             },
         ) as session:
             retry_hitl = await session.call_tool("github__post_pr_comment", comment_args)
-            assert retry_hitl.isError
-            assert _parse_tool_result(retry_hitl)["code"] == "APPROVAL_ALREADY_CONSUMED"
+            # Reconciler finds the already-posted comment by dedupe_marker and replays cleanly
+            assert not retry_hitl.isError
+            reconciled_payload = _parse_tool_result(retry_hitl)
+            assert reconciled_payload.get("reconciled") is True
         assert len(env.github_store.mutations) == mutations_before

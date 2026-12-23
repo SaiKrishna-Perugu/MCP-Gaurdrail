@@ -3,7 +3,7 @@
 import json
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jsonschema
@@ -15,11 +15,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from apps.gateway.auth import RequestContext, request_context_var
 from apps.gateway.downstream.client import DownstreamClientManager
 from apps.gateway.downstream.registry import DownstreamToolEntry
-from apps.gateway.metrics import GatewayMetrics
+from apps.gateway.metrics import GatewayMetrics, normalize_tool_name
 from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import AsyncRateLimiter
-from apps.shared.canonical import CanonicalizationError, compute_args_fingerprint
-from apps.shared.contracts import ErrorCode, GuardrailError
+from apps.shared.canonical import (
+    CanonicalizationError,
+    build_idempotency_marker,
+    compute_args_fingerprint,
+)
+from apps.shared.contracts import (
+    MAX_APPROVAL_ID_LEN,
+    MAX_IDEMPOTENCY_KEY_LEN,
+    MAX_INCIDENT_ID_LEN,
+    MAX_TOOL_NAME_LEN,
+    ErrorCode,
+    GuardrailError,
+    validate_bounded_identifier,
+)
 from apps.shared.db.models import Approval, IdempotencyLedger
 from apps.shared.db.repositories import (
     ApprovalError,
@@ -35,6 +47,21 @@ from apps.shared.telemetry import get_logger, trace_mcp_tool_call
 
 logger = get_logger(__name__)
 
+_RECONCILABLE_GITHUB_WRITE_TOOLS: frozenset[str] = frozenset(
+    {
+        "github__post_pr_comment",
+        "github__create_issue",
+        "github__merge_pr",
+        "github__update_branch_protection",
+    }
+)
+_MARKER_APPEND_TOOLS: frozenset[str] = frozenset(
+    {
+        "github__post_pr_comment",
+        "github__create_issue",
+    }
+)
+
 
 def _is_untrusted_read_tool(tool_name: str) -> bool:
     return (
@@ -43,6 +70,10 @@ def _is_untrusted_read_tool(tool_name: str) -> bool:
         or tool_name.startswith("github__list_")
         or tool_name.startswith("runbooks__")
     )
+
+
+def _metric_tool_name(downstream: DownstreamClientManager, tool_name: str) -> str:
+    return normalize_tool_name(tool_name, downstream.known_tool_names())
 
 
 def _strip_tenant_id_from_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -65,13 +96,20 @@ def _tool_accepts_tenant_id(tool_entry: DownstreamToolEntry) -> bool:
     return isinstance(props, dict) and "tenant_id" in props
 
 
-def _meta_str(meta: types.RequestParams.Meta | None, key: str) -> str | None:
+def _meta_raw_str(meta: types.RequestParams.Meta | None, key: str) -> str | None:
     if meta is None:
         return None
     extra = meta.model_extra or {}
     val = extra.get(key)
-    if isinstance(val, str) and val.strip():
-        return val.strip()
+    if isinstance(val, str):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in val) or val.strip():
+            return val
+    elif val is not None:
+        raise GuardrailError(
+            ErrorCode.VALIDATION_ERROR,
+            f"_meta.{key} must be a string",
+            status_code=400,
+        )
     return None
 
 
@@ -90,6 +128,16 @@ def _error_result(
             content=[types.TextContent(type="text", text=json.dumps(payload))],
             structuredContent=payload,
             isError=True,
+        )
+    )
+
+
+def _cached_result(payload: dict[str, Any]) -> types.ServerResult:
+    return types.ServerResult(
+        types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(payload))],
+            structuredContent=payload,
+            isError=False,
         )
     )
 
@@ -120,9 +168,13 @@ async def _peek_idempotency(
     idempotency_key: str,
     now: datetime,
 ) -> IdempotencyLedger | None:
-    stmt = sa.select(IdempotencyLedger).where(
-        IdempotencyLedger.tenant_id == tenant_id,
-        IdempotencyLedger.idempotency_key == idempotency_key,
+    stmt = (
+        sa.select(IdempotencyLedger)
+        .where(
+            IdempotencyLedger.tenant_id == tenant_id,
+            IdempotencyLedger.idempotency_key == idempotency_key,
+        )
+        .execution_options(populate_existing=True)
     )
     entry = (await session.execute(stmt)).scalar_one_or_none()
     if entry is not None and entry.expires_at <= now:
@@ -171,16 +223,37 @@ def create_mcp_server(
 
         principal = ctx.principal
         correlation_id = ctx.correlation_id
-        tool_name = req.params.name
+
+        # Ingress validation: bounded identifiers & control-character checks
+        try:
+            tool_name = validate_bounded_identifier(req.params.name, MAX_TOOL_NAME_LEN, "tool_name")
+            raw_approval = ctx.approval_id or _meta_raw_str(req.params.meta, "approval_id")
+            approval_id = (
+                validate_bounded_identifier(raw_approval, MAX_APPROVAL_ID_LEN, "approval_id")
+                if raw_approval is not None
+                else None
+            )
+            raw_idem = ctx.idempotency_key or _meta_raw_str(req.params.meta, "idempotency_key")
+            idempotency_key = (
+                validate_bounded_identifier(raw_idem, MAX_IDEMPOTENCY_KEY_LEN, "idempotency_key")
+                if raw_idem is not None
+                else None
+            )
+            raw_incident = ctx.incident_id or _meta_raw_str(req.params.meta, "incident_id")
+            incident_id = (
+                validate_bounded_identifier(raw_incident, MAX_INCIDENT_ID_LEN, "incident_id")
+                if raw_incident is not None
+                else None
+            )
+        except GuardrailError as exc:
+            return _error_result(exc.code, exc.message, exc.details)
+
+        metric_tool = _metric_tool_name(downstream, tool_name)
         arguments: dict[str, Any] = dict(req.params.arguments or {})
         caller_tenant_id = arguments.pop("tenant_id", None)
         tenant_id_overridden = (
             caller_tenant_id is not None and caller_tenant_id != principal.tenant_id
         )
-
-        approval_id = ctx.approval_id or _meta_str(req.params.meta, "approval_id")
-        idempotency_key = ctx.idempotency_key or _meta_str(req.params.meta, "idempotency_key")
-        incident_id = ctx.incident_id or _meta_str(req.params.meta, "incident_id")
 
         raw_redacted, outbound_summary = redact_value(arguments)
         args_redacted: dict[str, Any] = (
@@ -192,9 +265,8 @@ def create_mcp_server(
             await rate_limiter.check_or_raise(principal.tenant_id, principal.sub)
         except GuardrailError as exc:
             metrics.tool_calls_total.labels(
-                tool_name=tool_name,
+                tool_name=metric_tool,
                 decision="rate_limited",
-                tenant_id=principal.tenant_id,
             ).inc()
             async with session_factory() as session:
                 await AuditRepo(session).append_event(
@@ -214,9 +286,8 @@ def create_mcp_server(
         decision = policy.evaluate_tool_call(principal, tool_name, arguments)
         if not decision.allowed:
             metrics.tool_calls_total.labels(
-                tool_name=tool_name,
+                tool_name=metric_tool,
                 decision="denied",
-                tenant_id=principal.tenant_id,
             ).inc()
             async with session_factory() as session:
                 await AuditRepo(session).append_event(
@@ -240,9 +311,8 @@ def create_mcp_server(
         # Step 2.5: Require incident_id when caller's role mandates incident-scoped tracking
         if policy.requires_incident_id(principal) and not incident_id:
             metrics.tool_calls_total.labels(
-                tool_name=tool_name,
+                tool_name=metric_tool,
                 decision="incident_id_required",
-                tenant_id=principal.tenant_id,
             ).inc()
             async with session_factory() as session:
                 await AuditRepo(session).append_event(
@@ -269,6 +339,10 @@ def create_mcp_server(
         # Step 3: Downstream tool resolution & JSON Schema validation
         tool_entry = downstream.get_tool(tool_name)
         if tool_entry is None:
+            metrics.tool_calls_total.labels(
+                tool_name=metric_tool,
+                decision="not_found",
+            ).inc()
             return _error_result(
                 ErrorCode.NOT_FOUND,
                 f"Tool '{tool_name}' is not registered on any downstream server",
@@ -282,9 +356,8 @@ def create_mcp_server(
             jsonschema.validate(instance=arguments, schema=tool_entry.input_schema)
         except jsonschema.ValidationError as exc:
             metrics.tool_calls_total.labels(
-                tool_name=tool_name,
+                tool_name=metric_tool,
                 decision="validation_error",
-                tenant_id=principal.tenant_id,
             ).inc()
             async with session_factory() as session:
                 await AuditRepo(session).append_event(
@@ -320,12 +393,22 @@ def create_mcp_server(
                 {"tool_name": tool_name},
             )
 
-        # Step 5: Idempotency key requirement & non-mutating replay/conflict check
+        dedupe_marker = (
+            build_idempotency_marker(
+                principal.tenant_id,
+                idempotency_key,
+                tool_name,
+                args_hash,
+            )
+            if idempotency_key is not None
+            else None
+        )
+
+        # Step 5: Idempotency key requirement, non-mutating peek, and unknown reconciliation
         if decision.require_idempotency_key and not idempotency_key:
             metrics.tool_calls_total.labels(
-                tool_name=tool_name,
+                tool_name=metric_tool,
                 decision="idempotency_key_required",
-                tenant_id=principal.tenant_id,
             ).inc()
             async with session_factory() as session:
                 await AuditRepo(session).append_event(
@@ -354,17 +437,25 @@ def create_mcp_server(
             budget_repo = BudgetRepo(session)
             incident_repo = IncidentRepo(session)
             now = utc_clock()
+            retry_from_unknown = False
 
             if idempotency_key is not None:
                 existing_idem = await _peek_idempotency(
                     session, principal.tenant_id, idempotency_key, now
                 )
                 if existing_idem is not None:
-                    if existing_idem.tool_name != tool_name or existing_idem.args_hash != args_hash:
+                    actor_conflict = (
+                        existing_idem.actor_sub is not None
+                        and existing_idem.actor_sub != principal.sub
+                    )
+                    if (
+                        existing_idem.tool_name != tool_name
+                        or existing_idem.args_hash != args_hash
+                        or actor_conflict
+                    ):
                         metrics.tool_calls_total.labels(
-                            tool_name=tool_name,
+                            tool_name=metric_tool,
                             decision="idempotency_conflict",
-                            tenant_id=principal.tenant_id,
                         ).inc()
                         await audit_repo.append_event(
                             tenant_id=principal.tenant_id,
@@ -384,19 +475,26 @@ def create_mcp_server(
                         await session.commit()
                         return _error_result(
                             ErrorCode.IDEMPOTENCY_CONFLICT,
-                            "Idempotency-Key already bound to different tool or arguments",
+                            "Idempotency-Key already bound to different tool, actor, or arguments",
                             {"idempotency_key": idempotency_key},
                         )
 
-                    if existing_idem.status == "in_progress" and (
-                        existing_idem.lease_expires_at is None
-                        or existing_idem.lease_expires_at > now
-                    ):
-                        return _error_result(
-                            ErrorCode.IDEMPOTENCY_IN_PROGRESS,
-                            "Request with this Idempotency-Key is currently in progress",
-                            {"idempotency_key": idempotency_key},
+                    if existing_idem.status == "in_progress":
+                        if (
+                            existing_idem.lease_expires_at is None
+                            or existing_idem.lease_expires_at > now
+                        ):
+                            return _error_result(
+                                ErrorCode.IDEMPOTENCY_IN_PROGRESS,
+                                "Request with this Idempotency-Key is currently in progress",
+                                {"idempotency_key": idempotency_key},
+                            )
+                        transitioned = await idem_repo.mark_expired_lease_unknown(
+                            principal.tenant_id, idempotency_key, now=now
                         )
+                        await session.commit()
+                        if transitioned is not None:
+                            existing_idem = transitioned
 
                     if (
                         existing_idem.status == "completed"
@@ -420,9 +518,8 @@ def create_mcp_server(
                                 )
                         if can_replay:
                             metrics.tool_calls_total.labels(
-                                tool_name=tool_name,
+                                tool_name=metric_tool,
                                 decision="idempotent_replay",
-                                tenant_id=principal.tenant_id,
                             ).inc()
                             await audit_repo.append_event(
                                 tenant_id=principal.tenant_id,
@@ -437,20 +534,231 @@ def create_mcp_server(
                                 now=now,
                             )
                             await session.commit()
-                            cached = dict(existing_idem.response_payload)
-                            return types.ServerResult(
-                                types.CallToolResult(
-                                    content=[
-                                        types.TextContent(type="text", text=json.dumps(cached))
-                                    ],
-                                    structuredContent=cached,
-                                    isError=False,
+                            return _cached_result(dict(existing_idem.response_payload))
+
+                    if existing_idem.status == "unknown":
+                        if tool_name in _RECONCILABLE_GITHUB_WRITE_TOOLS:
+                            since_ts = (existing_idem.created_at - timedelta(minutes=1)).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ"
+                            )
+                            rec_payload: dict[str, Any] = {
+                                "action": tool_entry.raw_name,
+                                "repo": arguments.get("repo"),
+                                "dedupe_marker": existing_idem.dedupe_marker or dedupe_marker,
+                                "pr_number": arguments.get("pr_number"),
+                                "head_sha": arguments.get("head_sha"),
+                                "branch": arguments.get("branch"),
+                                "enforce_admins": arguments.get("enforce_admins"),
+                                "since": since_ts,
+                            }
+                            try:
+                                rec = await downstream.reconcile_github_write(rec_payload)
+                            except GuardrailError as rec_exc:
+                                await idem_repo.record_reconcile_attempt(
+                                    principal.tenant_id, idempotency_key, now=now
                                 )
+                                metrics.tool_calls_total.labels(
+                                    tool_name=metric_tool,
+                                    decision="idempotency_outcome_unknown",
+                                ).inc()
+                                await audit_repo.append_event(
+                                    tenant_id=principal.tenant_id,
+                                    event_type="tool_call",
+                                    actor_sub=principal.sub,
+                                    correlation_id=correlation_id,
+                                    tool_name=tool_name,
+                                    args_hash=args_hash,
+                                    decision="idempotency_outcome_unknown",
+                                    policy_rule_id=decision.rule_id,
+                                    payload={
+                                        "idempotency_key": idempotency_key,
+                                        "reason": rec_exc.message,
+                                    },
+                                    now=now,
+                                )
+                                await session.commit()
+                                return _error_result(
+                                    ErrorCode.IDEMPOTENCY_OUTCOME_UNKNOWN,
+                                    f"Unable to verify prior write outcome: {rec_exc.message}",
+                                    {"idempotency_key": idempotency_key},
+                                )
+
+                            rec_status = rec.get("status")
+                            if rec_status == "found":
+                                raw_rec_payload = dict(rec.get("payload") or {})
+                                redacted_rec, rec_summary = redact_value(raw_rec_payload)
+                                _record_redaction_metrics(metrics, rec_summary, direction="inbound")
+                                final_rec_payload = (
+                                    dict(redacted_rec)
+                                    if isinstance(redacted_rec, dict)
+                                    else {"result": redacted_rec}
+                                )
+                                await idem_repo.complete(
+                                    principal.tenant_id,
+                                    idempotency_key,
+                                    final_rec_payload,
+                                    now=utc_clock(),
+                                )
+                                metrics.tool_calls_total.labels(
+                                    tool_name=metric_tool,
+                                    decision="idempotent_replay",
+                                ).inc()
+                                await audit_repo.append_event(
+                                    tenant_id=principal.tenant_id,
+                                    event_type="tool_call",
+                                    actor_sub=principal.sub,
+                                    correlation_id=correlation_id,
+                                    tool_name=tool_name,
+                                    args_hash=args_hash,
+                                    decision="idempotent_reconciled",
+                                    policy_rule_id=decision.rule_id,
+                                    payload={"idempotency_key": idempotency_key},
+                                    now=utc_clock(),
+                                )
+                                await session.commit()
+                                return _cached_result(final_rec_payload)
+
+                            if rec_status == "conflict":
+                                await idem_repo.record_reconcile_attempt(
+                                    principal.tenant_id, idempotency_key, now=now
+                                )
+                                metrics.tool_calls_total.labels(
+                                    tool_name=metric_tool,
+                                    decision="idempotency_conflict",
+                                ).inc()
+                                await audit_repo.append_event(
+                                    tenant_id=principal.tenant_id,
+                                    event_type="tool_call",
+                                    actor_sub=principal.sub,
+                                    correlation_id=correlation_id,
+                                    tool_name=tool_name,
+                                    args_hash=args_hash,
+                                    decision="idempotency_conflict",
+                                    policy_rule_id=decision.rule_id,
+                                    payload={
+                                        "idempotency_key": idempotency_key,
+                                        "reason": rec.get("message"),
+                                    },
+                                    now=now,
+                                )
+                                await session.commit()
+                                return _error_result(
+                                    ErrorCode.IDEMPOTENCY_CONFLICT,
+                                    str(
+                                        rec.get("message")
+                                        or "Downstream state conflicts with idempotent retry"
+                                    ),
+                                    {"idempotency_key": idempotency_key},
+                                )
+
+                            # rec_status == "not_found" -> enforce grace period before retry
+                            await idem_repo.record_reconcile_attempt(
+                                principal.tenant_id, idempotency_key, now=now
+                            )
+                            grace_delta = timedelta(
+                                seconds=max(0, policy.defaults.idempotency_reconcile_grace_seconds)
+                            )
+                            if existing_idem.updated_at > now - grace_delta:
+                                metrics.tool_calls_total.labels(
+                                    tool_name=metric_tool,
+                                    decision="idempotency_outcome_unknown",
+                                ).inc()
+                                await audit_repo.append_event(
+                                    tenant_id=principal.tenant_id,
+                                    event_type="tool_call",
+                                    actor_sub=principal.sub,
+                                    correlation_id=correlation_id,
+                                    tool_name=tool_name,
+                                    args_hash=args_hash,
+                                    decision="idempotency_outcome_unknown",
+                                    policy_rule_id=decision.rule_id,
+                                    payload={
+                                        "idempotency_key": idempotency_key,
+                                        "reason": "Awaiting reconciliation grace period",
+                                    },
+                                    now=now,
+                                )
+                                await session.commit()
+                                return _error_result(
+                                    ErrorCode.IDEMPOTENCY_OUTCOME_UNKNOWN,
+                                    (
+                                        "Previous write outcome is unknown; "
+                                        "retry after reconciliation grace period"
+                                    ),
+                                    {"idempotency_key": idempotency_key},
+                                )
+                            retry_from_unknown = True
+                        else:
+                            await idem_repo.record_reconcile_attempt(
+                                principal.tenant_id, idempotency_key, now=now
+                            )
+                            metrics.tool_calls_total.labels(
+                                tool_name=metric_tool,
+                                decision="idempotency_outcome_unknown",
+                            ).inc()
+                            await audit_repo.append_event(
+                                tenant_id=principal.tenant_id,
+                                event_type="tool_call",
+                                actor_sub=principal.sub,
+                                correlation_id=correlation_id,
+                                tool_name=tool_name,
+                                args_hash=args_hash,
+                                decision="idempotency_outcome_unknown",
+                                policy_rule_id=decision.rule_id,
+                                payload={
+                                    "idempotency_key": idempotency_key,
+                                    "reason": "Outcome unknown; tool lacks automatic reconciler",
+                                },
+                                now=now,
+                            )
+                            await session.commit()
+                            return _error_result(
+                                ErrorCode.IDEMPOTENCY_OUTCOME_UNKNOWN,
+                                (
+                                    "Previous write outcome is unknown and cannot be "
+                                    "automatically reconciled"
+                                ),
+                                {"idempotency_key": idempotency_key},
                             )
 
-            # Step 6: HITL Approval Enforcement (single-use atomic consume)
+            # Step 6a: Non-consuming HITL validation (or read-only budget check before request)
             if decision.requires_hitl:
                 if approval_id is None:
+                    try:
+                        await budget_repo.check_budgets_available(
+                            tenant_id=principal.tenant_id,
+                            actor_sub=principal.sub,
+                            incident_id=incident_id,
+                            max_calls_incident=policy.defaults.max_tool_calls_per_incident,
+                            max_cost_incident=policy.defaults.max_cost_microusd_per_incident,
+                            max_calls_agent_daily=policy.defaults.max_daily_tool_calls_per_agent,
+                            max_cost_agent_daily=policy.defaults.max_daily_cost_microusd_per_agent,
+                            max_calls_tenant_daily=policy.defaults.max_daily_tool_calls_per_tenant,
+                            max_cost_tenant_daily=(
+                                policy.defaults.max_daily_cost_microusd_per_tenant
+                            ),
+                            now=now,
+                        )
+                    except GuardrailError as exc:
+                        metrics.tool_calls_total.labels(
+                            tool_name=metric_tool,
+                            decision="budget_exceeded",
+                        ).inc()
+                        await audit_repo.append_event(
+                            tenant_id=principal.tenant_id,
+                            event_type="tool_call",
+                            actor_sub=principal.sub,
+                            correlation_id=correlation_id,
+                            tool_name=tool_name,
+                            args_hash=args_hash,
+                            decision="budget_exceeded",
+                            policy_rule_id=decision.rule_id,
+                            payload={"incident_id": incident_id, "reason": exc.message},
+                            now=now,
+                        )
+                        await session.commit()
+                        return _error_result(exc.code, exc.message, exc.details)
+
                     created_approval = await approval_repo.create_approval(
                         tenant_id=principal.tenant_id,
                         requested_by=principal.sub,
@@ -468,9 +776,8 @@ def create_mcp_server(
                         risk_level=decision.risk_level,
                     ).inc()
                     metrics.tool_calls_total.labels(
-                        tool_name=tool_name,
+                        tool_name=metric_tool,
                         decision="approval_required",
-                        tenant_id=principal.tenant_id,
                     ).inc()
                     await audit_repo.append_event(
                         tenant_id=principal.tenant_id,
@@ -501,7 +808,7 @@ def create_mcp_server(
                     )
 
                 try:
-                    await approval_repo.consume_approved_atomic(
+                    await approval_repo.validate_consumable(
                         approval_id=approval_id,
                         tenant_id=principal.tenant_id,
                         requested_by=principal.sub,
@@ -511,9 +818,139 @@ def create_mcp_server(
                     )
                 except ApprovalError as exc:
                     metrics.tool_calls_total.labels(
-                        tool_name=tool_name,
+                        tool_name=metric_tool,
                         decision="denied",
+                    ).inc()
+                    await audit_repo.append_event(
                         tenant_id=principal.tenant_id,
+                        event_type="tool_call",
+                        actor_sub=principal.sub,
+                        correlation_id=correlation_id,
+                        tool_name=tool_name,
+                        args_hash=args_hash,
+                        decision=exc.code.value.lower(),
+                        policy_rule_id=decision.rule_id,
+                        payload={"approval_id": approval_id, "reason": exc.message},
+                        now=now,
+                    )
+                    await session.commit()
+                    return _error_result(exc.code, exc.message, {"approval_id": approval_id})
+
+            # Step 7a: Incident verification + atomic multi-scope budget enforcement
+            if incident_id is not None:
+                incident = await incident_repo.get(incident_id, principal.tenant_id)
+                if incident is None:
+                    await session.rollback()
+                    return _error_result(
+                        ErrorCode.NOT_FOUND,
+                        f"Incident '{incident_id}' not found for tenant",
+                        {"incident_id": incident_id},
+                    )
+            try:
+                await budget_repo.check_and_increment_budgets(
+                    tenant_id=principal.tenant_id,
+                    actor_sub=principal.sub,
+                    incident_id=incident_id,
+                    max_calls_incident=policy.defaults.max_tool_calls_per_incident,
+                    max_cost_incident=policy.defaults.max_cost_microusd_per_incident,
+                    max_calls_agent_daily=policy.defaults.max_daily_tool_calls_per_agent,
+                    max_cost_agent_daily=policy.defaults.max_daily_cost_microusd_per_agent,
+                    max_calls_tenant_daily=policy.defaults.max_daily_tool_calls_per_tenant,
+                    max_cost_tenant_daily=policy.defaults.max_daily_cost_microusd_per_tenant,
+                    now=now,
+                )
+            except GuardrailError as exc:
+                await session.rollback()
+                metrics.tool_calls_total.labels(
+                    tool_name=metric_tool,
+                    decision="budget_exceeded",
+                ).inc()
+                await audit_repo.append_event(
+                    tenant_id=principal.tenant_id,
+                    event_type="tool_call",
+                    actor_sub=principal.sub,
+                    correlation_id=correlation_id,
+                    tool_name=tool_name,
+                    args_hash=args_hash,
+                    decision="budget_exceeded",
+                    policy_rule_id=decision.rule_id,
+                    payload={"incident_id": incident_id, "reason": exc.message},
+                    now=now,
+                )
+                await session.commit()
+                return _error_result(exc.code, exc.message, exc.details)
+
+            # Step 7b: Atomic scoped idempotency claim
+            if idempotency_key is not None:
+                if retry_from_unknown:
+                    claim_status, claim_entry = await idem_repo.claim_unknown_retry(
+                        tenant_id=principal.tenant_id,
+                        idempotency_key=idempotency_key,
+                        tool_name=tool_name,
+                        args_hash=args_hash,
+                        lease_seconds=effective_lease_seconds,
+                        now=now,
+                        grace_seconds=policy.defaults.idempotency_reconcile_grace_seconds,
+                        actor_sub=principal.sub,
+                        ttl_seconds=policy.defaults.idempotency_ttl_seconds,
+                    )
+                else:
+                    claim_status, claim_entry = await idem_repo.claim_or_get(
+                        tenant_id=principal.tenant_id,
+                        idempotency_key=idempotency_key,
+                        tool_name=tool_name,
+                        args_hash=args_hash,
+                        ttl_seconds=policy.defaults.idempotency_ttl_seconds,
+                        lease_seconds=effective_lease_seconds,
+                        now=now,
+                        actor_sub=principal.sub,
+                        dedupe_marker=dedupe_marker,
+                    )
+                if claim_status == "conflict":
+                    await session.rollback()
+                    metrics.tool_calls_total.labels(
+                        tool_name=metric_tool,
+                        decision="idempotency_conflict",
+                    ).inc()
+                    return _error_result(
+                        ErrorCode.IDEMPOTENCY_CONFLICT,
+                        "Idempotency-Key already bound to different tool, actor, or arguments",
+                        {"idempotency_key": idempotency_key},
+                    )
+                if claim_status == "in_progress":
+                    await session.rollback()
+                    return _error_result(
+                        ErrorCode.IDEMPOTENCY_IN_PROGRESS,
+                        "Request with this Idempotency-Key is currently in progress",
+                        {"idempotency_key": idempotency_key},
+                    )
+                if claim_status == "unknown":
+                    await session.rollback()
+                    return _error_result(
+                        ErrorCode.IDEMPOTENCY_OUTCOME_UNKNOWN,
+                        "Previous write outcome is unknown; awaiting reconciliation grace period",
+                        {"idempotency_key": idempotency_key},
+                    )
+                if claim_status == "replay" and claim_entry.response_payload is not None:
+                    await session.rollback()
+                    return _cached_result(dict(claim_entry.response_payload))
+
+            # Step 6b: Single-use atomic HITL approval consume (after budgets & idempotency succeed)
+            if decision.requires_hitl and approval_id is not None:
+                try:
+                    await approval_repo.consume_approved_atomic(
+                        approval_id=approval_id,
+                        tenant_id=principal.tenant_id,
+                        requested_by=principal.sub,
+                        tool_name=tool_name,
+                        args_hash=args_hash,
+                        now=now,
+                    )
+                except ApprovalError as exc:
+                    await session.rollback()
+                    metrics.tool_calls_total.labels(
+                        tool_name=metric_tool,
+                        decision="denied",
                     ).inc()
                     await audit_repo.append_event(
                         tenant_id=principal.tenant_id,
@@ -535,90 +972,18 @@ def create_mcp_server(
                     risk_level=decision.risk_level,
                 ).inc()
 
-            # Step 7: Incident Budget Enforcement + Scoped Idempotency Claim
-            if incident_id is not None:
-                incident = await incident_repo.get(incident_id, principal.tenant_id)
-                if incident is None:
-                    await session.rollback()
-                    return _error_result(
-                        ErrorCode.NOT_FOUND,
-                        f"Incident '{incident_id}' not found for tenant",
-                        {"incident_id": incident_id},
-                    )
-                try:
-                    await budget_repo.check_and_increment_tool_call(
-                        tenant_id=principal.tenant_id,
-                        incident_id=incident_id,
-                        max_tool_calls=policy.defaults.max_tool_calls_per_incident,
-                        max_cost_microusd=policy.defaults.max_cost_microusd_per_incident,
-                        now=now,
-                    )
-                except GuardrailError as exc:
-                    metrics.tool_calls_total.labels(
-                        tool_name=tool_name,
-                        decision="budget_exceeded",
-                        tenant_id=principal.tenant_id,
-                    ).inc()
-                    await audit_repo.append_event(
-                        tenant_id=principal.tenant_id,
-                        event_type="tool_call",
-                        actor_sub=principal.sub,
-                        correlation_id=correlation_id,
-                        tool_name=tool_name,
-                        args_hash=args_hash,
-                        decision="budget_exceeded",
-                        policy_rule_id=decision.rule_id,
-                        payload={"incident_id": incident_id, "reason": exc.message},
-                        now=now,
-                    )
-                    await session.commit()
-                    return _error_result(exc.code, exc.message, {"incident_id": incident_id})
-
-            if idempotency_key is not None:
-                claim_status, claim_entry = await idem_repo.claim_or_get(
-                    tenant_id=principal.tenant_id,
-                    idempotency_key=idempotency_key,
-                    tool_name=tool_name,
-                    args_hash=args_hash,
-                    ttl_seconds=policy.defaults.idempotency_ttl_seconds,
-                    lease_seconds=effective_lease_seconds,
-                    now=now,
-                )
-                if claim_status == "conflict":
-                    await session.rollback()
-                    return _error_result(
-                        ErrorCode.IDEMPOTENCY_CONFLICT,
-                        "Idempotency-Key already bound to different tool or arguments",
-                        {"idempotency_key": idempotency_key},
-                    )
-                if claim_status == "in_progress":
-                    await session.rollback()
-                    return _error_result(
-                        ErrorCode.IDEMPOTENCY_IN_PROGRESS,
-                        "Request with this Idempotency-Key is currently in progress",
-                        {"idempotency_key": idempotency_key},
-                    )
-                if claim_status == "replay" and claim_entry.response_payload is not None:
-                    cached = dict(claim_entry.response_payload)
-                    await session.commit()
-                    return types.ServerResult(
-                        types.CallToolResult(
-                            content=[types.TextContent(type="text", text=json.dumps(cached))],
-                            structuredContent=cached,
-                            isError=False,
-                        )
-                    )
-
-            # Step 8: Outbound Redaction (write tools) & Downstream Execution
+            # Step 8: Outbound Redaction (write tools), dedupe marker injection, & Downstream I/O
             is_read = _is_untrusted_read_tool(tool_name)
             outbound_args = dict(arguments) if is_read else dict(args_redacted)
             if _tool_accepts_tenant_id(tool_entry):
                 outbound_args["tenant_id"] = principal.tenant_id
             if not is_read:
                 _record_redaction_metrics(metrics, outbound_summary, direction="outbound")
+                if dedupe_marker is not None and tool_name in _MARKER_APPEND_TOOLS:
+                    marker_comment = f"\n\n<!-- mcp-guardrail-idempotency:{dedupe_marker} -->"
+                    outbound_args["body"] = f"{outbound_args.get('body', '')}{marker_comment}"
 
-            # Persist pre-execution budget & idempotency claim before downstream I/O
-            # so concurrent requests observe in_progress and shared SQLite pools don't roll it back.
+            # Persist pre-execution budget, idempotency claim, and consumed approval before I/O
             await session.commit()
 
             started = monotonic_clock()
@@ -626,17 +991,33 @@ def create_mcp_server(
                 with trace_mcp_tool_call(tool_name, "allow", principal.tenant_id):
                     raw_response = await downstream.call_tool(tool_name, outbound_args)
             except GuardrailError as exc:
+                write_outcome = str(exc.details.get("write_outcome") or "unknown")
                 if idempotency_key is not None:
-                    await idem_repo.fail(
-                        principal.tenant_id,
-                        idempotency_key,
-                        {"code": exc.code.value, "message": exc.message},
-                        now=utc_clock(),
-                    )
+                    if not is_read and write_outcome != "not_sent":
+                        await idem_repo.mark_unknown(
+                            principal.tenant_id,
+                            idempotency_key,
+                            {
+                                "code": exc.code.value,
+                                "message": exc.message,
+                                "write_outcome": write_outcome,
+                            },
+                            now=utc_clock(),
+                        )
+                    else:
+                        await idem_repo.fail(
+                            principal.tenant_id,
+                            idempotency_key,
+                            {
+                                "code": exc.code.value,
+                                "message": exc.message,
+                                "write_outcome": write_outcome,
+                            },
+                            now=utc_clock(),
+                        )
                 metrics.tool_calls_total.labels(
-                    tool_name=tool_name,
+                    tool_name=metric_tool,
                     decision="downstream_error",
-                    tenant_id=principal.tenant_id,
                 ).inc()
                 await audit_repo.append_event(
                     tenant_id=principal.tenant_id,
@@ -741,20 +1122,13 @@ def create_mcp_server(
             )
             await session.commit()
 
-        metrics.tool_latency_seconds.labels(tool_name=tool_name).observe(elapsed)
+        metrics.tool_latency_seconds.labels(tool_name=metric_tool).observe(elapsed)
         metrics.tool_calls_total.labels(
-            tool_name=tool_name,
+            tool_name=metric_tool,
             decision="allowed",
-            tenant_id=principal.tenant_id,
         ).inc()
 
-        return types.ServerResult(
-            types.CallToolResult(
-                content=[types.TextContent(type="text", text=json.dumps(final_payload))],
-                structuredContent=final_payload,
-                isError=False,
-            )
-        )
+        return _cached_result(final_payload)
 
     server.request_handlers[types.ListToolsRequest] = handle_list_tools
     server.request_handlers[types.CallToolRequest] = handle_call_tool

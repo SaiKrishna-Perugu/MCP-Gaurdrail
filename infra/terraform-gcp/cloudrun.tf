@@ -590,6 +590,15 @@ resource "google_cloud_run_v2_service" "gateway" {
         }
       }
       env {
+        name = "METRICS_AUTH_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.metrics_auth_token.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
         name = "DATABASE_URL"
         value_source {
           secret_key_ref {

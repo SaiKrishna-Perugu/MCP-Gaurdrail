@@ -100,6 +100,7 @@ def generate_secret_payloads(
     """Generate CSPRNG secret values, scoped agent JWT, and TLS-enforcing DB DSNs."""
     safe_prefix = _validate_identifier(prefix, "prefix")
     jwt_secret = secrets.token_urlsafe(32)
+    metrics_auth_token = secrets.token_urlsafe(32)
     logs_token = secrets.token_urlsafe(32)
     github_token = secrets.token_urlsafe(32)
     runbooks_token = secrets.token_urlsafe(32)
@@ -119,6 +120,7 @@ def generate_secret_payloads(
     payloads: dict[str, str] = {
         f"{safe_prefix}-jwt-secret": jwt_secret,
         f"{safe_prefix}-agent-jwt-token": agent_jwt,
+        f"{safe_prefix}-metrics-auth-token": metrics_auth_token,
         f"{safe_prefix}-logs-service-token": logs_token,
         f"{safe_prefix}-github-service-token": github_token,
         f"{safe_prefix}-runbooks-service-token": runbooks_token,

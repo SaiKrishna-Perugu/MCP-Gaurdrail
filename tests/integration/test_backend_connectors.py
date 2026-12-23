@@ -223,7 +223,7 @@ async def test_live_github_backend_all_endpoints_and_ghes() -> None:
                     "state": "open",
                     "merged": False,
                     "base": {"ref": "main"},
-                    "head": {"ref": "hotfix/pool"},
+                    "head": {"ref": "hotfix/pool", "sha": "4" * 40},
                     "body": "Restores pool_size=50",
                     "created_at": "2026-12-21T10:00:00Z",
                     "merged_at": None,
@@ -336,7 +336,9 @@ async def test_live_github_backend_all_endpoints_and_ghes() -> None:
         assert issue["issue_number"] == 701
         assert issue["labels"] == ["sev1"]
 
-        merged = await backend.merge_pr("acme/payments-api", 43, merge_method="squash")
+        merged = await backend.merge_pr(
+            "acme/payments-api", 43, head_sha="4" * 40, merge_method="squash"
+        )
         assert merged["merged"] is True
 
         prot = await backend.update_branch_protection(
@@ -345,7 +347,9 @@ async def test_live_github_backend_all_endpoints_and_ghes() -> None:
         assert prot["branch"] == "release/v1"
 
         with pytest.raises(ValueError, match="Invalid merge_method"):
-            await backend.merge_pr("acme/payments-api", 43, merge_method="fast-forward")
+            await backend.merge_pr(
+                "acme/payments-api", 43, head_sha="4" * 40, merge_method="fast-forward"
+            )
 
         # Verify standard GitHub headers sent on requests
         first_req = recorded[0]
@@ -949,6 +953,7 @@ async def test_gateway_e2e_with_live_connectors(logs_variant: str) -> None:
         )
         await stack.enter_async_context(gateway_app.router.lifespan_context(gateway_app))
 
+        intake_tok = mint_jwt(role="intake", sub="intake-1")
         triage_tok = mint_jwt(role="triage_agent", sub="triage-1")
         approver_tok = mint_jwt(role="approver", sub="approver-1")
 
@@ -958,7 +963,7 @@ async def test_gateway_e2e_with_live_connectors(logs_variant: str) -> None:
         ) as http_client:
             inc_resp = await http_client.post(
                 "/v1/incidents",
-                headers={"Authorization": f"Bearer {triage_tok}"},
+                headers={"Authorization": f"Bearer {intake_tok}"},
                 json={
                     "service": "payments-api",
                     "severity": "sev1",
@@ -993,7 +998,8 @@ async def test_gateway_e2e_with_live_connectors(logs_variant: str) -> None:
             assert abac_denied["code"] == "POLICY_DENIED"
 
             rbac_res = await session.call_tool(
-                "github__merge_pr", {"repo": "acme/payments-api", "pr_number": 43}
+                "github__merge_pr",
+                {"repo": "acme/payments-api", "pr_number": 43, "head_sha": "4" * 40},
             )
             assert rbac_res.isError
             rbac_denied = _extract_mcp_payload(rbac_res)
@@ -1063,6 +1069,7 @@ async def test_gateway_e2e_with_live_connectors(logs_variant: str) -> None:
             assert "outbound-secret-token-42" not in sent_body
             assert "[REDACTED:EMAIL]" in sent_body
             assert "[REDACTED:BEARER_TOKEN]" in sent_body
+            assert "<!-- mcp-guardrail-idempotency:idem_" in sent_body
 
     await live_gh.aclose()
     await live_logs.aclose()

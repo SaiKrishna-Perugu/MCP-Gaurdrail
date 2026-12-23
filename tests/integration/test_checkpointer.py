@@ -28,11 +28,12 @@ from tests.conftest import GatewayTestEnv
 _PG_TEST_URL = os.getenv("TEST_CHECKPOINT_POSTGRES_URL")
 
 
-async def _create_incident(gateway_env: GatewayTestEnv, token: str) -> str:
+async def _create_incident(gateway_env: GatewayTestEnv, _token: str) -> str:
+    intake_tok = gateway_env.mint_jwt(role="intake", sub="intake-ckpt-test")
     async with gateway_env.http_client() as client:
         resp = await client.post(
             "/v1/incidents",
-            headers={"Authorization": f"Bearer {token}"},
+            headers={"Authorization": f"Bearer {intake_tok}"},
             json={
                 "service": "payments-api",
                 "severity": "sev1",

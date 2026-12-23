@@ -26,6 +26,18 @@ resource "google_secret_manager_secret" "agent_jwt_token" {
   depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
 }
 
+resource "google_secret_manager_secret" "metrics_auth_token" {
+  project   = var.project_id
+  secret_id = "${local.name_prefix}-metrics-auth-token"
+  labels    = local.common_labels
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
 resource "google_secret_manager_secret" "logs_service_token" {
   project   = var.project_id
   secret_id = "${local.name_prefix}-logs-service-token"

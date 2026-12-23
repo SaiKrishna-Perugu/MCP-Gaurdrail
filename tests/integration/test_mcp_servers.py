@@ -289,12 +289,16 @@ async def test_github_server_mcp_tools_and_mutations() -> None:
         assert issue_res["issue_number"] >= 1001
         assert issue_res["labels"] == ["sev1", "payments"]
 
+        pr_43 = _extract_tool_json(
+            await session.call_tool("get_pr", {"repo": "acme/payments-api", "pr_number": 43})
+        )
         merge_res = _extract_tool_json(
             await session.call_tool(
                 "merge_pr",
                 {
                     "repo": "acme/payments-api",
                     "pr_number": 43,
+                    "head_sha": pr_43["head_sha"],
                     "merge_method": "squash",
                 },
             )

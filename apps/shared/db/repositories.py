@@ -24,6 +24,7 @@ from apps.shared.db.models import (
     AuditChainHead,
     AuditEvent,
     BudgetUsage,
+    DailyBudgetUsage,
     IdempotencyLedger,
     Incident,
     RunbookChunk,
@@ -100,11 +101,10 @@ class IncidentRepo:
         title: str,
         description: str,
         created_by: str,
-        incident_id: str | None = None,
     ) -> Incident:
         now = _utc_now()
         incident = Incident(
-            id=incident_id or _new_id("inc"),
+            id=f"inc_{uuid.uuid4().hex[:24]}",
             tenant_id=tenant_id,
             service=service,
             severity=severity,
@@ -203,11 +203,19 @@ class ApprovalRepo:
         await self.session.flush()
         return approval
 
-    async def get_approval(self, approval_id: str, tenant_id: str) -> Approval | None:
+    async def get_approval(
+        self,
+        approval_id: str,
+        tenant_id: str,
+        *,
+        populate_existing: bool = False,
+    ) -> Approval | None:
         stmt = sa.select(Approval).where(
             Approval.id == approval_id,
             Approval.tenant_id == tenant_id,
         )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -224,6 +232,60 @@ class ApprovalRepo:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
+    async def validate_consumable(
+        self,
+        approval_id: str,
+        tenant_id: str,
+        requested_by: str,
+        tool_name: str,
+        args_hash: str,
+        now: datetime | None = None,
+    ) -> Approval:
+        """Non-mutating pre-flight validation of an approval before budget/idempotency claims."""
+        current = _utc_now(now)
+        existing = await self.get_approval(approval_id, tenant_id, populate_existing=True)
+        if existing is None:
+            raise ApprovalError(
+                ErrorCode.APPROVAL_NOT_FOUND,
+                f"Approval {approval_id} not found",
+                status_code=404,
+            )
+        if existing.status == ApprovalStatus.CONSUMED or existing.consumed_at is not None:
+            raise ApprovalError(
+                ErrorCode.APPROVAL_ALREADY_CONSUMED,
+                f"Approval {approval_id} has already been consumed",
+                status_code=409,
+            )
+        if (
+            existing.requested_by != requested_by
+            or existing.tool_name != tool_name
+            or existing.args_hash != args_hash
+        ):
+            raise ApprovalError(
+                ErrorCode.APPROVAL_TAMPERED,
+                "Approval binding mismatch: actor, tool, or arguments do not match approval",
+                status_code=403,
+            )
+        if existing.expires_at <= current or existing.status == ApprovalStatus.EXPIRED:
+            raise ApprovalError(
+                ErrorCode.APPROVAL_EXPIRED,
+                f"Approval {approval_id} has expired",
+                status_code=409,
+            )
+        if existing.status == ApprovalStatus.REJECTED:
+            raise ApprovalError(
+                ErrorCode.APPROVAL_NOT_APPROVED,
+                f"Approval {approval_id} was rejected",
+                status_code=409,
+            )
+        if existing.status != ApprovalStatus.APPROVED:
+            raise ApprovalError(
+                ErrorCode.APPROVAL_NOT_APPROVED,
+                f"Approval {approval_id} is not approved (status={existing.status})",
+                status_code=409,
+            )
+        return existing
+
     async def approve(
         self,
         approval_id: str,
@@ -233,42 +295,65 @@ class ApprovalRepo:
         now: datetime | None = None,
     ) -> Approval:
         current = _utc_now(now)
-        approval = await self.get_approval(approval_id, tenant_id)
-        if approval is None:
+        values: dict[str, Any] = {
+            "status": ApprovalStatus.APPROVED,
+            "approved_by": approver_sub,
+            "updated_at": current,
+        }
+        if reason is not None:
+            values["reason"] = reason
+        stmt = (
+            sa.update(Approval)
+            .where(
+                Approval.id == approval_id,
+                Approval.tenant_id == tenant_id,
+                Approval.status == ApprovalStatus.PENDING,
+                Approval.expires_at > current,
+                Approval.requested_by != approver_sub,
+            )
+            .values(**values)
+        )
+        result = await self.session.execute(stmt)
+        if isinstance(result, CursorResult) and result.rowcount == 1:
+            refreshed = await self.get_approval(approval_id, tenant_id, populate_existing=True)
+            if refreshed is None:
+                raise ApprovalError(
+                    ErrorCode.APPROVAL_NOT_FOUND,
+                    f"Approval {approval_id} vanished after approve",
+                    status_code=500,
+                )
+            return refreshed
+
+        existing = await self.get_approval(approval_id, tenant_id, populate_existing=True)
+        if existing is None:
             raise ApprovalError(
                 ErrorCode.APPROVAL_NOT_FOUND,
                 f"Approval {approval_id} not found",
                 status_code=404,
             )
-        if approver_sub == approval.requested_by:
+        if approver_sub == existing.requested_by:
             raise ApprovalError(
                 ErrorCode.SELF_APPROVAL_FORBIDDEN,
                 "Requester cannot self-approve their own tool execution request",
                 status_code=403,
             )
-        if approval.expires_at <= current or approval.status == ApprovalStatus.EXPIRED:
-            approval.status = ApprovalStatus.EXPIRED
-            approval.updated_at = current
-            await self.session.flush()
+        if existing.status == ApprovalStatus.CONSUMED:
+            raise ApprovalError(
+                ErrorCode.APPROVAL_ALREADY_CONSUMED,
+                f"Approval {approval_id} has already been consumed",
+                status_code=409,
+            )
+        if existing.expires_at <= current or existing.status == ApprovalStatus.EXPIRED:
             raise ApprovalError(
                 ErrorCode.APPROVAL_EXPIRED,
                 f"Approval {approval_id} has expired",
                 status_code=409,
             )
-        if approval.status != ApprovalStatus.PENDING:
-            raise ApprovalError(
-                ErrorCode.APPROVAL_NOT_APPROVED,
-                f"Approval {approval_id} cannot be approved from status {approval.status}",
-                status_code=409,
-            )
-
-        approval.status = ApprovalStatus.APPROVED
-        approval.approved_by = approver_sub
-        if reason is not None:
-            approval.reason = reason
-        approval.updated_at = current
-        await self.session.flush()
-        return approval
+        raise ApprovalError(
+            ErrorCode.APPROVAL_NOT_APPROVED,
+            f"Approval {approval_id} cannot be approved from status {existing.status}",
+            status_code=409,
+        )
 
     async def reject(
         self,
@@ -279,26 +364,58 @@ class ApprovalRepo:
         now: datetime | None = None,
     ) -> Approval:
         current = _utc_now(now)
-        approval = await self.get_approval(approval_id, tenant_id)
-        if approval is None:
+        values: dict[str, Any] = {
+            "status": ApprovalStatus.REJECTED,
+            "approved_by": approver_sub,
+            "updated_at": current,
+        }
+        if reason is not None:
+            values["reason"] = reason
+        stmt = (
+            sa.update(Approval)
+            .where(
+                Approval.id == approval_id,
+                Approval.tenant_id == tenant_id,
+                Approval.status == ApprovalStatus.PENDING,
+                Approval.expires_at > current,
+            )
+            .values(**values)
+        )
+        result = await self.session.execute(stmt)
+        if isinstance(result, CursorResult) and result.rowcount == 1:
+            refreshed = await self.get_approval(approval_id, tenant_id, populate_existing=True)
+            if refreshed is None:
+                raise ApprovalError(
+                    ErrorCode.APPROVAL_NOT_FOUND,
+                    f"Approval {approval_id} vanished after reject",
+                    status_code=500,
+                )
+            return refreshed
+
+        existing = await self.get_approval(approval_id, tenant_id, populate_existing=True)
+        if existing is None:
             raise ApprovalError(
                 ErrorCode.APPROVAL_NOT_FOUND,
                 f"Approval {approval_id} not found",
                 status_code=404,
             )
-        if approval.status != ApprovalStatus.PENDING:
+        if existing.status == ApprovalStatus.CONSUMED:
             raise ApprovalError(
-                ErrorCode.APPROVAL_NOT_APPROVED,
-                f"Approval {approval_id} cannot be rejected from status {approval.status}",
+                ErrorCode.APPROVAL_ALREADY_CONSUMED,
+                f"Approval {approval_id} has already been consumed",
                 status_code=409,
             )
-        approval.status = ApprovalStatus.REJECTED
-        approval.approved_by = approver_sub
-        if reason is not None:
-            approval.reason = reason
-        approval.updated_at = current
-        await self.session.flush()
-        return approval
+        if existing.expires_at <= current or existing.status == ApprovalStatus.EXPIRED:
+            raise ApprovalError(
+                ErrorCode.APPROVAL_EXPIRED,
+                f"Approval {approval_id} has expired",
+                status_code=409,
+            )
+        raise ApprovalError(
+            ErrorCode.APPROVAL_NOT_APPROVED,
+            f"Approval {approval_id} cannot be rejected from status {existing.status}",
+            status_code=409,
+        )
 
     async def consume_approved_atomic(
         self,
@@ -330,24 +447,16 @@ class ApprovalRepo:
         )
         result = await self.session.execute(stmt)
         if isinstance(result, CursorResult) and result.rowcount == 1:
-            updated = await self.get_approval(approval_id, tenant_id)
-            if updated is None:
+            refreshed = await self.get_approval(approval_id, tenant_id, populate_existing=True)
+            if refreshed is None:
                 raise ApprovalError(
                     ErrorCode.APPROVAL_NOT_FOUND,
                     f"Approval {approval_id} vanished after consume",
                     status_code=500,
                 )
-            self.session.expire(updated)
-            refreshed = await self.get_approval(approval_id, tenant_id)
-            if refreshed is None:
-                raise ApprovalError(
-                    ErrorCode.APPROVAL_NOT_FOUND,
-                    f"Approval {approval_id} vanished after refresh",
-                    status_code=500,
-                )
             return refreshed
 
-        existing = await self.get_approval(approval_id, tenant_id)
+        existing = await self.get_approval(approval_id, tenant_id, populate_existing=True)
         if existing is None:
             raise ApprovalError(
                 ErrorCode.APPROVAL_NOT_FOUND,
@@ -376,6 +485,12 @@ class ApprovalRepo:
                 f"Approval {approval_id} has expired",
                 status_code=409,
             )
+        if existing.status == ApprovalStatus.REJECTED:
+            raise ApprovalError(
+                ErrorCode.APPROVAL_NOT_APPROVED,
+                f"Approval {approval_id} was rejected",
+                status_code=409,
+            )
         raise ApprovalError(
             ErrorCode.APPROVAL_NOT_APPROVED,
             f"Approval {approval_id} is not approved (status={existing.status})",
@@ -384,18 +499,39 @@ class ApprovalRepo:
 
 
 class IdempotencyRepo:
-    """Repository for idempotency claim, replay, and argument-mismatch conflict checks."""
+    """Repository for idempotency claim, replay, unknown reconciliation, and conflict checks."""
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def _get_entry(self, tenant_id: str, idempotency_key: str) -> IdempotencyLedger | None:
+    async def _get_entry(
+        self,
+        tenant_id: str,
+        idempotency_key: str,
+        *,
+        populate_existing: bool = False,
+    ) -> IdempotencyLedger | None:
         stmt = sa.select(IdempotencyLedger).where(
             IdempotencyLedger.tenant_id == tenant_id,
             IdempotencyLedger.idempotency_key == idempotency_key,
         )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
+
+    @staticmethod
+    def _is_conflict(
+        existing: IdempotencyLedger,
+        tool_name: str,
+        args_hash: str,
+        actor_sub: str | None,
+    ) -> bool:
+        if existing.tool_name != tool_name or existing.args_hash != args_hash:
+            return True
+        if existing.actor_sub is not None and actor_sub is not None:
+            return existing.actor_sub != actor_sub
+        return False
 
     async def claim_or_get(
         self,
@@ -406,12 +542,17 @@ class IdempotencyRepo:
         ttl_seconds: int = 86400,
         lease_seconds: int = 60,
         now: datetime | None = None,
-    ) -> tuple[Literal["claimed", "replay", "conflict", "in_progress"], IdempotencyLedger]:
+        actor_sub: str | None = None,
+        dedupe_marker: str | None = None,
+    ) -> tuple[
+        Literal["claimed", "replay", "conflict", "in_progress", "unknown"],
+        IdempotencyLedger,
+    ]:
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
         current = _utc_now(now)
         lease_expires = current + timedelta(seconds=lease_seconds)
-        existing = await self._get_entry(tenant_id, idempotency_key)
+        existing = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
         if existing is not None and existing.expires_at <= current:
             await self.session.delete(existing)
             await self.session.flush()
@@ -422,8 +563,11 @@ class IdempotencyRepo:
                 id=_new_id("idem"),
                 tenant_id=tenant_id,
                 idempotency_key=idempotency_key,
+                actor_sub=actor_sub,
                 tool_name=tool_name,
                 args_hash=args_hash,
+                dedupe_marker=dedupe_marker,
+                reconcile_attempts=0,
                 status="in_progress",
                 response_payload=None,
                 error_payload=None,
@@ -438,48 +582,82 @@ class IdempotencyRepo:
                     await self.session.flush()
                 return "claimed", record
             except IntegrityError:
-                existing = await self._get_entry(tenant_id, idempotency_key)
+                existing = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
                 if existing is None:
                     raise
 
-        if existing.tool_name != tool_name or existing.args_hash != args_hash:
+        if self._is_conflict(existing, tool_name, args_hash, actor_sub):
             return "conflict", existing
         if existing.status == "completed":
             return "replay", existing
+        if existing.status == "unknown":
+            return "unknown", existing
         if existing.status == "in_progress":
             if existing.lease_expires_at is None or existing.lease_expires_at > current:
                 return "in_progress", existing
+            err_payload = {
+                "code": "LEASE_EXPIRED",
+                "message": "Idempotency lease expired; downstream outcome unknown",
+            }
             stmt = (
                 sa.update(IdempotencyLedger)
                 .where(
                     IdempotencyLedger.id == existing.id,
                     IdempotencyLedger.status == "in_progress",
-                    IdempotencyLedger.tool_name == tool_name,
-                    IdempotencyLedger.args_hash == args_hash,
                     IdempotencyLedger.lease_expires_at <= current,
                 )
                 .values(
-                    lease_expires_at=lease_expires,
-                    expires_at=current + timedelta(seconds=ttl_seconds),
+                    status="unknown",
+                    lease_expires_at=None,
+                    error_payload=err_payload,
                     updated_at=current,
                 )
             )
-            result = await self.session.execute(stmt)
-            if isinstance(result, CursorResult) and result.rowcount == 1:
-                self.session.expire(existing)
-                refreshed = await self._get_entry(tenant_id, idempotency_key)
-                if refreshed is not None:
-                    return "claimed", refreshed
-            refetched = await self._get_entry(tenant_id, idempotency_key)
-            return "in_progress", (refetched or existing)
+            await self.session.execute(stmt)
+            self.session.expire(existing)
+            refreshed = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
+            target = refreshed or existing
+            if target.status == "completed":
+                return "replay", target
+            if target.status == "in_progress":
+                return "in_progress", target
+            return "unknown", target
 
-        existing.status = "in_progress"
-        existing.error_payload = None
-        existing.lease_expires_at = lease_expires
-        existing.expires_at = current + timedelta(seconds=ttl_seconds)
-        existing.updated_at = current
-        await self.session.flush()
-        return "claimed", existing
+        # status == "failed" -> atomically reclaim if still failed
+        reclaim_values: dict[str, Any] = {
+            "status": "in_progress",
+            "lease_expires_at": lease_expires,
+            "error_payload": None,
+            "expires_at": current + timedelta(seconds=ttl_seconds),
+            "updated_at": current,
+        }
+        if actor_sub is not None:
+            reclaim_values["actor_sub"] = sa.func.coalesce(IdempotencyLedger.actor_sub, actor_sub)
+        if dedupe_marker is not None:
+            reclaim_values["dedupe_marker"] = sa.func.coalesce(
+                IdempotencyLedger.dedupe_marker, dedupe_marker
+            )
+        reclaim_stmt = (
+            sa.update(IdempotencyLedger)
+            .where(
+                IdempotencyLedger.id == existing.id,
+                IdempotencyLedger.status == "failed",
+                IdempotencyLedger.tool_name == tool_name,
+                IdempotencyLedger.args_hash == args_hash,
+            )
+            .values(**reclaim_values)
+        )
+        reclaim_res = await self.session.execute(reclaim_stmt)
+        self.session.expire(existing)
+        refreshed = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
+        target = refreshed or existing
+        if isinstance(reclaim_res, CursorResult) and reclaim_res.rowcount == 1:
+            return "claimed", target
+        if target.status == "completed":
+            return "replay", target
+        if target.status == "unknown":
+            return "unknown", target
+        return "in_progress", target
 
     async def complete(
         self,
@@ -488,7 +666,7 @@ class IdempotencyRepo:
         response_payload: dict[str, Any],
         now: datetime | None = None,
     ) -> IdempotencyLedger:
-        entry = await self._get_entry(tenant_id, idempotency_key)
+        entry = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
         if entry is None:
             raise GuardrailError(
                 ErrorCode.NOT_FOUND,
@@ -497,6 +675,7 @@ class IdempotencyRepo:
             )
         entry.status = "completed"
         entry.response_payload = response_payload
+        entry.error_payload = None
         entry.lease_expires_at = None
         entry.updated_at = _utc_now(now)
         await self.session.flush()
@@ -509,7 +688,7 @@ class IdempotencyRepo:
         error_payload: dict[str, Any],
         now: datetime | None = None,
     ) -> IdempotencyLedger:
-        entry = await self._get_entry(tenant_id, idempotency_key)
+        entry = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
         if entry is None:
             raise GuardrailError(
                 ErrorCode.NOT_FOUND,
@@ -523,12 +702,173 @@ class IdempotencyRepo:
         await self.session.flush()
         return entry
 
+    async def mark_unknown(
+        self,
+        tenant_id: str,
+        idempotency_key: str,
+        error_payload: dict[str, Any],
+        now: datetime | None = None,
+    ) -> IdempotencyLedger:
+        """Mark an idempotency entry as unknown when downstream outcome cannot be verified."""
+        entry = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
+        if entry is None:
+            raise GuardrailError(
+                ErrorCode.NOT_FOUND,
+                f"Idempotency entry {idempotency_key} not found",
+                status_code=404,
+            )
+        entry.status = "unknown"
+        entry.error_payload = error_payload
+        entry.lease_expires_at = None
+        entry.updated_at = _utc_now(now)
+        await self.session.flush()
+        return entry
+
+    async def mark_expired_lease_unknown(
+        self,
+        tenant_id: str,
+        idempotency_key: str,
+        now: datetime | None = None,
+    ) -> IdempotencyLedger | None:
+        """Atomically transition an expired in_progress lease to unknown."""
+        current = _utc_now(now)
+        stmt = (
+            sa.update(IdempotencyLedger)
+            .where(
+                IdempotencyLedger.tenant_id == tenant_id,
+                IdempotencyLedger.idempotency_key == idempotency_key,
+                IdempotencyLedger.status == "in_progress",
+                IdempotencyLedger.lease_expires_at.is_not(None),
+                IdempotencyLedger.lease_expires_at <= current,
+            )
+            .values(
+                status="unknown",
+                lease_expires_at=None,
+                error_payload={
+                    "code": "LEASE_EXPIRED",
+                    "message": "Idempotency lease expired; downstream outcome unknown",
+                },
+                updated_at=current,
+            )
+        )
+        await self.session.execute(stmt)
+        await self.session.flush()
+        return await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
+
+    async def record_reconcile_attempt(
+        self,
+        tenant_id: str,
+        idempotency_key: str,
+        now: datetime | None = None,
+    ) -> None:
+        """Increment reconcile_attempts counter without resetting grace-period updated_at."""
+        _ = now
+        stmt = (
+            sa.update(IdempotencyLedger)
+            .where(
+                IdempotencyLedger.tenant_id == tenant_id,
+                IdempotencyLedger.idempotency_key == idempotency_key,
+            )
+            .values(
+                reconcile_attempts=IdempotencyLedger.reconcile_attempts + 1,
+                updated_at=IdempotencyLedger.updated_at,
+            )
+        )
+        await self.session.execute(stmt)
+        await self.session.flush()
+
+    async def claim_unknown_retry(
+        self,
+        tenant_id: str,
+        idempotency_key: str,
+        tool_name: str,
+        args_hash: str,
+        lease_seconds: int = 60,
+        now: datetime | None = None,
+        grace_seconds: int = 0,
+        actor_sub: str | None = None,
+        ttl_seconds: int = 86400,
+    ) -> tuple[
+        Literal["claimed", "in_progress", "replay", "conflict", "unknown"],
+        IdempotencyLedger,
+    ]:
+        """Atomically reclaim an unknown idempotency entry after reconciliation and grace wait."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        current = _utc_now(now)
+        existing = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
+        if existing is None:
+            return await self.claim_or_get(
+                tenant_id,
+                idempotency_key,
+                tool_name,
+                args_hash,
+                ttl_seconds=ttl_seconds,
+                lease_seconds=lease_seconds,
+                now=current,
+                actor_sub=actor_sub,
+            )
+        if self._is_conflict(existing, tool_name, args_hash, actor_sub):
+            return "conflict", existing
+        if existing.status == "completed":
+            return "replay", existing
+        if existing.status == "in_progress":
+            return "in_progress", existing
+        if existing.status == "failed":
+            return await self.claim_or_get(
+                tenant_id,
+                idempotency_key,
+                tool_name,
+                args_hash,
+                ttl_seconds=ttl_seconds,
+                lease_seconds=lease_seconds,
+                now=current,
+                actor_sub=actor_sub,
+            )
+
+        cutoff = current - timedelta(seconds=max(0, grace_seconds))
+        if existing.updated_at > cutoff:
+            return "unknown", existing
+
+        lease_expires = current + timedelta(seconds=lease_seconds)
+        values: dict[str, Any] = {
+            "status": "in_progress",
+            "lease_expires_at": lease_expires,
+            "error_payload": None,
+            "updated_at": current,
+        }
+        if actor_sub is not None:
+            values["actor_sub"] = sa.func.coalesce(IdempotencyLedger.actor_sub, actor_sub)
+
+        stmt = (
+            sa.update(IdempotencyLedger)
+            .where(
+                IdempotencyLedger.id == existing.id,
+                IdempotencyLedger.status == "unknown",
+                IdempotencyLedger.tool_name == tool_name,
+                IdempotencyLedger.args_hash == args_hash,
+                IdempotencyLedger.updated_at <= cutoff,
+            )
+            .values(**values)
+        )
+        result = await self.session.execute(stmt)
+        self.session.expire(existing)
+        refreshed = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
+        target = refreshed or existing
+        if isinstance(result, CursorResult) and result.rowcount == 1:
+            return "claimed", target
+        if target.status == "completed":
+            return "replay", target
+        if target.status == "in_progress":
+            return "in_progress", target
+        return "unknown", target
+
     async def reap_stale_in_progress(
         self,
         now: datetime | None = None,
         tenant_id: str | None = None,
     ) -> int:
-        """Mark expired in_progress idempotency leases as failed so callers can recover."""
+        """Mark expired in_progress idempotency leases as unknown pending reconciliation."""
         current = _utc_now(now)
         stmt = (
             sa.update(IdempotencyLedger)
@@ -538,11 +878,11 @@ class IdempotencyRepo:
                 IdempotencyLedger.lease_expires_at <= current,
             )
             .values(
-                status="failed",
+                status="unknown",
                 lease_expires_at=None,
                 error_payload={
                     "code": "LEASE_EXPIRED",
-                    "message": "In-progress idempotency lease expired and was reaped",
+                    "message": "In-progress idempotency lease expired; downstream outcome unknown",
                 },
                 updated_at=current,
             )
@@ -554,6 +894,50 @@ class IdempotencyRepo:
         if isinstance(result, CursorResult) and result.rowcount is not None:
             return int(result.rowcount)
         return 0
+
+
+_AUDIT_COLUMN_LIMITS: dict[str, int] = {
+    "tenant_id": 64,
+    "event_type": 64,
+    "actor_sub": 128,
+    "tool_name": 128,
+    "args_hash": 64,
+    "decision": 32,
+    "policy_rule_id": 128,
+    "correlation_id": 128,
+}
+
+
+def _sanitize_null_bytes(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.replace("\x00", "\ufffd")
+    if isinstance(value, list):
+        return [_sanitize_null_bytes(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            (k.replace("\x00", "\ufffd") if isinstance(k, str) else k): _sanitize_null_bytes(v)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _bound_audit_field(
+    value: str | None,
+    field_name: str,
+    truncated_meta: dict[str, Any],
+) -> str | None:
+    if value is None:
+        return None
+    max_len = _AUDIT_COLUMN_LIMITS[field_name]
+    cleaned = value.replace("\x00", "\ufffd")
+    if len(cleaned) <= max_len:
+        return cleaned
+    digest16 = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+    truncated_meta[field_name] = {
+        "original_len": len(value),
+        "sha256_prefix": digest16,
+    }
+    return f"{cleaned[: max_len - 18]}..{digest16}"
 
 
 def compute_audit_event_hash(
@@ -649,40 +1033,56 @@ class AuditRepo:
         policy_rule_id: str | None = None,
         now: datetime | None = None,
     ) -> AuditEvent:
-        redacted_payload, _summary = redact_value(payload or {})
+        truncated_meta: dict[str, Any] = {}
+        b_tenant_id = _bound_audit_field(tenant_id, "tenant_id", truncated_meta) or ""
+        b_event_type = _bound_audit_field(event_type, "event_type", truncated_meta) or ""
+        b_actor_sub = _bound_audit_field(actor_sub, "actor_sub", truncated_meta) or ""
+        b_correlation_id = (
+            _bound_audit_field(correlation_id, "correlation_id", truncated_meta) or ""
+        )
+        b_tool_name = _bound_audit_field(tool_name, "tool_name", truncated_meta)
+        b_args_hash = _bound_audit_field(args_hash, "args_hash", truncated_meta)
+        b_decision = _bound_audit_field(decision, "decision", truncated_meta)
+        b_policy_rule_id = _bound_audit_field(policy_rule_id, "policy_rule_id", truncated_meta)
+
+        redacted_payload, _summary = redact_value(_sanitize_null_bytes(payload or {}))
         if not isinstance(redacted_payload, dict):
             redacted_payload = {"value": redacted_payload}
+        else:
+            redacted_payload = dict(redacted_payload)
+        if truncated_meta:
+            redacted_payload["_truncated_fields"] = truncated_meta
 
         async def _write_locked() -> AuditEvent:
             current = _utc_now(now)
-            head = await self._acquire_head(tenant_id, current)
+            head = await self._acquire_head(b_tenant_id, current)
             next_seq = head.last_seq + 1
             prev_hash = head.last_hash
             event_hash = compute_audit_event_hash(
                 prev_hash=prev_hash,
                 seq=next_seq,
-                tenant_id=tenant_id,
-                event_type=event_type,
-                actor_sub=actor_sub,
-                tool_name=tool_name,
-                args_hash=args_hash,
-                decision=decision,
-                policy_rule_id=policy_rule_id,
-                correlation_id=correlation_id,
+                tenant_id=b_tenant_id,
+                event_type=b_event_type,
+                actor_sub=b_actor_sub,
+                tool_name=b_tool_name,
+                args_hash=b_args_hash,
+                decision=b_decision,
+                policy_rule_id=b_policy_rule_id,
+                correlation_id=b_correlation_id,
                 payload_redacted=redacted_payload,
                 created_at=current,
             )
             event = AuditEvent(
                 id=_new_id("aud"),
-                tenant_id=tenant_id,
+                tenant_id=b_tenant_id,
                 seq=next_seq,
-                event_type=event_type,
-                actor_sub=actor_sub,
-                tool_name=tool_name,
-                args_hash=args_hash,
-                decision=decision,
-                policy_rule_id=policy_rule_id,
-                correlation_id=correlation_id,
+                event_type=b_event_type,
+                actor_sub=b_actor_sub,
+                tool_name=b_tool_name,
+                args_hash=b_args_hash,
+                decision=b_decision,
+                policy_rule_id=b_policy_rule_id,
+                correlation_id=b_correlation_id,
                 payload_redacted=redacted_payload,
                 prev_hash=prev_hash,
                 event_hash=event_hash,
@@ -698,7 +1098,7 @@ class AuditRepo:
         if self._is_postgres():
             return await _write_locked()
 
-        lock = _get_sqlite_audit_lock(self.session, tenant_id)
+        lock = _get_sqlite_audit_lock(self.session, b_tenant_id)
         async with lock:
             return await _write_locked()
 
@@ -760,10 +1160,14 @@ class AuditRepo:
 
 
 class BudgetRepo:
-    """Repository for per-incident tool call and LLM cost budget enforcement."""
+    """Repository for per-incident, per-agent daily, and per-tenant daily budget enforcement."""
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
+
+    def _is_postgres(self) -> bool:
+        bind = self.session.get_bind()
+        return bind.dialect.name == "postgresql"
 
     async def get_or_create_usage(self, tenant_id: str, incident_id: str) -> BudgetUsage:
         stmt = sa.select(BudgetUsage).where(
@@ -792,6 +1196,248 @@ class BudgetRepo:
         except IntegrityError:
             refetched = (await self.session.execute(stmt)).scalar_one()
             return refetched
+
+    async def get_or_create_daily_usage(
+        self,
+        tenant_id: str,
+        scope_type: Literal["agent", "tenant"],
+        scope_id: str,
+        usage_date: str,
+        now: datetime | None = None,
+    ) -> DailyBudgetUsage:
+        """Fetch or create a UTC-daily budget counter row for an agent or tenant."""
+        current = _utc_now(now)
+        select_stmt = sa.select(DailyBudgetUsage).where(
+            DailyBudgetUsage.tenant_id == tenant_id,
+            DailyBudgetUsage.scope_type == scope_type,
+            DailyBudgetUsage.scope_id == scope_id,
+            DailyBudgetUsage.usage_date == usage_date,
+        )
+        if self._is_postgres():
+            insert_stmt = (
+                postgresql.insert(DailyBudgetUsage)
+                .values(
+                    id=_new_id("dbdg"),
+                    tenant_id=tenant_id,
+                    scope_type=scope_type,
+                    scope_id=scope_id,
+                    usage_date=usage_date,
+                    tool_calls_count=0,
+                    llm_input_tokens=0,
+                    llm_output_tokens=0,
+                    cost_microusd=0,
+                    updated_at=current,
+                )
+                .on_conflict_do_nothing(constraint="uq_daily_budget_scope_date")
+            )
+            await self.session.execute(insert_stmt)
+            return (
+                await self.session.execute(select_stmt.execution_options(populate_existing=True))
+            ).scalar_one()
+
+        existing = (await self.session.execute(select_stmt)).scalar_one_or_none()
+        if existing is not None:
+            return existing
+
+        record = DailyBudgetUsage(
+            id=_new_id("dbdg"),
+            tenant_id=tenant_id,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            usage_date=usage_date,
+            tool_calls_count=0,
+            llm_input_tokens=0,
+            llm_output_tokens=0,
+            cost_microusd=0,
+            updated_at=current,
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(record)
+                await self.session.flush()
+            return record
+        except IntegrityError:
+            return (
+                await self.session.execute(select_stmt.execution_options(populate_existing=True))
+            ).scalar_one()
+
+    async def check_budgets_available(
+        self,
+        *,
+        tenant_id: str,
+        actor_sub: str,
+        incident_id: str | None,
+        max_calls_incident: int,
+        max_cost_incident: int,
+        max_calls_agent_daily: int,
+        max_cost_agent_daily: int,
+        max_calls_tenant_daily: int,
+        max_cost_tenant_daily: int,
+        now: datetime | None = None,
+    ) -> None:
+        """Read-only check verifying tenant daily, agent daily, and incident budgets."""
+        current = _utc_now(now)
+        usage_date = current.strftime("%Y-%m-%d")
+
+        tenant_row = (
+            await self.session.execute(
+                sa.select(DailyBudgetUsage).where(
+                    DailyBudgetUsage.tenant_id == tenant_id,
+                    DailyBudgetUsage.scope_type == "tenant",
+                    DailyBudgetUsage.scope_id == tenant_id,
+                    DailyBudgetUsage.usage_date == usage_date,
+                )
+            )
+        ).scalar_one_or_none()
+        if tenant_row is not None and (
+            tenant_row.tool_calls_count >= max_calls_tenant_daily
+            or tenant_row.cost_microusd >= max_cost_tenant_daily
+        ):
+            raise GuardrailError(
+                ErrorCode.BUDGET_EXCEEDED,
+                (
+                    f"Daily tenant budget exceeded for tenant {tenant_id} ({usage_date}): "
+                    f"max_calls={max_calls_tenant_daily}, max_cost_microusd={max_cost_tenant_daily}"
+                ),
+                status_code=429,
+                details={"scope": "tenant_daily", "usage_date": usage_date},
+            )
+
+        agent_row = (
+            await self.session.execute(
+                sa.select(DailyBudgetUsage).where(
+                    DailyBudgetUsage.tenant_id == tenant_id,
+                    DailyBudgetUsage.scope_type == "agent",
+                    DailyBudgetUsage.scope_id == actor_sub,
+                    DailyBudgetUsage.usage_date == usage_date,
+                )
+            )
+        ).scalar_one_or_none()
+        if agent_row is not None and (
+            agent_row.tool_calls_count >= max_calls_agent_daily
+            or agent_row.cost_microusd >= max_cost_agent_daily
+        ):
+            raise GuardrailError(
+                ErrorCode.BUDGET_EXCEEDED,
+                (
+                    f"Daily agent budget exceeded for agent {actor_sub} ({usage_date}): "
+                    f"max_calls={max_calls_agent_daily}, max_cost_microusd={max_cost_agent_daily}"
+                ),
+                status_code=429,
+                details={"scope": "agent_daily", "usage_date": usage_date},
+            )
+
+        if incident_id is not None:
+            inc_row = (
+                await self.session.execute(
+                    sa.select(BudgetUsage).where(
+                        BudgetUsage.tenant_id == tenant_id,
+                        BudgetUsage.incident_id == incident_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if inc_row is not None and (
+                inc_row.tool_calls_count >= max_calls_incident
+                or inc_row.cost_microusd >= max_cost_incident
+            ):
+                raise GuardrailError(
+                    ErrorCode.BUDGET_EXCEEDED,
+                    (
+                        f"Budget exceeded for incident {incident_id}: "
+                        f"max_tool_calls={max_calls_incident}, "
+                        f"max_cost_microusd={max_cost_incident}"
+                    ),
+                    status_code=429,
+                    details={"scope": "incident", "incident_id": incident_id},
+                )
+
+    async def check_and_increment_budgets(
+        self,
+        *,
+        tenant_id: str,
+        actor_sub: str,
+        incident_id: str | None,
+        max_calls_incident: int,
+        max_cost_incident: int,
+        max_calls_agent_daily: int,
+        max_cost_agent_daily: int,
+        max_calls_tenant_daily: int,
+        max_cost_tenant_daily: int,
+        now: datetime | None = None,
+    ) -> None:
+        """Atomically enforce and increment tenant daily -> agent daily -> incident budgets."""
+        current = _utc_now(now)
+        usage_date = current.strftime("%Y-%m-%d")
+
+        # 1. Tenant daily budget (strict lock order: tenant -> agent -> incident)
+        await self.get_or_create_daily_usage(
+            tenant_id, "tenant", tenant_id, usage_date, now=current
+        )
+        tenant_stmt = (
+            sa.update(DailyBudgetUsage)
+            .where(
+                DailyBudgetUsage.tenant_id == tenant_id,
+                DailyBudgetUsage.scope_type == "tenant",
+                DailyBudgetUsage.scope_id == tenant_id,
+                DailyBudgetUsage.usage_date == usage_date,
+                DailyBudgetUsage.tool_calls_count < max_calls_tenant_daily,
+                DailyBudgetUsage.cost_microusd < max_cost_tenant_daily,
+            )
+            .values(
+                tool_calls_count=DailyBudgetUsage.tool_calls_count + 1,
+                updated_at=current,
+            )
+        )
+        tenant_res = await self.session.execute(tenant_stmt)
+        if not (isinstance(tenant_res, CursorResult) and tenant_res.rowcount == 1):
+            raise GuardrailError(
+                ErrorCode.BUDGET_EXCEEDED,
+                (
+                    f"Daily tenant budget exceeded for tenant {tenant_id} ({usage_date}): "
+                    f"max_calls={max_calls_tenant_daily}, max_cost_microusd={max_cost_tenant_daily}"
+                ),
+                status_code=429,
+                details={"scope": "tenant_daily", "usage_date": usage_date},
+            )
+
+        # 2. Agent daily budget
+        await self.get_or_create_daily_usage(tenant_id, "agent", actor_sub, usage_date, now=current)
+        agent_stmt = (
+            sa.update(DailyBudgetUsage)
+            .where(
+                DailyBudgetUsage.tenant_id == tenant_id,
+                DailyBudgetUsage.scope_type == "agent",
+                DailyBudgetUsage.scope_id == actor_sub,
+                DailyBudgetUsage.usage_date == usage_date,
+                DailyBudgetUsage.tool_calls_count < max_calls_agent_daily,
+                DailyBudgetUsage.cost_microusd < max_cost_agent_daily,
+            )
+            .values(
+                tool_calls_count=DailyBudgetUsage.tool_calls_count + 1,
+                updated_at=current,
+            )
+        )
+        agent_res = await self.session.execute(agent_stmt)
+        if not (isinstance(agent_res, CursorResult) and agent_res.rowcount == 1):
+            raise GuardrailError(
+                ErrorCode.BUDGET_EXCEEDED,
+                (
+                    f"Daily agent budget exceeded for agent {actor_sub} ({usage_date}): "
+                    f"max_calls={max_calls_agent_daily}, max_cost_microusd={max_cost_agent_daily}"
+                ),
+                status_code=429,
+                details={"scope": "agent_daily", "usage_date": usage_date},
+            )
+
+        # 3. Incident budget (when incident_id present)
+        if incident_id is not None:
+            await self.check_and_increment_tool_call(
+                tenant_id=tenant_id,
+                incident_id=incident_id,
+                max_tool_calls=max_calls_incident,
+                max_cost_microusd=max_cost_incident,
+                now=current,
+            )
 
     async def check_and_increment_tool_call(
         self,
@@ -825,15 +1471,15 @@ class BudgetRepo:
                     f"max_tool_calls={max_tool_calls}, max_cost_microusd={max_cost_microusd}"
                 ),
                 status_code=429,
+                details={"scope": "incident", "incident_id": incident_id},
             )
         select_stmt = sa.select(BudgetUsage).where(
             BudgetUsage.tenant_id == tenant_id,
             BudgetUsage.incident_id == incident_id,
         )
-        usage = (await self.session.execute(select_stmt)).scalar_one()
-        self.session.expire(usage)
-        refreshed = (await self.session.execute(select_stmt)).scalar_one()
-        return refreshed
+        return (
+            await self.session.execute(select_stmt.execution_options(populate_existing=True))
+        ).scalar_one()
 
     async def record_llm_usage(
         self,
@@ -881,10 +1527,132 @@ class BudgetRepo:
             BudgetUsage.tenant_id == tenant_id,
             BudgetUsage.incident_id == incident_id,
         )
-        usage = (await self.session.execute(select_stmt)).scalar_one()
-        self.session.expire(usage)
-        refreshed = (await self.session.execute(select_stmt)).scalar_one()
-        return refreshed
+        return (
+            await self.session.execute(select_stmt.execution_options(populate_existing=True))
+        ).scalar_one()
+
+    async def record_llm_usage_with_daily(
+        self,
+        *,
+        tenant_id: str,
+        actor_sub: str,
+        incident_id: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost_microusd: int,
+        max_cost_incident: int | None = None,
+        max_cost_agent_daily: int | None = None,
+        max_cost_tenant_daily: int | None = None,
+        now: datetime | None = None,
+    ) -> tuple[BudgetUsage, DailyBudgetUsage, DailyBudgetUsage]:
+        """Atomically record LLM token/cost usage across tenant daily -> agent daily -> incident."""
+        if input_tokens < 0 or output_tokens < 0 or cost_microusd < 0:
+            raise GuardrailError(
+                ErrorCode.VALIDATION_ERROR,
+                (
+                    "LLM usage metrics (input_tokens, output_tokens, cost_microusd) "
+                    "must be non-negative"
+                ),
+                status_code=400,
+            )
+        current = _utc_now(now)
+        usage_date = current.strftime("%Y-%m-%d")
+
+        # 1. Tenant daily
+        await self.get_or_create_daily_usage(
+            tenant_id, "tenant", tenant_id, usage_date, now=current
+        )
+        tenant_stmt = sa.update(DailyBudgetUsage).where(
+            DailyBudgetUsage.tenant_id == tenant_id,
+            DailyBudgetUsage.scope_type == "tenant",
+            DailyBudgetUsage.scope_id == tenant_id,
+            DailyBudgetUsage.usage_date == usage_date,
+        )
+        if max_cost_tenant_daily is not None:
+            tenant_stmt = tenant_stmt.where(
+                DailyBudgetUsage.cost_microusd + cost_microusd <= max_cost_tenant_daily
+            )
+        tenant_stmt = tenant_stmt.values(
+            llm_input_tokens=DailyBudgetUsage.llm_input_tokens + input_tokens,
+            llm_output_tokens=DailyBudgetUsage.llm_output_tokens + output_tokens,
+            cost_microusd=DailyBudgetUsage.cost_microusd + cost_microusd,
+            updated_at=current,
+        )
+        t_res = await self.session.execute(tenant_stmt)
+        if max_cost_tenant_daily is not None and not (
+            isinstance(t_res, CursorResult) and t_res.rowcount == 1
+        ):
+            raise GuardrailError(
+                ErrorCode.BUDGET_EXCEEDED,
+                f"Daily tenant LLM cost budget exceeded for tenant {tenant_id}",
+                status_code=429,
+                details={"scope": "tenant_daily", "usage_date": usage_date},
+            )
+        tenant_daily = (
+            await self.session.execute(
+                sa.select(DailyBudgetUsage)
+                .where(
+                    DailyBudgetUsage.tenant_id == tenant_id,
+                    DailyBudgetUsage.scope_type == "tenant",
+                    DailyBudgetUsage.scope_id == tenant_id,
+                    DailyBudgetUsage.usage_date == usage_date,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+
+        # 2. Agent daily
+        await self.get_or_create_daily_usage(tenant_id, "agent", actor_sub, usage_date, now=current)
+        agent_stmt = sa.update(DailyBudgetUsage).where(
+            DailyBudgetUsage.tenant_id == tenant_id,
+            DailyBudgetUsage.scope_type == "agent",
+            DailyBudgetUsage.scope_id == actor_sub,
+            DailyBudgetUsage.usage_date == usage_date,
+        )
+        if max_cost_agent_daily is not None:
+            agent_stmt = agent_stmt.where(
+                DailyBudgetUsage.cost_microusd + cost_microusd <= max_cost_agent_daily
+            )
+        agent_stmt = agent_stmt.values(
+            llm_input_tokens=DailyBudgetUsage.llm_input_tokens + input_tokens,
+            llm_output_tokens=DailyBudgetUsage.llm_output_tokens + output_tokens,
+            cost_microusd=DailyBudgetUsage.cost_microusd + cost_microusd,
+            updated_at=current,
+        )
+        a_res = await self.session.execute(agent_stmt)
+        if max_cost_agent_daily is not None and not (
+            isinstance(a_res, CursorResult) and a_res.rowcount == 1
+        ):
+            raise GuardrailError(
+                ErrorCode.BUDGET_EXCEEDED,
+                f"Daily agent LLM cost budget exceeded for agent {actor_sub}",
+                status_code=429,
+                details={"scope": "agent_daily", "usage_date": usage_date},
+            )
+        agent_daily = (
+            await self.session.execute(
+                sa.select(DailyBudgetUsage)
+                .where(
+                    DailyBudgetUsage.tenant_id == tenant_id,
+                    DailyBudgetUsage.scope_type == "agent",
+                    DailyBudgetUsage.scope_id == actor_sub,
+                    DailyBudgetUsage.usage_date == usage_date,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+
+        # 3. Incident
+        incident_usage = await self.record_llm_usage(
+            tenant_id=tenant_id,
+            incident_id=incident_id,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_microusd=cost_microusd,
+            max_cost_microusd=max_cost_incident,
+            now=current,
+        )
+        return incident_usage, agent_daily, tenant_daily
 
 
 class RunbookRepo:

@@ -396,6 +396,7 @@ resource "aws_ecs_task_definition" "gateway" {
       ]
       secrets = [
         { name = "JWT_SECRET", valueFrom = aws_secretsmanager_secret.jwt_secret.arn },
+        { name = "METRICS_AUTH_TOKEN", valueFrom = aws_secretsmanager_secret.metrics_auth_token.arn },
         { name = "DATABASE_URL", valueFrom = aws_secretsmanager_secret.database_url.arn },
         { name = "MCP_LOGS_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.logs_service_token.arn },
         { name = "MCP_GITHUB_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.github_service_token.arn },

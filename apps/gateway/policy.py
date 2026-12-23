@@ -23,15 +23,21 @@ class PolicyDefaults(BaseModel):
     approval_ttl_seconds: int = 900
     idempotency_ttl_seconds: int = 86400
     idempotency_in_progress_lease_seconds: int = 60
+    idempotency_reconcile_grace_seconds: int = 10
     rate_limit_rpm: int = 60
     max_tool_calls_per_incident: int = 20
     max_cost_microusd_per_incident: int = 500000
+    max_daily_tool_calls_per_agent: int = 100
+    max_daily_cost_microusd_per_agent: int = 2_000_000
+    max_daily_tool_calls_per_tenant: int = 500
+    max_daily_cost_microusd_per_tenant: int = 10_000_000
 
 
 class ArgConstraint(BaseModel):
     """Per-argument ABAC constraint supporting both JSON-Schema and policy shorthand keys."""
 
     type: Literal["string", "integer", "number", "boolean", "array", "object"] | None = None
+    required: bool = False
     regex: str | None = Field(
         default=None,
         validation_alias=AliasChoices("regex", "pattern"),
@@ -302,6 +308,8 @@ class PolicyEngine:
     def _check_arg_constraints(rule: PolicyRule, arguments: dict[str, Any]) -> str | None:
         for arg_name, constraint in rule.arg_constraints.items():
             if arg_name not in arguments or arguments[arg_name] is None:
+                if constraint.required:
+                    return f"Missing required argument '{arg_name}'"
                 continue
             failure = constraint.validate_value(arg_name, arguments[arg_name])
             if failure is not None:

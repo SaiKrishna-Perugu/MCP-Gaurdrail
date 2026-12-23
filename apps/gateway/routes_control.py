@@ -1,24 +1,35 @@
 """Control Plane REST API routes for incidents, HITL approvals, audit chain, and metrics."""
 
+import hmac
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Header, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from apps.gateway.auth import JWTAuthenticator, extract_bearer_token
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.policy import PolicyEngine
+from apps.shared.config import validate_metrics_token
 from apps.shared.contracts import (
+    MAX_APPROVAL_ID_LEN,
+    MAX_CORRELATION_ID_LEN,
+    MAX_DESCRIPTION_LEN,
+    MAX_INCIDENT_ID_LEN,
+    MAX_REASON_LEN,
+    MAX_SERVICE_LEN,
+    MAX_TITLE_LEN,
     ApprovalDTO,
+    ApprovalStatus,
     ErrorCode,
     GuardrailError,
     IncidentDTO,
     Principal,
     ToolCallAuditRecord,
+    validate_bounded_identifier,
 )
 from apps.shared.db.models import Approval, AuditEvent, Incident
 from apps.shared.db.repositories import ApprovalRepo, AuditRepo, BudgetRepo, IncidentRepo
@@ -55,17 +66,22 @@ _PRELOADED_STATIC_ASSETS: dict[str, tuple[bytes, str]] = _load_static_assets()
 class CreateIncidentRequest(BaseModel):
     """Request body for creating a tracked incident."""
 
-    service: str
-    severity: str
-    title: str
-    description: str
-    incident_id: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    service: str = Field(
+        min_length=1,
+        max_length=MAX_SERVICE_LEN,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$",
+    )
+    severity: Literal["sev1", "sev2", "sev3", "sev4"]
+    title: str = Field(min_length=1, max_length=MAX_TITLE_LEN)
+    description: str = Field(min_length=1, max_length=MAX_DESCRIPTION_LEN)
 
 
 class ApprovalDecisionRequest(BaseModel):
     """Optional rationale body when approving or rejecting an HITL request."""
 
-    reason: str | None = None
+    reason: str | None = Field(default=None, max_length=MAX_REASON_LEN)
 
 
 class AuditVerifyResponse(BaseModel):
@@ -80,9 +96,9 @@ class AuditVerifyResponse(BaseModel):
 class ReportUsageRequest(BaseModel):
     """Request body for reporting LLM token and cost usage on an incident."""
 
-    prompt_tokens: int = Field(ge=0)
-    completion_tokens: int = Field(ge=0)
-    cost_microusd: int = Field(ge=0)
+    prompt_tokens: int = Field(ge=0, le=100_000_000)
+    completion_tokens: int = Field(ge=0, le=100_000_000)
+    cost_microusd: int = Field(ge=0, le=100_000_000)
 
 
 class BudgetUsageResponse(BaseModel):
@@ -97,6 +113,8 @@ class BudgetUsageResponse(BaseModel):
     max_tool_calls: int
     max_cost_microusd: int
     cost_cap_exceeded: bool
+    daily_agent_cost_cap_exceeded: bool = False
+    daily_tenant_cost_cap_exceeded: bool = False
 
 
 def _to_incident_dto(inc: Incident) -> IncidentDTO:
@@ -160,10 +178,12 @@ def build_control_router(
     authenticator: JWTAuthenticator,
     policy: PolicyEngine,
     metrics: GatewayMetrics,
+    metrics_auth_token: str | None = None,
     utc_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> APIRouter:
     """Build the FastAPI APIRouter for Control Plane, health, and Prometheus metrics."""
     router = APIRouter()
+    validated_metrics_token = validate_metrics_token(metrics_auth_token)
 
     async def _authenticate(authorization: str | None) -> Principal:
         token = extract_bearer_token(authorization)
@@ -178,11 +198,14 @@ def build_control_router(
             )
 
     def _correlation(x_correlation_id: str | None) -> str:
-        return (
-            x_correlation_id.strip()
-            if x_correlation_id and x_correlation_id.strip()
-            else (f"cid_{uuid.uuid4().hex[:16]}")
-        )
+        if x_correlation_id is not None and (
+            any(ord(ch) < 32 or ord(ch) == 127 for ch in x_correlation_id)
+            or x_correlation_id.strip()
+        ):
+            return validate_bounded_identifier(
+                x_correlation_id, MAX_CORRELATION_ID_LEN, "x-correlation-id"
+            )
+        return f"cid_{uuid.uuid4().hex[:16]}"
 
     @router.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -204,7 +227,18 @@ def build_control_router(
         return Response(content=content, media_type=media_type, headers=_UI_SECURITY_HEADERS)
 
     @router.get("/metrics")
-    async def prometheus_metrics() -> Response:
+    async def prometheus_metrics(
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        token = extract_bearer_token(authorization)
+        if validated_metrics_token is not None and hmac.compare_digest(
+            token, validated_metrics_token
+        ):
+            payload, content_type = metrics.render_prometheus()
+            return Response(content=payload, media_type=content_type)
+
+        principal = await authenticator.averify_token(token)
+        _require_permission(principal, "metrics:read")
         payload, content_type = metrics.render_prometheus()
         return Response(content=payload, media_type=content_type)
 
@@ -228,7 +262,6 @@ def build_control_router(
                 title=body.title,
                 description=body.description,
                 created_by=principal.sub,
-                incident_id=body.incident_id,
             )
             await AuditRepo(session).append_event(
                 tenant_id=principal.tenant_id,
@@ -267,13 +300,14 @@ def build_control_router(
     ) -> IncidentDTO:
         principal = await _authenticate(authorization)
         _require_permission(principal, "incidents:read")
+        validated_id = validate_bounded_identifier(incident_id, MAX_INCIDENT_ID_LEN, "incident_id")
         session_factory = request.app.state.session_factory
         async with session_factory() as session:
-            item = await IncidentRepo(session).get(incident_id, principal.tenant_id)
+            item = await IncidentRepo(session).get(validated_id, principal.tenant_id)
             if item is None:
                 raise GuardrailError(
                     ErrorCode.NOT_FOUND,
-                    f"Incident '{incident_id}' not found",
+                    f"Incident '{validated_id}' not found",
                     status_code=404,
                 )
             return _to_incident_dto(item)
@@ -288,30 +322,42 @@ def build_control_router(
     ) -> BudgetUsageResponse:
         principal = await _authenticate(authorization)
         _require_permission(principal, "incidents:report_usage")
+        validated_id = validate_bounded_identifier(incident_id, MAX_INCIDENT_ID_LEN, "incident_id")
         session_factory = request.app.state.session_factory
         cid = _correlation(x_correlation_id)
         now = utc_clock()
 
         async with session_factory() as session:
-            incident = await IncidentRepo(session).get(incident_id, principal.tenant_id)
+            incident = await IncidentRepo(session).get(validated_id, principal.tenant_id)
             if incident is None:
                 raise GuardrailError(
                     ErrorCode.NOT_FOUND,
-                    f"Incident '{incident_id}' not found",
+                    f"Incident '{validated_id}' not found",
                     status_code=404,
                 )
-            usage = await BudgetRepo(session).record_llm_usage(
+            usage, agent_daily, tenant_daily = await BudgetRepo(
+                session
+            ).record_llm_usage_with_daily(
                 tenant_id=principal.tenant_id,
-                incident_id=incident_id,
+                actor_sub=principal.sub,
+                incident_id=validated_id,
                 input_tokens=body.prompt_tokens,
                 output_tokens=body.completion_tokens,
                 cost_microusd=body.cost_microusd,
-                max_cost_microusd=None,
                 now=now,
             )
             max_tool_calls = policy.defaults.max_tool_calls_per_incident
             max_cost_microusd = policy.defaults.max_cost_microusd_per_incident
-            cost_cap_exceeded = usage.cost_microusd >= max_cost_microusd
+            incident_cap_exceeded = usage.cost_microusd >= max_cost_microusd
+            daily_agent_cap_exceeded = (
+                agent_daily.cost_microusd >= policy.defaults.max_daily_cost_microusd_per_agent
+            )
+            daily_tenant_cap_exceeded = (
+                tenant_daily.cost_microusd >= policy.defaults.max_daily_cost_microusd_per_tenant
+            )
+            cost_cap_exceeded = (
+                incident_cap_exceeded or daily_agent_cap_exceeded or daily_tenant_cap_exceeded
+            )
             if cost_cap_exceeded:
                 await AuditRepo(session).append_event(
                     tenant_id=principal.tenant_id,
@@ -320,9 +366,11 @@ def build_control_router(
                     correlation_id=cid,
                     decision="budget_exceeded",
                     payload={
-                        "incident_id": incident_id,
+                        "incident_id": validated_id,
                         "cost_microusd": usage.cost_microusd,
                         "max_cost_microusd": max_cost_microusd,
+                        "daily_agent_cost_microusd": agent_daily.cost_microusd,
+                        "daily_tenant_cost_microusd": tenant_daily.cost_microusd,
                         "llm_input_tokens": usage.llm_input_tokens,
                         "llm_output_tokens": usage.llm_output_tokens,
                     },
@@ -330,7 +378,7 @@ def build_control_router(
                 )
             await session.commit()
             return BudgetUsageResponse(
-                incident_id=incident_id,
+                incident_id=validated_id,
                 tenant_id=principal.tenant_id,
                 tool_calls_count=usage.tool_calls_count,
                 llm_input_tokens=usage.llm_input_tokens,
@@ -339,21 +387,24 @@ def build_control_router(
                 max_tool_calls=max_tool_calls,
                 max_cost_microusd=max_cost_microusd,
                 cost_cap_exceeded=cost_cap_exceeded,
+                daily_agent_cost_cap_exceeded=daily_agent_cap_exceeded,
+                daily_tenant_cost_cap_exceeded=daily_tenant_cap_exceeded,
             )
 
     @router.get("/v1/approvals", response_model=list[ApprovalDTO])
     async def list_approvals(
         request: Request,
-        status: str | None = Query(default=None),
+        status: Annotated[ApprovalStatus | None, Query()] = None,
         limit: int = Query(default=50, ge=1, le=200),
         authorization: str | None = Header(default=None),
     ) -> list[ApprovalDTO]:
         principal = await _authenticate(authorization)
         _require_permission(principal, "approvals:read")
         session_factory = request.app.state.session_factory
+        status_str = status.value if status is not None else None
         async with session_factory() as session:
             items = await ApprovalRepo(session).list_approvals(
-                principal.tenant_id, status=status, limit=limit
+                principal.tenant_id, status=status_str, limit=limit
             )
             return [_to_approval_dto(item) for item in items]
 
@@ -365,13 +416,14 @@ def build_control_router(
     ) -> ApprovalDTO:
         principal = await _authenticate(authorization)
         _require_permission(principal, "approvals:read")
+        validated_id = validate_bounded_identifier(approval_id, MAX_APPROVAL_ID_LEN, "approval_id")
         session_factory = request.app.state.session_factory
         async with session_factory() as session:
-            item = await ApprovalRepo(session).get_approval(approval_id, principal.tenant_id)
+            item = await ApprovalRepo(session).get_approval(validated_id, principal.tenant_id)
             if item is None:
                 raise GuardrailError(
                     ErrorCode.APPROVAL_NOT_FOUND,
-                    f"Approval '{approval_id}' not found",
+                    f"Approval '{validated_id}' not found",
                     status_code=404,
                 )
             return _to_approval_dto(item)
@@ -391,6 +443,7 @@ def build_control_router(
                 "Caller lacks control-plane permission 'approvals:approve'",
                 status_code=403,
             )
+        validated_id = validate_bounded_identifier(approval_id, MAX_APPROVAL_ID_LEN, "approval_id")
         session_factory = request.app.state.session_factory
         cid = _correlation(x_correlation_id)
         reason = body.reason if body is not None else None
@@ -398,7 +451,7 @@ def build_control_router(
 
         async with session_factory() as session:
             approval = await ApprovalRepo(session).approve(
-                approval_id=approval_id,
+                approval_id=validated_id,
                 tenant_id=principal.tenant_id,
                 approver_sub=principal.sub,
                 reason=reason,
@@ -437,6 +490,7 @@ def build_control_router(
                 "Caller lacks control-plane permission 'approvals:reject'",
                 status_code=403,
             )
+        validated_id = validate_bounded_identifier(approval_id, MAX_APPROVAL_ID_LEN, "approval_id")
         session_factory = request.app.state.session_factory
         cid = _correlation(x_correlation_id)
         reason = body.reason if body is not None else None
@@ -444,7 +498,7 @@ def build_control_router(
 
         async with session_factory() as session:
             approval = await ApprovalRepo(session).reject(
-                approval_id=approval_id,
+                approval_id=validated_id,
                 tenant_id=principal.tenant_id,
                 approver_sub=principal.sub,
                 reason=reason,
