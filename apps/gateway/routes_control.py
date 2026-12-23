@@ -1144,6 +1144,7 @@ def build_control_router(
                             orig=Exception("duplicate"),
                         )
             except IntegrityError:
+                await session.rollback()
                 if dedupe_key is not None:
                     existing_job = await job_repo.get_by_dedupe_key(principal.tenant_id, dedupe_key)
                     if existing_job is not None:
@@ -1151,7 +1152,6 @@ def build_control_router(
                             existing_job.incident_id, principal.tenant_id
                         )
                         if existing_inc is not None:
-                            await session.rollback()
                             response.status_code = 200
                             return AlertIntakeResponse(
                                 incident=_to_incident_dto(existing_inc),
