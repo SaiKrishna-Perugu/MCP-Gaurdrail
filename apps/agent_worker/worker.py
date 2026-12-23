@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -14,7 +15,11 @@ from langgraph.types import Command
 
 from apps.agent_worker.auth import AgentTokenProvider
 from apps.agent_worker.checkpointer import open_checkpointer
-from apps.agent_worker.graph import build_triage_graph
+from apps.agent_worker.graph import (
+    DEFAULT_OUTCOME_RETRY_DELAYS,
+    WriteOutcomeUnknownError,
+    build_triage_graph,
+)
 from apps.agent_worker.llm_adapter import (
     ResilientLLMRouter,
     build_llm_router_from_settings,
@@ -109,6 +114,9 @@ class TriageAgentWorker:
         mcp_client: McpToolClient,
         llm_router: ResilientLLMRouter,
         checkpointer: BaseCheckpointSaver[Any] | None = None,
+        *,
+        outcome_retry_delays: Sequence[float] = DEFAULT_OUTCOME_RETRY_DELAYS,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._mcp_client = mcp_client
         self._llm_router = llm_router
@@ -119,6 +127,39 @@ class TriageAgentWorker:
             mcp_client=mcp_client,
             llm_router=llm_router,
             checkpointer=self.checkpointer,
+            outcome_retry_delays=outcome_retry_delays,
+            sleep=sleep,
+        )
+
+    async def _run(self, graph_input: Any, thread_id: str) -> TriageRunResult:
+        """Drive the graph to its next pause or end and normalize the persisted state."""
+        config: Any = {"configurable": {"thread_id": thread_id}}
+        unknown_outcome: str | None = None
+        raw_output: dict[str, Any] = {}
+        try:
+            # Persist each step before the next one starts, so that a crash during a write
+            # always leaves its idempotency key in the checkpoint.
+            raw_output = cast(
+                dict[str, Any],
+                await self.graph.ainvoke(graph_input, config=config, durability="sync"),
+            )
+        except WriteOutcomeUnknownError as exc:
+            unknown_outcome = str(exc)
+        result = await self._current_result(thread_id, raw_output)
+        if unknown_outcome is not None:
+            return result.model_copy(update={"status": "failed", "error_message": unknown_outcome})
+        return result
+
+    async def _current_result(
+        self, thread_id: str, raw_output: dict[str, Any] | None = None
+    ) -> TriageRunResult:
+        config: Any = {"configurable": {"thread_id": thread_id}}
+        snapshot = await self.graph.aget_state(config)
+        return _extract_run_result(
+            thread_id=thread_id,
+            raw_output=raw_output or {},
+            snapshot_values=dict(snapshot.values or {}),
+            next_nodes=tuple(snapshot.next),
         )
 
     async def start_triage(
@@ -126,10 +167,24 @@ class TriageAgentWorker:
         triage_input: TriageInput,
         thread_id: str | None = None,
     ) -> TriageRunResult:
-        """Start a new checkpointed incident triage run."""
+        """Start a checkpointed triage run, or continue the thread's unfinished one.
+
+        A retried job reuses its thread_id. Continuing from the checkpoint keeps completed
+        writes in the history and in-flight writes on their original idempotency key.
+        """
         resolved_thread_id = (
             thread_id or f"triage-{triage_input.incident_id}-{uuid.uuid4().hex[:8]}"
         )
+        snapshot = await self.graph.aget_state(
+            cast(Any, {"configurable": {"thread_id": resolved_thread_id}})
+        )
+        if snapshot.next:
+            return await self._run(None, resolved_thread_id)
+        if snapshot.values and snapshot.values.get("final_status") == "failed":
+            return await self._run(
+                {"final_status": "", "error_message": None, "report": None}, resolved_thread_id
+            )
+
         initial_state: TriageState = {
             "incident_id": triage_input.incident_id,
             "tenant_id": triage_input.tenant_id,
@@ -149,15 +204,7 @@ class TriageAgentWorker:
             "total_cost_microusd": 0,
             "max_cost_microusd": triage_input.max_cost_microusd,
         }
-        config: Any = {"configurable": {"thread_id": resolved_thread_id}}
-        raw_output = cast(dict[str, Any], await self.graph.ainvoke(initial_state, config=config))
-        snapshot = await self.graph.aget_state(config)
-        return _extract_run_result(
-            thread_id=resolved_thread_id,
-            raw_output=raw_output,
-            snapshot_values=dict(snapshot.values or {}),
-            next_nodes=tuple(snapshot.next),
-        )
+        return await self._run(initial_state, resolved_thread_id)
 
     async def resume_hitl(
         self,
@@ -171,22 +218,26 @@ class TriageAgentWorker:
         snapshot = await self.graph.aget_state(config)
         if not snapshot.values and not snapshot.next:
             raise ValueError(f"No persisted checkpoint found for thread_id={thread_id!r}")
+        if "await_hitl" not in snapshot.next:
+            # A retried resume: the decision was already applied. Continue or report the run.
+            if snapshot.next:
+                return await self._run(None, thread_id)
+            if snapshot.values.get("final_status") == "failed":
+                return await self._run(
+                    {"final_status": "", "error_message": None, "report": None}, thread_id
+                )
+            return await self._current_result(thread_id)
+        pending_approval = snapshot.values.get("pending_approval") or {}
+        pending_id = pending_approval.get("approval_id")
+        if approval_id and pending_id and approval_id != pending_id:
+            # The thread has moved on to a later approval; never apply this decision to it.
+            return await self._current_result(thread_id)
         resume_payload: dict[str, Any] = {
             "decision": decision,
             "approval_id": approval_id,
             "reason": reason,
         }
-        raw_output = cast(
-            dict[str, Any],
-            await self.graph.ainvoke(Command(resume=resume_payload), config=config),
-        )
-        snapshot = await self.graph.aget_state(config)
-        return _extract_run_result(
-            thread_id=thread_id,
-            raw_output=raw_output,
-            snapshot_values=dict(snapshot.values or {}),
-            next_nodes=tuple(snapshot.next),
-        )
+        return await self._run(Command(resume=resume_payload), thread_id)
 
 
 def _validate_cli_args(args: argparse.Namespace, settings: GatewaySettings) -> None:

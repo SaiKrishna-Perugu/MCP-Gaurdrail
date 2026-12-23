@@ -24,6 +24,7 @@ logger = get_logger(__name__)
 _VALID_MERGE_METHODS = frozenset({"merge", "squash", "rebase"})
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_DIFF_HEAD_MAX_ATTEMPTS = 3
 
 
 def _deterministic_head_sha(repo: str, pr_number: int) -> str:
@@ -1041,23 +1042,38 @@ class LiveGitHubBackend:
     async def get_pr_diff(self, repo: str, pr_number: int) -> dict[str, Any]:
         repo_path = validate_repo(repo)
         pr_num = validate_pr_number(pr_number)
-        raw_bytes, truncated = await self._request_bytes(
-            "GET",
-            f"/repos/{repo_path}/pulls/{pr_num}",
-            "get_pr_diff",
-            accept="application/vnd.github.v3.diff",
-            max_bytes=self._max_diff_bytes,
-            truncate=True,
-        )
-        diff_text = raw_bytes.decode("utf-8", errors="replace")
+
+        async def _head_sha() -> str | None:
+            try:
+                raw_sha = (await self.get_pr(repo, pr_num)).get("head_sha")
+            except (RuntimeError, ValueError):
+                return None
+            return raw_sha if isinstance(raw_sha, str) and raw_sha else None
+
+        # head_sha authorizes a later merge, so report it only when it was the PR head both
+        # before and after the diff was read. A push in between would otherwise pair the
+        # reviewed diff with an unreviewed commit.
         head_sha: str | None = None
-        try:
-            pr_meta = await self.get_pr(repo, pr_num)
-            raw_sha = pr_meta.get("head_sha")
-            if isinstance(raw_sha, str) and raw_sha:
-                head_sha = raw_sha
-        except (RuntimeError, ValueError):
-            head_sha = None
+        sha_before = await _head_sha()
+        for _attempt in range(_DIFF_HEAD_MAX_ATTEMPTS):
+            raw_bytes, truncated = await self._request_bytes(
+                "GET",
+                f"/repos/{repo_path}/pulls/{pr_num}",
+                "get_pr_diff",
+                accept="application/vnd.github.v3.diff",
+                max_bytes=self._max_diff_bytes,
+                truncate=True,
+            )
+            if sha_before is None:
+                break
+            sha_after = await _head_sha()
+            if sha_after == sha_before:
+                head_sha = sha_after
+                break
+            sha_before = sha_after
+        if head_sha is None:
+            logger.warning("github_pr_diff_head_unverified", repo=repo, pr_number=pr_num)
+        diff_text = raw_bytes.decode("utf-8", errors="replace")
         return {
             "repo": repo,
             "pr_number": pr_num,
