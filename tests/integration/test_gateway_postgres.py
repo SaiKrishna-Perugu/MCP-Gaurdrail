@@ -592,15 +592,16 @@ async def test_pg_alembic_schema_constraints_triggers_and_downgrade() -> None:
                 now=now,
             )
             await session.commit()
+            ev_id = ev.id
 
             with pytest.raises(DBAPIError, match="append-only"):
                 await session.execute(
-                    sa.update(AuditEvent).where(AuditEvent.id == ev.id).values(decision="tampered")
+                    sa.update(AuditEvent).where(AuditEvent.id == ev_id).values(decision="tampered")
                 )
             await session.rollback()
 
             with pytest.raises(DBAPIError, match="append-only"):
-                await session.execute(sa.delete(AuditEvent).where(AuditEvent.id == ev.id))
+                await session.execute(sa.delete(AuditEvent).where(AuditEvent.id == ev_id))
             await session.rollback()
 
         # Verify Alembic downgrade 0002_idempotency_lease -> upgrade head
@@ -806,11 +807,16 @@ async def test_pg_varchar_limits_null_bytes_audit_chain_and_metrics_cardinality(
         admin_tok = env.mint_jwt(role="admin", sub="admin-pg-card")
         oversized_sub_tok = env.mint_jwt(role="viewer", sub="s" * 135)
         made_up_tool = "attacker__" + ("x" * 155)
+        short_made_up_tool = "attacker__nonexistent_tool"
 
         async with env.open_mcp(viewer_tok) as session:
             bad_call = await session.call_tool(made_up_tool, {})
             assert bad_call.isError
-            assert _parse_tool_result(bad_call)["code"] == ErrorCode.POLICY_DENIED.value
+            assert _parse_tool_result(bad_call)["code"] == ErrorCode.VALIDATION_ERROR.value
+
+            denied_call = await session.call_tool(short_made_up_tool, {})
+            assert denied_call.isError
+            assert _parse_tool_result(denied_call)["code"] == ErrorCode.POLICY_DENIED.value
 
         async with env.http_client() as client:
             # Oversized X-Incident-ID (>128 chars) -> 400
@@ -874,6 +880,7 @@ async def test_pg_varchar_limits_null_bytes_audit_chain_and_metrics_cardinality(
             )
             assert metrics_resp.status_code == 200
             assert made_up_tool not in metrics_resp.text
+            assert short_made_up_tool not in metrics_resp.text
             assert 'tool_name="unknown"' in metrics_resp.text
             assert "tenant_id=" not in metrics_resp.text
 

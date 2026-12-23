@@ -652,9 +652,6 @@ def create_mcp_server(
                                 )
 
                             # rec_status == "not_found" -> enforce grace period before retry
-                            await idem_repo.record_reconcile_attempt(
-                                principal.tenant_id, idempotency_key, now=now
-                            )
                             grace_delta = timedelta(
                                 seconds=max(0, policy.defaults.idempotency_reconcile_grace_seconds)
                             )
@@ -677,6 +674,9 @@ def create_mcp_server(
                                         "reason": "Awaiting reconciliation grace period",
                                     },
                                     now=now,
+                                )
+                                await idem_repo.record_reconcile_attempt(
+                                    principal.tenant_id, idempotency_key, now=now
                                 )
                                 await session.commit()
                                 return _error_result(

@@ -217,7 +217,13 @@ async def _create_incident(
     service: str = "payments-api",
     title: str = "Security test incident",
 ) -> str:
-    claims = jwt.decode(token, options={"verify_signature": False})
+    claims = jwt.decode(
+        token,
+        TEST_JWT_SECRET,
+        algorithms=["HS256"],
+        issuer="mcp-guardrail",
+        audience="mcp-guardrail-gateway",
+    )
     tenant_id = str(claims.get("tenant_id") or "default")
     intake_tok = gateway_env.mint_jwt(role="intake", sub="intake-sec", tenant_id=tenant_id)
     async with gateway_env.http_client() as client:

@@ -659,13 +659,14 @@ class IdempotencyRepo:
             return "unknown", target
         return "in_progress", target
 
-    async def complete(
+    async def _update_entry(
         self,
         tenant_id: str,
         idempotency_key: str,
-        response_payload: dict[str, Any],
-        now: datetime | None = None,
+        now: datetime | None,
+        **values: Any,
     ) -> IdempotencyLedger:
+        current = _utc_now(now)
         entry = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
         if entry is None:
             raise GuardrailError(
@@ -673,13 +674,35 @@ class IdempotencyRepo:
                 f"Idempotency entry {idempotency_key} not found",
                 status_code=404,
             )
-        entry.status = "completed"
-        entry.response_payload = response_payload
-        entry.error_payload = None
-        entry.lease_expires_at = None
-        entry.updated_at = _utc_now(now)
+        # Explicit Core UPDATE prevents SQLAlchemy's onupdate=utc_now from firing
+        # when caller-supplied `now` equals the previous `updated_at` timestamp.
+        stmt = (
+            sa.update(IdempotencyLedger)
+            .where(IdempotencyLedger.id == entry.id)
+            .values(**values, updated_at=current)
+        )
+        await self.session.execute(stmt)
         await self.session.flush()
-        return entry
+        self.session.expire(entry)
+        refreshed = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
+        return refreshed or entry
+
+    async def complete(
+        self,
+        tenant_id: str,
+        idempotency_key: str,
+        response_payload: dict[str, Any],
+        now: datetime | None = None,
+    ) -> IdempotencyLedger:
+        return await self._update_entry(
+            tenant_id,
+            idempotency_key,
+            now,
+            status="completed",
+            response_payload=response_payload,
+            error_payload=None,
+            lease_expires_at=None,
+        )
 
     async def fail(
         self,
@@ -688,19 +711,14 @@ class IdempotencyRepo:
         error_payload: dict[str, Any],
         now: datetime | None = None,
     ) -> IdempotencyLedger:
-        entry = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
-        if entry is None:
-            raise GuardrailError(
-                ErrorCode.NOT_FOUND,
-                f"Idempotency entry {idempotency_key} not found",
-                status_code=404,
-            )
-        entry.status = "failed"
-        entry.error_payload = error_payload
-        entry.lease_expires_at = None
-        entry.updated_at = _utc_now(now)
-        await self.session.flush()
-        return entry
+        return await self._update_entry(
+            tenant_id,
+            idempotency_key,
+            now,
+            status="failed",
+            error_payload=error_payload,
+            lease_expires_at=None,
+        )
 
     async def mark_unknown(
         self,
@@ -710,19 +728,14 @@ class IdempotencyRepo:
         now: datetime | None = None,
     ) -> IdempotencyLedger:
         """Mark an idempotency entry as unknown when downstream outcome cannot be verified."""
-        entry = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
-        if entry is None:
-            raise GuardrailError(
-                ErrorCode.NOT_FOUND,
-                f"Idempotency entry {idempotency_key} not found",
-                status_code=404,
-            )
-        entry.status = "unknown"
-        entry.error_payload = error_payload
-        entry.lease_expires_at = None
-        entry.updated_at = _utc_now(now)
-        await self.session.flush()
-        return entry
+        return await self._update_entry(
+            tenant_id,
+            idempotency_key,
+            now,
+            status="unknown",
+            error_payload=error_payload,
+            lease_expires_at=None,
+        )
 
     async def mark_expired_lease_unknown(
         self,
@@ -835,6 +848,7 @@ class IdempotencyRepo:
             "status": "in_progress",
             "lease_expires_at": lease_expires,
             "error_payload": None,
+            "reconcile_attempts": IdempotencyLedger.reconcile_attempts + 1,
             "updated_at": current,
         }
         if actor_sub is not None:
