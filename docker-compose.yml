@@ -22,8 +22,13 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-mcp_guardrail}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}
       POSTGRES_DB: ${POSTGRES_DB:-mcp_guardrail}
+      MCP_MIGRATE_PASSWORD: ${MCP_MIGRATE_PASSWORD:-local-dev-migrate-password-change-me}
+      MCP_GATEWAY_PASSWORD: ${MCP_GATEWAY_PASSWORD:-local-dev-gateway-password-change-me}
+      MCP_RUNBOOKS_PASSWORD: ${MCP_RUNBOOKS_PASSWORD:-local-dev-runbooks-password-change-me}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-roles.sh:/docker-entrypoint-initdb.d/10-init-roles.sh:ro
+      - ./infra/postgres/init-roles.sql:/opt/mcp-guardrail/init-roles.sql:ro
     healthcheck:
       test:
         [
@@ -45,8 +50,13 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mcp_guardrail}:${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
-    command: ["alembic", "upgrade", "head"]
+      MIGRATE_DATABASE_URL: postgresql+asyncpg://${MCP_MIGRATE_USER:-mcp_migrate}:${MCP_MIGRATE_PASSWORD:-local-dev-migrate-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
+    command:
+      [
+        "sh",
+        "-c",
+        "alembic upgrade head && python -m apps.shared.db.roles --apply",
+      ]
     restart: "no"
 
   redis:
@@ -169,7 +179,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       MCP_SERVER_HOST: "0.0.0.0"
       PORT: "8003"
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mcp_guardrail}:${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
+      RUNBOOKS_DATABASE_URL: postgresql+asyncpg://${MCP_RUNBOOKS_USER:-mcp_runbooks}:${MCP_RUNBOOKS_PASSWORD:-local-dev-runbooks-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
       MCP_RUNBOOKS_SERVICE_TOKEN: ${MCP_RUNBOOKS_SERVICE_TOKEN:-${RUNBOOKS_SERVICE_TOKEN:-local-dev-runbooks-service-token-change-me}}
     command:
       [
@@ -223,7 +233,14 @@ services:
       POLICY_PATH: ${POLICY_PATH:-policies/rbac.yaml}
       POLICY_ALLOWED_REPOS: ${POLICY_ALLOWED_REPOS:-}
       POLICY_READ_ONLY_MODE: ${POLICY_READ_ONLY_MODE:-false}
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mcp_guardrail}:${POSTGRES_PASSWORD:-local-dev-postgres-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
+      DATABASE_URL: postgresql+asyncpg://${MCP_GATEWAY_USER:-mcp_gateway}:${MCP_GATEWAY_PASSWORD:-local-dev-gateway-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}
+      AUDIT_ANCHOR_BACKEND: ${AUDIT_ANCHOR_BACKEND:-none}
+      AUDIT_ANCHOR_LOCAL_DIR: ${AUDIT_ANCHOR_LOCAL_DIR:-}
+      AUDIT_ANCHOR_BUCKET: ${AUDIT_ANCHOR_BUCKET:-}
+      AUDIT_ANCHOR_PREFIX: ${AUDIT_ANCHOR_PREFIX:-audit-anchors}
+      AUDIT_ANCHOR_REGION: ${AUDIT_ANCHOR_REGION:-us-east-1}
+      AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-365}
+      AUDIT_PRUNE_ENABLED: ${AUDIT_PRUNE_ENABLED:-false}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to a random >=32-char string}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       JWT_ISSUER: ${JWT_ISSUER:-mcp-guardrail}

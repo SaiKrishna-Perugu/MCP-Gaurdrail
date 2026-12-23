@@ -158,7 +158,13 @@ def create_app(
 
     owned_engine: AsyncEngine | None = None
     if session_factory is None:
-        db_url = database_url or os.getenv("DATABASE_URL") or settings.DATABASE_URL
+        db_url = (
+            database_url or os.getenv("RUNBOOKS_DATABASE_URL") or settings.RUNBOOKS_DATABASE_URL
+        )
+        if not db_url:
+            if settings.ENVIRONMENT.strip().lower() == "production":
+                raise ValueError("RUNBOOKS_DATABASE_URL must be configured in production")
+            db_url = os.getenv("DATABASE_URL") or settings.DATABASE_URL
         owned_engine = create_async_db_engine(db_url)
         active_session_factory = create_session_factory(owned_engine)
     else:

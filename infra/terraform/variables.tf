@@ -336,3 +336,20 @@ variable "max_token_ttl_seconds" {
   type        = number
   default     = 3600
 }
+
+variable "audit_retention_days" {
+  description = "WORM retention period in days for audit chain-hash anchors (S3 Object Lock COMPLIANCE)."
+  type        = number
+  default     = 365
+
+  validation {
+    condition     = var.audit_retention_days >= 1 && var.audit_retention_days <= 3650
+    error_message = "audit_retention_days must be between 1 and 3650."
+  }
+}
+
+variable "enable_audit_worm_bucket" {
+  description = "Provision S3 Object Lock COMPLIANCE bucket for WORM audit chain-hash anchoring."
+  type        = bool
+  default     = true
+}

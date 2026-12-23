@@ -68,6 +68,16 @@ resource "aws_iam_role_policy_attachment" "runbooks_server_exec_base" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
+resource "aws_iam_role" "migrate_execution" {
+  name               = "${local.name_prefix}-migrate-exec-role"
+  assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "migrate_exec_base" {
+  role       = aws_iam_role.migrate_execution.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
 # ---- Least-Privilege Per-Service Task Roles ----
 
 resource "aws_iam_role" "gateway_task" {
@@ -92,6 +102,11 @@ resource "aws_iam_role" "github_server_task" {
 
 resource "aws_iam_role" "runbooks_server_task" {
   name               = "${local.name_prefix}-runbooks-server-task-role"
+  assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
+}
+
+resource "aws_iam_role" "migrate_task" {
+  name               = "${local.name_prefix}-migrate-task-role"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }
 
@@ -274,7 +289,7 @@ data "aws_iam_policy_document" "runbooks_server_secrets" {
     ]
     resources = [
       aws_secretsmanager_secret.runbooks_service_token.arn,
-      aws_secretsmanager_secret.database_url.arn,
+      aws_secretsmanager_secret.runbooks_database_url.arn,
     ]
   }
   statement {
@@ -300,4 +315,40 @@ resource "aws_iam_role_policy_attachment" "runbooks_server_exec_secrets" {
 resource "aws_iam_role_policy_attachment" "runbooks_server_task_secrets" {
   role       = aws_iam_role.runbooks_server_task.name
   policy_arn = aws_iam_policy.runbooks_server_secrets.arn
+}
+
+data "aws_iam_policy_document" "migrate_secrets" {
+  statement {
+    effect = "Allow"
+    actions = [
+      "secretsmanager:GetSecretValue",
+      "secretsmanager:DescribeSecret",
+    ]
+    resources = [
+      aws_secretsmanager_secret.migrate_database_url.arn,
+    ]
+  }
+  statement {
+    effect = "Allow"
+    actions = [
+      "kms:Decrypt",
+      "kms:DescribeKey",
+    ]
+    resources = [aws_kms_key.data.arn]
+  }
+}
+
+resource "aws_iam_policy" "migrate_secrets" {
+  name   = "${local.name_prefix}-migrate-secrets"
+  policy = data.aws_iam_policy_document.migrate_secrets.json
+}
+
+resource "aws_iam_role_policy_attachment" "migrate_exec_secrets" {
+  role       = aws_iam_role.migrate_execution.name
+  policy_arn = aws_iam_policy.migrate_secrets.arn
+}
+
+resource "aws_iam_role_policy_attachment" "migrate_task_secrets" {
+  role       = aws_iam_role.migrate_task.name
+  policy_arn = aws_iam_policy.migrate_secrets.arn
 }

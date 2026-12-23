@@ -60,7 +60,21 @@ resource "aws_secretsmanager_secret" "db_password" {
 
 resource "aws_secretsmanager_secret" "database_url" {
   name                    = "${local.name_prefix}/database-url"
-  description             = "Async SQLAlchemy DATABASE_URL (postgresql+asyncpg://...) for gateway, migrate, and runbooks"
+  description             = "Async SQLAlchemy DATABASE_URL (postgresql+asyncpg://...) for gateway ONLY (mcp_gateway role)"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "migrate_database_url" {
+  name                    = "${local.name_prefix}/migrate-database-url"
+  description             = "Async SQLAlchemy MIGRATE_DATABASE_URL (postgresql+asyncpg://...) for migrate task ONLY (mcp_migrate role)"
+  kms_key_id              = aws_kms_key.data.arn
+  recovery_window_in_days = 7
+}
+
+resource "aws_secretsmanager_secret" "runbooks_database_url" {
+  name                    = "${local.name_prefix}/runbooks-database-url"
+  description             = "Async SQLAlchemy RUNBOOKS_DATABASE_URL (postgresql+asyncpg://...) for runbooks-server ONLY (mcp_runbooks role)"
   kms_key_id              = aws_kms_key.data.arn
   recovery_window_in_days = 7
 }

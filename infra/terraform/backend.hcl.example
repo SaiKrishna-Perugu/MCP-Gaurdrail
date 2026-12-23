@@ -1,0 +1,7 @@
+# Remote S3 state backend configuration (copy to backend.hcl — never commit real bucket names)
+# Usage: terraform init -backend-config=backend.hcl
+bucket       = "REPLACE-ME-mcp-guardrail-tfstate"
+key          = "prod/terraform.tfstate"
+region       = "us-east-1"
+encrypt      = true
+use_lockfile = true # Native S3 state locking (Terraform >= 1.10; use dynamodb_table on 1.9.x)

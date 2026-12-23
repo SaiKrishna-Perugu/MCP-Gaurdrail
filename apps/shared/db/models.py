@@ -152,6 +152,38 @@ class AuditEvent(Base):
     )
 
 
+class AuditAnchor(Base):
+    """External WORM-anchored audit chain checkpoint for tamper-safe retention."""
+
+    __tablename__ = "audit_anchors"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "tenant_id",
+            "last_seq",
+            name="uq_audit_anchors_tenant_last_seq",
+        ),
+        sa.CheckConstraint("first_seq >= 1", name="ck_audit_anchors_first_seq"),
+        sa.CheckConstraint("last_seq >= first_seq", name="ck_audit_anchors_last_seq"),
+        sa.CheckConstraint(
+            "sink_backend IN ('local_worm', 'gcs_worm', 's3_worm')",
+            name="ck_audit_anchors_sink_backend",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    first_seq: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    last_seq: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    head_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    previous_anchor_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    anchor_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False, unique=True)
+    sink_backend: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    anchor_uri: Mapped[str] = mapped_column(sa.String(512), nullable=False)
+    anchored_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, nullable=False, default=utc_now, index=True
+    )
+
+
 class RunbookChunk(Base):
     """Indexed runbook knowledge chunk with vector embedding and full-text column."""
 

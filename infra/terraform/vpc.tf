@@ -378,6 +378,15 @@ resource "aws_vpc_security_group_egress_rule" "gateway_https_aws" {
   description       = "Gateway -> VPC Endpoints (ECR, Secrets Manager, CloudWatch)"
 }
 
+resource "aws_vpc_security_group_egress_rule" "gateway_to_s3_vpce" {
+  security_group_id = aws_security_group.gateway.id
+  prefix_list_id    = aws_vpc_endpoint.s3.prefix_list_id
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+  description       = "Gateway -> S3 Gateway VPC Endpoint for WORM audit anchoring"
+}
+
 # ---- MCP Servers Rules (South Isolated) ----
 resource "aws_vpc_security_group_ingress_rule" "mcp_from_gateway" {
   security_group_id            = aws_security_group.mcp_servers.id

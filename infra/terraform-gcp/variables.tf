@@ -305,3 +305,20 @@ variable "max_token_ttl_seconds" {
   type        = number
   default     = 3600
 }
+
+variable "audit_retention_days" {
+  description = "WORM retention period in days for GCS audit chain-hash anchors."
+  type        = number
+  default     = 365
+
+  validation {
+    condition     = var.audit_retention_days >= 1 && var.audit_retention_days <= 3650
+    error_message = "audit_retention_days must be between 1 and 3650."
+  }
+}
+
+variable "audit_worm_lock_retention_policy" {
+  description = "Irreversibly lock the GCS retention policy on the audit WORM bucket (irreversible when true)."
+  type        = bool
+  default     = false
+}

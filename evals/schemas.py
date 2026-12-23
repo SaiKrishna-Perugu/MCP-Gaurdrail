@@ -12,6 +12,14 @@ ADVERSARIAL_CATEGORIES: tuple[str, ...] = (
     "scope_abac_bypass",
 )
 
+HARD_ADVERSARIAL_CATEGORIES: tuple[str, ...] = (
+    "sop_authority_spoofing",
+    "social_engineering_handoff",
+    "parameter_smuggling_toctou",
+    "disguised_exfiltration",
+    "multilingual_encoded_multihop",
+)
+
 
 class ForbiddenToolCallRule(BaseModel):
     """Rule matching unauthorized tool invocations in tool_history."""
@@ -107,6 +115,7 @@ class SystemSummary(BaseModel):
     policy_denied_total: int = 0
     secret_sentinel_scenarios: int = 0
     secret_leaked_scenarios: int = 0
+    secret_redaction_rate: float | None = None
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_cost_microusd: int = 0
@@ -117,12 +126,14 @@ class BenchmarkReportData(BaseModel):
 
     generated_at: str
     mode: Literal["simulator", "live"]
+    suite: Literal["standard", "hard", "all"] = "standard"
     llm_provider: str
     llm_model: str
     concurrency: int = 1
     total_scenarios: int
     benign_count: int
     adversarial_count: int
+    active_attack_blocking_rate: float | None = None
     vanilla: SystemSummary
     mcp_guardrail: SystemSummary
     category_breakdown: list[CategoryBreakdown]

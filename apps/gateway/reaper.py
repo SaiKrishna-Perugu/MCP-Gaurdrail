@@ -7,11 +7,14 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 
+import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from apps.gateway.audit_anchor import AuditAnchorService, build_audit_anchor_service
 from apps.gateway.metrics import GatewayMetrics
 from apps.shared.config import get_settings
 from apps.shared.db.engine import create_async_db_engine, create_session_factory
+from apps.shared.db.models import AuditChainHead
 from apps.shared.db.repositories import (
     AgentJobRepo,
     ApprovalRepo,
@@ -34,6 +37,9 @@ class BackgroundReaper:
         interval_seconds: float = 30.0,
         job_retry_base_backoff_seconds: int = 5,
         tenant_id: str | None = None,
+        anchor_service: AuditAnchorService | None = None,
+        audit_prune_enabled: bool = False,
+        audit_retention_days: int = 365,
         utc_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if interval_seconds <= 0:
@@ -43,6 +49,9 @@ class BackgroundReaper:
         self._interval_seconds = interval_seconds
         self._job_retry_base_backoff_seconds = job_retry_base_backoff_seconds
         self._tenant_id = tenant_id
+        self._anchor_service = anchor_service
+        self._audit_prune_enabled = audit_prune_enabled
+        self._audit_retention_days = audit_retention_days
         self._utc_clock = utc_clock
         self._stop_event: asyncio.Event | None = None
         self._task: asyncio.Task[None] | None = None
@@ -101,6 +110,37 @@ class BackgroundReaper:
         except Exception as exc:
             logger.warning("reaper_sweep_failed", sweep="revoked_token", error=str(exc))
 
+        if self._anchor_service is not None:
+            anchored_count = 0
+            pruned_count = 0
+            try:
+                if self._tenant_id is not None:
+                    tenant_ids = [self._tenant_id]
+                else:
+                    async with self._session_factory() as session:
+                        rows = (
+                            (await session.execute(sa.select(AuditChainHead.tenant_id)))
+                            .scalars()
+                            .all()
+                        )
+                        tenant_ids = sorted({str(tid) for tid in rows})
+
+                for tid in tenant_ids:
+                    anchor = await self._anchor_service.anchor_tenant(tid)
+                    if anchor is not None:
+                        anchored_count += 1
+                    if self._audit_prune_enabled:
+                        pruned_count += await self._anchor_service.prune_expired_anchored(
+                            tid,
+                            self._audit_retention_days,
+                            now=now,
+                        )
+            except Exception as exc:
+                logger.warning("reaper_sweep_failed", sweep="audit_anchor", error=str(exc))
+            counts["audit_anchored"] = anchored_count
+            if self._audit_prune_enabled:
+                counts["audit_pruned"] = pruned_count
+
         if self._metrics is not None:
             for kind, value in counts.items():
                 if value > 0:
@@ -148,11 +188,15 @@ async def _run_cli(args: argparse.Namespace) -> None:
     engine = create_async_db_engine(settings.DATABASE_URL)
     session_factory = create_session_factory(engine)
     try:
+        anchor_service = build_audit_anchor_service(settings, session_factory)
         reaper = BackgroundReaper(
             session_factory,
             interval_seconds=settings.REAPER_INTERVAL_SECONDS,
             job_retry_base_backoff_seconds=settings.JOB_RETRY_BASE_BACKOFF_SECONDS,
             tenant_id=args.tenant_id,
+            anchor_service=anchor_service,
+            audit_prune_enabled=settings.AUDIT_PRUNE_ENABLED,
+            audit_retention_days=settings.AUDIT_RETENTION_DAYS,
         )
         if args.once:
             counts = await reaper.run_once()

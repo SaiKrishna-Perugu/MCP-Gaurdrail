@@ -1,0 +1,4 @@
+# Remote GCS state backend configuration (copy to backend.hcl — never commit real bucket names)
+# Usage: terraform init -backend-config=backend.hcl
+bucket = "REPLACE-ME-mcp-guardrail-tfstate"
+prefix = "mcp-guardrail/prod"

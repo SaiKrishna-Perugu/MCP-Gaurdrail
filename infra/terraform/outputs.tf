@@ -28,6 +28,11 @@ output "checkpoint_rds_endpoint" {
   value       = aws_db_instance.checkpoint_postgres.endpoint
 }
 
+output "audit_worm_bucket_name" {
+  description = "S3 Object Lock COMPLIANCE bucket name for WORM audit chain-hash anchoring."
+  value       = var.enable_audit_worm_bucket ? aws_s3_bucket.audit_worm[0].bucket : null
+}
+
 output "secret_arns" {
   description = "Secrets Manager ARNs to populate out-of-band after provisioning."
   value = {
@@ -38,6 +43,8 @@ output "secret_arns" {
     metrics_auth_token      = aws_secretsmanager_secret.metrics_auth_token.arn
     db_password             = aws_secretsmanager_secret.db_password.arn
     database_url            = aws_secretsmanager_secret.database_url.arn
+    migrate_database_url    = aws_secretsmanager_secret.migrate_database_url.arn
+    runbooks_database_url   = aws_secretsmanager_secret.runbooks_database_url.arn
     checkpoint_database_url = aws_secretsmanager_secret.checkpoint_database_url.arn
     logs_service_token      = aws_secretsmanager_secret.logs_service_token.arn
     github_service_token    = aws_secretsmanager_secret.github_service_token.arn

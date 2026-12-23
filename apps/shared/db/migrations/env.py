@@ -22,8 +22,10 @@ target_metadata = Base.metadata
 def get_database_url() -> str:
     """Resolve database URL from GatewaySettings or Alembic config."""
     settings = get_settings()
-    if settings.DATABASE_URL:
-        return settings.DATABASE_URL
+    if settings.MIGRATE_DATABASE_URL and settings.MIGRATE_DATABASE_URL.strip():
+        return settings.MIGRATE_DATABASE_URL.strip()
+    if settings.DATABASE_URL and settings.DATABASE_URL.strip():
+        return settings.DATABASE_URL.strip()
     return config.get_main_option("sqlalchemy.url") or "sqlite+aiosqlite:///./mcp_guardrail.db"
 
 

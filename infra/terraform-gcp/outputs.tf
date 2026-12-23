@@ -41,6 +41,11 @@ output "south_service_urls" {
   }
 }
 
+output "audit_worm_bucket_name" {
+  description = "GCS WORM retention bucket name for audit chain-hash anchoring."
+  value       = google_storage_bucket.audit_worm.name
+}
+
 output "secret_ids" {
   description = "Secret Manager secret IDs to populate out-of-band via scripts/gcp_bootstrap_secrets.py."
   value = {
@@ -51,7 +56,9 @@ output "secret_ids" {
     logs_service_token      = google_secret_manager_secret.logs_service_token.secret_id
     github_service_token    = google_secret_manager_secret.github_service_token.secret_id
     runbooks_service_token  = google_secret_manager_secret.runbooks_service_token.secret_id
+    migrate_database_url    = google_secret_manager_secret.migrate_database_url.secret_id
     gateway_database_url    = google_secret_manager_secret.gateway_database_url.secret_id
+    runbooks_database_url   = google_secret_manager_secret.runbooks_database_url.secret_id
     checkpoint_database_url = google_secret_manager_secret.checkpoint_database_url.secret_id
     anthropic_api_key       = google_secret_manager_secret.anthropic_api_key.secret_id
     gemini_api_key          = google_secret_manager_secret.gemini_api_key.secret_id

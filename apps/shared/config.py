@@ -96,6 +96,16 @@ class GatewaySettings(BaseSettings):
     OTEL_EXPORTER_OTLP_ENDPOINT: str | None = None
 
     DATABASE_URL: str = "sqlite+aiosqlite:///./mcp_guardrail.db"
+    MIGRATE_DATABASE_URL: str | None = None
+    RUNBOOKS_DATABASE_URL: str | None = None
+
+    AUDIT_ANCHOR_BACKEND: Literal["none", "local_worm", "gcs_worm", "s3_worm"] = "none"
+    AUDIT_ANCHOR_LOCAL_DIR: str | None = None
+    AUDIT_ANCHOR_BUCKET: str | None = None
+    AUDIT_ANCHOR_PREFIX: str = "audit-anchors"
+    AUDIT_ANCHOR_REGION: str = "us-east-1"
+    AUDIT_RETENTION_DAYS: int = Field(default=365, ge=1, le=3650)
+    AUDIT_PRUNE_ENABLED: bool = False
 
     JWT_SECRET: str | None = None
     JWT_PUBLIC_KEY: str | None = None

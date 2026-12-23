@@ -8,6 +8,8 @@ from scripts.gcp_bootstrap_secrets import (
     bootstrap_secrets,
     build_checkpoint_database_url,
     build_gateway_database_url,
+    build_migrate_database_url,
+    build_runbooks_database_url,
     build_sql_hardening_statements,
     generate_secret_payloads,
     main,
@@ -15,9 +17,19 @@ from scripts.gcp_bootstrap_secrets import (
 
 
 def test_database_url_builders_enforce_distinct_ssl_query_params() -> None:
+    mig_url = build_migrate_database_url(
+        user="mcp_migrate",
+        password="secret-pw-0",
+        host="10.41.0.3",
+    )
     gw_url = build_gateway_database_url(
         user="mcp_gateway",
         password="secret-pw-1",
+        host="10.41.0.3",
+    )
+    rb_url = build_runbooks_database_url(
+        user="mcp_runbooks",
+        password="secret-pw-3",
         host="10.41.0.3",
     )
     cp_url = build_checkpoint_database_url(
@@ -26,11 +38,17 @@ def test_database_url_builders_enforce_distinct_ssl_query_params() -> None:
         host="10.41.0.4",
     )
 
-    gw_parsed = urlsplit(gw_url)
-    assert gw_parsed.scheme == "postgresql+asyncpg"
-    assert gw_parsed.hostname == "10.41.0.3"
-    assert gw_parsed.path == "/mcp_guardrail"
-    assert parse_qs(gw_parsed.query) == {"ssl": ["require"]}
+    for label, url, expected_user in (
+        ("migrate", mig_url, "mcp_migrate"),
+        ("gateway", gw_url, "mcp_gateway"),
+        ("runbooks", rb_url, "mcp_runbooks"),
+    ):
+        parsed = urlsplit(url)
+        assert parsed.scheme == "postgresql+asyncpg", label
+        assert parsed.username == expected_user, label
+        assert parsed.hostname == "10.41.0.3", label
+        assert parsed.path == "/mcp_guardrail", label
+        assert parse_qs(parsed.query) == {"ssl": ["require"]}, label
 
     cp_parsed = urlsplit(cp_url)
     assert cp_parsed.scheme == "postgresql"
@@ -55,7 +73,9 @@ def test_generate_secret_payloads_creates_client_credentials_and_csprng_tokens()
         "mcp-guardrail-prod-logs-service-token",
         "mcp-guardrail-prod-github-service-token",
         "mcp-guardrail-prod-runbooks-service-token",
+        "mcp-guardrail-prod-migrate-database-url",
         "mcp-guardrail-prod-gateway-database-url",
+        "mcp-guardrail-prod-runbooks-database-url",
         "mcp-guardrail-prod-checkpoint-database-url",
     }
     assert set(payloads.keys()) == expected_keys
@@ -64,7 +84,9 @@ def test_generate_secret_payloads_creates_client_credentials_and_csprng_tokens()
     assert len(payloads["mcp-guardrail-prod-agent-client-secret"]) >= 32
     assert all("eyJ" not in val for val in payloads.values())
 
+    assert "?ssl=require" in payloads["mcp-guardrail-prod-migrate-database-url"]
     assert "?ssl=require" in payloads["mcp-guardrail-prod-gateway-database-url"]
+    assert "?ssl=require" in payloads["mcp-guardrail-prod-runbooks-database-url"]
     assert "?sslmode=require" in payloads["mcp-guardrail-prod-checkpoint-database-url"]
 
 
@@ -85,8 +107,10 @@ def test_bootstrap_secrets_dry_run_emits_no_secret_values(
 
     captured = capsys.readouterr()
     assert pushed == []
-    assert len(updated) == 9
+    assert len(updated) == 11
     assert "mcp-guardrail-prod-jwt-secret" in captured.out
+    assert "mcp-guardrail-prod-migrate-database-url" in captured.out
+    assert "mcp-guardrail-prod-runbooks-database-url" in captured.out
     assert "mcp-guardrail-prod-agent-client-id" in captured.out
     assert "mcp-guardrail-prod-agent-client-secret" in captured.out
     assert "postgresql+asyncpg://" not in captured.out
@@ -115,7 +139,7 @@ def test_bootstrap_secrets_skip_existing_and_push_only_missing(
     captured = capsys.readouterr()
     assert "mcp-guardrail-prod-jwt-secret" not in pushed
     assert "mcp-guardrail-prod-jwt-secret" not in updated
-    assert len(pushed) == 8
+    assert len(pushed) == 10
     assert "[skip]" in captured.out
     assert "postgresql+asyncpg://" not in captured.out
     assert "eyJ" not in captured.out
@@ -128,4 +152,11 @@ def test_emit_sql_hardening_cli(capsys: pytest.CaptureFixture[str]) -> None:
     expected = build_sql_hardening_statements()
     assert "REVOKE ALL ON DATABASE mcp_guardrail FROM PUBLIC, mcp_checkpoint;" in out
     assert "GRANT ALL PRIVILEGES ON DATABASE mcp_checkpoint TO mcp_checkpoint;" in out
+    assert "REVOKE ALL ON SCHEMA public FROM PUBLIC;" in out
+    assert "REVOKE CREATE ON SCHEMA public FROM PUBLIC;" in out
+    assert "mcp_migrate" in out
+    assert "mcp_gateway" in out
+    assert "mcp_runbooks" in out
+    assert "audit_events" in out
+    assert "audit_anchors" in out
     assert expected.strip() == out.strip()

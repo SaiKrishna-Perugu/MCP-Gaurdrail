@@ -45,6 +45,7 @@ from apps.agent_worker import (
 from apps.agent_worker.checkpointer import open_checkpointer
 from apps.agent_worker.state import TriageInput
 from apps.gateway.app import create_gateway_app
+from apps.gateway.audit_anchor import AuditAnchorService, LocalWormFileAnchorSink
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.policy import PolicyConfig, PolicyEngine
 from apps.gateway.reaper import BackgroundReaper
@@ -81,6 +82,7 @@ from apps.shared.db.repositories import (
     RunbookRepo,
     TokenRevocationRepo,
 )
+from apps.shared.db.roles import apply_post_migration_grants
 from scripts.dr_drill import export_backup, restore_backup, verify_all_audit_chains
 from tests.conftest import (
     TEST_GITHUB_TOKEN,
@@ -128,6 +130,7 @@ async def _run_alembic(db_url: str, action: Literal["upgrade", "downgrade"], rev
     cfg.set_main_option("script_location", str(_MIGRATIONS_DIR))
     cfg.set_main_option("sqlalchemy.url", db_url)
     prev_db_url = os.environ.get("DATABASE_URL")
+    prev_migrate_url = os.environ.pop("MIGRATE_DATABASE_URL", None)
     os.environ["DATABASE_URL"] = db_url
     get_settings.cache_clear()
     try:
@@ -140,6 +143,8 @@ async def _run_alembic(db_url: str, action: Literal["upgrade", "downgrade"], rev
             os.environ.pop("DATABASE_URL", None)
         else:
             os.environ["DATABASE_URL"] = prev_db_url
+        if prev_migrate_url is not None:
+            os.environ["MIGRATE_DATABASE_URL"] = prev_migrate_url
         get_settings.cache_clear()
 
 
@@ -2685,3 +2690,326 @@ async def test_pg_dr_drill_export_restore_and_rollback(tmp_path: Path) -> None:
                     "tenant-dr": {"ok": True, "count": 3, "error": None},
                 },
             }
+
+
+# ---------------------------------------------------------------------------
+# 15. Least-Privilege PostgreSQL 16 Role Enforcement
+# ---------------------------------------------------------------------------
+
+
+def _assert_pg_insufficient_privilege(exc: DBAPIError) -> None:
+    orig = getattr(exc, "orig", exc)
+    sqlstate = getattr(orig, "sqlstate", None)
+    assert sqlstate == "42501" or "InsufficientPrivilege" in type(orig).__name__, (
+        f"Expected PostgreSQL InsufficientPrivilegeError (42501), got {type(orig).__name__}: {orig}"
+    )
+
+
+async def test_pg_least_privilege_db_roles_enforced() -> None:
+    async with isolated_postgres_db() as pg_db:
+        suffix = uuid.uuid4().hex[:8]
+        mig_role = f"mcp_mig_{suffix}"
+        gw_role = f"mcp_gw_{suffix}"
+        rb_role = f"mcp_rb_{suffix}"
+        cp_role = f"mcp_cp_{suffix}"
+        role_password = f"PgRoleTest_{uuid.uuid4().hex}_1!"
+
+        base_url = make_url(pg_db.url)
+        mig_url = base_url.set(username=mig_role, password=role_password).render_as_string(
+            hide_password=False
+        )
+        gw_url = base_url.set(username=gw_role, password=role_password).render_as_string(
+            hide_password=False
+        )
+        rb_url = base_url.set(username=rb_role, password=role_password).render_as_string(
+            hide_password=False
+        )
+        cp_url = base_url.set(username=cp_role, password=role_password).render_as_string(
+            hide_password=False
+        )
+
+        try:
+            async with pg_db.engine.begin() as conn:
+                for role in (mig_role, gw_role, rb_role, cp_role):
+                    create_role_sql = (
+                        psycopg_sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}")
+                        .format(psycopg_sql.Identifier(role), psycopg_sql.Literal(role_password))
+                        .as_string(None)
+                    )
+                    await conn.exec_driver_sql(create_role_sql)
+
+            await apply_post_migration_grants(
+                pg_db.url,
+                migrate_role=mig_role,
+                gateway_role=gw_role,
+                runbooks_role=rb_role,
+                database_name=pg_db.db_name,
+                checkpoint_role=cp_role,
+                transfer_ownership=True,
+            )
+
+            # 1. mcp_runbooks: SELECT/INSERT/UPDATE on runbook_chunks ONLY; zero access elsewhere
+            rb_engine = create_async_db_engine(rb_url)
+            try:
+                rb_sf = create_session_factory(rb_engine)
+                async with rb_sf() as s:
+                    await RunbookRepo(s).upsert_chunks(
+                        "t-roles",
+                        [
+                            {
+                                "doc_id": "rb-role-1",
+                                "chunk_index": 0,
+                                "service": "payments-api",
+                                "title": "Role Test",
+                                "content": "Runbook content",
+                            }
+                        ],
+                    )
+                    await s.commit()
+
+                async with rb_sf() as s:
+                    with pytest.raises(DBAPIError) as exc_del_rb:
+                        await s.execute(sa.text("DELETE FROM runbook_chunks"))
+                    _assert_pg_insufficient_privilege(exc_del_rb.value)
+                    await s.rollback()
+
+                    for forbidden_sql in (
+                        "SELECT count(*) FROM incidents",
+                        "SELECT count(*) FROM approvals",
+                        "SELECT count(*) FROM audit_events",
+                        "SELECT count(*) FROM audit_anchors",
+                        "SELECT count(*) FROM revoked_tokens",
+                        "SELECT count(*) FROM alembic_version",
+                        "CREATE TABLE rogue_rb_table (id int)",
+                    ):
+                        with pytest.raises(DBAPIError) as exc_rb:
+                            await s.execute(sa.text(forbidden_sql))
+                        _assert_pg_insufficient_privilege(exc_rb.value)
+                        await s.rollback()
+            finally:
+                await rb_engine.dispose()
+
+            # 2. mcp_gateway: RW operational tables, INSERT+SELECT on audit_*, SELECT runbook_chunks
+            gw_engine = create_async_db_engine(gw_url)
+            try:
+                gw_sf = create_session_factory(gw_engine)
+                async with gw_sf() as s:
+                    inc = await IncidentRepo(s).create(
+                        "t-roles", "payments-api", "sev2", "GW Role Test", "Desc", "intake"
+                    )
+                    await AuditRepo(s).append_event(
+                        tenant_id="t-roles",
+                        event_type="incident_created",
+                        actor_sub="intake",
+                        correlation_id="cid-roles-1",
+                        decision="allowed",
+                        payload={"incident_id": inc.id},
+                    )
+                    rb_count = await s.scalar(sa.text("SELECT count(*) FROM runbook_chunks"))
+                    assert rb_count == 1
+                    await s.commit()
+
+                async with gw_sf() as s:
+                    for forbidden_gw_sql in (
+                        "UPDATE audit_events SET decision = 'tampered'",
+                        "DELETE FROM audit_events",
+                        "DELETE FROM audit_anchors",
+                        "UPDATE audit_anchors SET head_hash = 'tampered'",
+                        "DELETE FROM runbook_chunks",
+                        "UPDATE runbook_chunks SET title = 'tampered'",
+                        "SELECT count(*) FROM alembic_version",
+                        "CREATE TABLE rogue_gw_table (id int)",
+                    ):
+                        with pytest.raises(DBAPIError) as exc_gw:
+                            await s.execute(sa.text(forbidden_gw_sql))
+                        _assert_pg_insufficient_privilege(exc_gw.value)
+                        await s.rollback()
+            finally:
+                await gw_engine.dispose()
+
+            # 3. mcp_migrate: owns tables & schema DDL, can run DDL + read alembic_version
+            mig_engine = create_async_db_engine(mig_url)
+            try:
+                async with mig_engine.begin() as conn:
+                    ver = await conn.scalar(sa.text("SELECT version_num FROM alembic_version"))
+                    assert ver == "0005_audit_anchors_and_retention"
+                    await conn.execute(sa.text("CREATE TABLE mig_ddl_probe (id int)"))
+                    await conn.execute(sa.text("DROP TABLE mig_ddl_probe"))
+            finally:
+                await mig_engine.dispose()
+
+            # 4. mcp_checkpoint: cannot connect to mcp_guardrail isolated database
+            cp_engine = create_async_db_engine(cp_url)
+            try:
+                with pytest.raises(DBAPIError) as exc_cp:
+                    async with cp_engine.connect() as conn:
+                        await conn.execute(sa.text("SELECT 1"))
+                _assert_pg_insufficient_privilege(exc_cp.value)
+            finally:
+                await cp_engine.dispose()
+        finally:
+            async with pg_db.engine.begin() as cleanup_conn:
+                for role in (mig_role, gw_role, rb_role, cp_role):
+                    reassign_sql = (
+                        psycopg_sql.SQL("REASSIGN OWNED BY {} TO CURRENT_USER")
+                        .format(psycopg_sql.Identifier(role))
+                        .as_string(None)
+                    )
+                    drop_owned_sql = (
+                        psycopg_sql.SQL("DROP OWNED BY {}")
+                        .format(psycopg_sql.Identifier(role))
+                        .as_string(None)
+                    )
+                    drop_role_sql = (
+                        psycopg_sql.SQL("DROP ROLE IF EXISTS {}")
+                        .format(psycopg_sql.Identifier(role))
+                        .as_string(None)
+                    )
+                    await cleanup_conn.exec_driver_sql(reassign_sql)
+                    await cleanup_conn.exec_driver_sql(drop_owned_sql)
+                    await cleanup_conn.exec_driver_sql(drop_role_sql)
+
+
+# ---------------------------------------------------------------------------
+# 16. Migration 0005 Round-Trip, WORM Anchoring, & Tamper-Safe Retention Prune
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_worm_audit_anchor_and_retention_prune(tmp_path: Path) -> None:
+    async with isolated_postgres_db() as pg_db:
+        # 1. Verify 0005 downgrade -> upgrade round-trip
+        await pg_db.engine.dispose()
+        await _run_alembic(pg_db.url, "downgrade", "0004_product_features")
+
+        check_engine = create_async_db_engine(pg_db.url)
+        try:
+            async with check_engine.connect() as conn:
+                assert (
+                    await conn.scalar(sa.text("SELECT to_regclass('public.audit_anchors')")) is None
+                )
+        finally:
+            await check_engine.dispose()
+
+        await _run_alembic(pg_db.url, "upgrade", "head")
+
+        engine = create_async_db_engine(pg_db.url)
+        sf = create_session_factory(engine)
+        try:
+            async with engine.connect() as conn:
+                assert (
+                    await conn.scalar(sa.text("SELECT to_regclass('public.audit_anchors')"))
+                    == "audit_anchors"
+                )
+
+            now = datetime(2026, 12, 23, 18, 0, 0, tzinfo=UTC)
+            old_ts = now - timedelta(days=400)
+
+            # Seed 2 old events (seq 1..2)
+            async with sf() as s:
+                repo = AuditRepo(s)
+                for idx in range(2):
+                    await repo.append_event(
+                        tenant_id="t-worm",
+                        event_type="tool_call",
+                        actor_sub="agent-worm",
+                        correlation_id=f"cid-worm-old-{idx}",
+                        decision="allowed",
+                        payload={"idx": idx},
+                        now=old_ts + timedelta(seconds=idx),
+                    )
+                await s.commit()
+
+            # Anchor seq 1..2 to LocalWormFileAnchorSink
+            sink = LocalWormFileAnchorSink(tmp_path / "pg_worm")
+            svc = AuditAnchorService(sf, sink, utc_clock=lambda: now)
+            anc = await svc.anchor_tenant("t-worm")
+            assert anc is not None
+            assert anc.first_seq == 1
+            assert anc.last_seq == 2
+
+            # Append 2 unanchored events (seq 3..4; seq 3 old-dated to test unanchored guard)
+            async with sf() as s:
+                repo = AuditRepo(s)
+                await repo.append_event(
+                    tenant_id="t-worm",
+                    event_type="tool_call",
+                    actor_sub="agent-worm",
+                    correlation_id="cid-worm-unanchored-old",
+                    decision="allowed",
+                    payload={"idx": 2},
+                    now=old_ts + timedelta(seconds=10),
+                )
+                await repo.append_event(
+                    tenant_id="t-worm",
+                    event_type="tool_call",
+                    actor_sub="agent-worm",
+                    correlation_id="cid-worm-recent",
+                    decision="allowed",
+                    payload={"idx": 3},
+                    now=now,
+                )
+                await s.commit()
+
+            async with sf() as s:
+                # UPDATE always rejected
+                with pytest.raises(DBAPIError, match="append-only"):
+                    await s.execute(
+                        sa.update(AuditEvent)
+                        .where(AuditEvent.tenant_id == "t-worm", AuditEvent.seq == 1)
+                        .values(decision="tampered")
+                    )
+                await s.rollback()
+
+                # DELETE without SET LOCAL rejected
+                with pytest.raises(DBAPIError, match="append-only"):
+                    await s.execute(
+                        sa.delete(AuditEvent).where(
+                            AuditEvent.tenant_id == "t-worm", AuditEvent.seq == 1
+                        )
+                    )
+                await s.rollback()
+
+                # DELETE of unanchored seq=3 even WITH SET LOCAL rejected
+                await s.execute(sa.text("SET LOCAL mcp_guardrail.allow_retention_prune = 'on'"))
+                with pytest.raises(DBAPIError, match="append-only"):
+                    await s.execute(
+                        sa.delete(AuditEvent).where(
+                            AuditEvent.tenant_id == "t-worm", AuditEvent.seq == 3
+                        )
+                    )
+                await s.rollback()
+
+                # Anchored prune_anchored_before deletes ONLY seq <= 2 and created_at < cutoff
+                pruned = await AuditRepo(s).prune_anchored_before(
+                    "t-worm",
+                    cutoff=now - timedelta(days=365),
+                    max_anchored_seq=2,
+                )
+                await s.commit()
+                assert pruned == 2
+
+                remaining_seqs = (
+                    (
+                        await s.execute(
+                            sa.select(AuditEvent.seq)
+                            .where(AuditEvent.tenant_id == "t-worm")
+                            .order_by(AuditEvent.seq.asc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert list(remaining_seqs) == [3, 4]
+
+                # Post-prune chain verification passes seamlessly
+                chain_ok, checked, broken_seq = await AuditRepo(s).verify_chain("t-worm")
+                assert chain_ok is True
+                assert checked == 2
+                assert broken_seq is None
+
+            verify_res = await svc.verify_anchors("t-worm")
+            assert verify_res["valid"] is True
+            assert verify_res["anchors_checked"] == 1
+            assert verify_res["events_checked"] == 2
+        finally:
+            await engine.dispose()

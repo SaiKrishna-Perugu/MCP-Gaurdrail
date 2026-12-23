@@ -29,6 +29,7 @@ from apps.shared.contracts import (
 from apps.shared.db.models import (
     AgentJob,
     Approval,
+    AuditAnchor,
     AuditChainHead,
     AuditEvent,
     BudgetUsage,
@@ -1151,7 +1152,13 @@ class AuditRepo:
         async with lock:
             return await _write_locked()
 
-    async def verify_chain(self, tenant_id: str) -> tuple[bool, int, int | None]:
+    async def verify_chain(
+        self,
+        tenant_id: str,
+        *,
+        expected_start_prev_hash: str | None = None,
+    ) -> tuple[bool, int, int | None]:
+        """Verify cryptographic hash chain continuity across retained and anchored events."""
         stmt = (
             sa.select(AuditEvent)
             .where(AuditEvent.tenant_id == tenant_id)
@@ -1159,10 +1166,46 @@ class AuditRepo:
         )
         events = list((await self.session.execute(stmt)).scalars().all())
 
-        expected_seq = 1
-        expected_prev_hash = GENESIS_HASH
-        checked = 0
+        head_res = await self.session.execute(
+            sa.select(AuditChainHead).where(AuditChainHead.tenant_id == tenant_id)
+        )
+        head = head_res.scalar_one_or_none()
 
+        if not events:
+            if head is None or head.last_seq == 0:
+                return True, 0, None
+            latest_anchor = await AuditAnchorRepo(self.session).get_latest(tenant_id)
+            if (
+                latest_anchor is not None
+                and latest_anchor.last_seq == head.last_seq
+                and latest_anchor.head_hash == head.last_hash
+            ):
+                return True, 0, None
+            return False, 0, head.last_seq
+
+        first_event = events[0]
+        if first_event.seq < 1:
+            return False, 0, first_event.seq
+
+        if first_event.seq == 1:
+            expected_seq = 1
+            expected_prev_hash = (
+                expected_start_prev_hash if expected_start_prev_hash is not None else GENESIS_HASH
+            )
+        else:
+            expected_seq = first_event.seq
+            if expected_start_prev_hash is not None:
+                expected_prev_hash = expected_start_prev_hash
+            else:
+                boundary_anchor = await AuditAnchorRepo(self.session).get_by_last_seq(
+                    tenant_id, first_event.seq - 1
+                )
+                if boundary_anchor is None:
+                    return False, 0, first_event.seq
+                expected_prev_hash = boundary_anchor.head_hash
+
+        checked = 0
+        last_seen_seq = 0
         for event in events:
             if event.seq != expected_seq or event.prev_hash != expected_prev_hash:
                 return False, checked, event.seq
@@ -1185,17 +1228,42 @@ class AuditRepo:
                 return False, checked, event.seq
 
             checked += 1
+            last_seen_seq = event.seq
             expected_seq += 1
             expected_prev_hash = event.event_hash
 
-        head_res = await self.session.execute(
-            sa.select(AuditChainHead).where(AuditChainHead.tenant_id == tenant_id)
-        )
-        head = head_res.scalar_one_or_none()
-        if head is not None and (head.last_seq != checked or head.last_hash != expected_prev_hash):
+        if head is not None and (
+            last_seen_seq != head.last_seq or expected_prev_hash != head.last_hash
+        ):
             return False, checked, head.last_seq
 
         return True, checked, None
+
+    async def prune_anchored_before(
+        self,
+        tenant_id: str,
+        *,
+        cutoff: datetime,
+        max_anchored_seq: int,
+    ) -> int:
+        """Delete anchored audit_events strictly older than cutoff and <= max_anchored_seq."""
+        if max_anchored_seq < 1:
+            return 0
+        cutoff_utc = _utc_now(cutoff)
+        if self._is_postgres():
+            await self.session.execute(
+                sa.text("SET LOCAL mcp_guardrail.allow_retention_prune = 'on'")
+            )
+        stmt = sa.delete(AuditEvent).where(
+            AuditEvent.tenant_id == tenant_id,
+            AuditEvent.created_at < cutoff_utc,
+            AuditEvent.seq <= max_anchored_seq,
+        )
+        res = await self.session.execute(stmt)
+        await self.session.flush()
+        if isinstance(res, CursorResult) and res.rowcount is not None:
+            return int(res.rowcount)
+        return 0
 
     async def list_events(self, tenant_id: str, limit: int = 100) -> list[AuditEvent]:
         stmt = (
@@ -1206,6 +1274,79 @@ class AuditRepo:
         )
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+
+class AuditAnchorRepo:
+    """Repository for WORM-anchored audit chain checkpoints."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def create_anchor(
+        self,
+        *,
+        tenant_id: str,
+        first_seq: int,
+        last_seq: int,
+        head_hash: str,
+        previous_anchor_hash: str,
+        anchor_hash: str,
+        sink_backend: str,
+        anchor_uri: str,
+        anchored_at: datetime | None = None,
+    ) -> AuditAnchor:
+        """Persist a WORM-anchored audit checkpoint row."""
+        current = _utc_now(anchored_at)
+        anchor = AuditAnchor(
+            id=_new_id("anc"),
+            tenant_id=tenant_id,
+            first_seq=first_seq,
+            last_seq=last_seq,
+            head_hash=head_hash,
+            previous_anchor_hash=previous_anchor_hash,
+            anchor_hash=anchor_hash,
+            sink_backend=sink_backend,
+            anchor_uri=anchor_uri,
+            anchored_at=current,
+        )
+        self.session.add(anchor)
+        await self.session.flush()
+        return anchor
+
+    async def get_latest(self, tenant_id: str) -> AuditAnchor | None:
+        """Return the most recent AuditAnchor for tenant_id, if any."""
+        stmt = (
+            sa.select(AuditAnchor)
+            .where(AuditAnchor.tenant_id == tenant_id)
+            .order_by(AuditAnchor.last_seq.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_by_last_seq(self, tenant_id: str, last_seq: int) -> AuditAnchor | None:
+        """Return the AuditAnchor covering exact ending sequence last_seq for tenant_id."""
+        stmt = sa.select(AuditAnchor).where(
+            AuditAnchor.tenant_id == tenant_id,
+            AuditAnchor.last_seq == last_seq,
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_anchors(
+        self,
+        tenant_id: str,
+        limit: int = 100,
+        *,
+        ascending: bool = False,
+    ) -> list[AuditAnchor]:
+        """List AuditAnchor records for tenant_id."""
+        order_col = AuditAnchor.last_seq.asc() if ascending else AuditAnchor.last_seq.desc()
+        stmt = (
+            sa.select(AuditAnchor)
+            .where(AuditAnchor.tenant_id == tenant_id)
+            .order_by(order_col)
+            .limit(limit)
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
 
 
 class BudgetRepo:

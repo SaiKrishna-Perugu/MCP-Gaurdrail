@@ -98,6 +98,30 @@ resource "google_secret_manager_secret" "gateway_database_url" {
   depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
 }
 
+resource "google_secret_manager_secret" "migrate_database_url" {
+  project   = var.project_id
+  secret_id = "${local.name_prefix}-migrate-database-url"
+  labels    = local.common_labels
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
+resource "google_secret_manager_secret" "runbooks_database_url" {
+  project   = var.project_id
+  secret_id = "${local.name_prefix}-runbooks-database-url"
+  labels    = local.common_labels
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
 resource "google_secret_manager_secret" "checkpoint_database_url" {
   project   = var.project_id
   secret_id = "${local.name_prefix}-checkpoint-database-url"

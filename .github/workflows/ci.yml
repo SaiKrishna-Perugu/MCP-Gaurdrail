@@ -120,6 +120,15 @@ jobs:
           name: eval-report
           path: docs/eval-report.md
 
+      - name: Run 50-scenario hard adversarial evaluation benchmark
+        run: uv run python -m evals.runner --mode simulator --suite hard --output-md docs/eval-report-hard.md
+
+      - name: Upload hard evaluation report artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: eval-report-hard
+          path: docs/eval-report-hard.md
+
   semgrep:
     name: Semgrep SAST & Secret Scan
     runs-on: ubuntu-latest
@@ -152,7 +161,7 @@ jobs:
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: "1.9.8"
+          terraform_version: "1.10.5"
 
       - name: Check Terraform formatting
         run: terraform fmt -check -recursive .
@@ -176,7 +185,7 @@ jobs:
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: "1.9.8"
+          terraform_version: "1.10.5"
 
       - name: Check Terraform formatting
         run: terraform fmt -check -recursive .
@@ -186,3 +195,33 @@ jobs:
 
       - name: Validate Terraform configuration
         run: terraform validate
+
+  dependency-and-image-scan:
+    name: Dependency & Container Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build container image for vulnerability scan
+        run: docker build -t mcp-guardrail:ci .
+
+      - name: Scan Python dependencies and lockfile with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Scan built container image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: mcp-guardrail:ci
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"

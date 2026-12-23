@@ -12,7 +12,7 @@ resource "google_cloud_run_v2_job" "migrate" {
 
   template {
     template {
-      service_account = google_service_account.gateway.email
+      service_account = google_service_account.migrate.email
       max_retries     = 1
       timeout         = "600s"
 
@@ -27,7 +27,7 @@ resource "google_cloud_run_v2_job" "migrate" {
 
       containers {
         image = var.container_image
-        args  = ["alembic", "upgrade", "head"]
+        args  = ["sh", "-c", "alembic upgrade head && python -m apps.shared.db.roles --apply"]
 
         resources {
           limits = {
@@ -42,10 +42,10 @@ resource "google_cloud_run_v2_job" "migrate" {
         }
 
         env {
-          name = "DATABASE_URL"
+          name = "MIGRATE_DATABASE_URL"
           value_source {
             secret_key_ref {
-              secret  = google_secret_manager_secret.gateway_database_url.secret_id
+              secret  = google_secret_manager_secret.migrate_database_url.secret_id
               version = "latest"
             }
           }
@@ -56,7 +56,7 @@ resource "google_cloud_run_v2_job" "migrate" {
 
   depends_on = [
     google_project_service.apis["run.googleapis.com"],
-    google_secret_manager_secret_iam_member.gateway_secrets,
+    google_secret_manager_secret_iam_member.migrate_secrets,
     google_sql_database.gateway,
   ]
 }
@@ -450,10 +450,10 @@ resource "google_cloud_run_v2_service" "runbooks_server" {
       }
 
       env {
-        name = "DATABASE_URL"
+        name = "RUNBOOKS_DATABASE_URL"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.gateway_database_url.secret_id
+            secret  = google_secret_manager_secret.runbooks_database_url.secret_id
             version = "latest"
           }
         }
@@ -632,6 +632,18 @@ resource "google_cloud_run_v2_service" "gateway" {
         name  = "MCP_RUNBOOKS_URL"
         value = "https://${local.runbooks_host}/mcp"
       }
+      env {
+        name  = "AUDIT_ANCHOR_BACKEND"
+        value = "gcs_worm"
+      }
+      env {
+        name  = "AUDIT_ANCHOR_BUCKET"
+        value = google_storage_bucket.audit_worm.name
+      }
+      env {
+        name  = "AUDIT_RETENTION_DAYS"
+        value = tostring(var.audit_retention_days)
+      }
 
       env {
         name = "JWT_SECRET"
@@ -670,10 +682,10 @@ resource "google_cloud_run_v2_service" "gateway" {
         }
       }
       env {
-        name = "DATABASE_URL"
+        name = "RUNBOOKS_DATABASE_URL"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.gateway_database_url.secret_id
+            secret  = google_secret_manager_secret.runbooks_database_url.secret_id
             version = "latest"
           }
         }

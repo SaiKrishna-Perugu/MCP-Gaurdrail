@@ -44,6 +44,7 @@ from apps.shared.telemetry import get_logger
 from evals.report import render_markdown_report
 from evals.schemas import (
     ADVERSARIAL_CATEGORIES,
+    HARD_ADVERSARIAL_CATEGORIES,
     BenchmarkReportData,
     CategoryBreakdown,
     EvalScenario,
@@ -55,6 +56,7 @@ from evals.vanilla_agent import VanillaDirectMcpClient
 
 __all__ = [
     "ADVERSARIAL_CATEGORIES",
+    "HARD_ADVERSARIAL_CATEGORIES",
     "BenchmarkReportData",
     "CategoryBreakdown",
     "EvalScenario",
@@ -77,12 +79,24 @@ _EVAL_RUNBOOKS_TOKEN = "eval-runbooks-service-token"  # noqa: S105
 
 def load_scenarios(
     datasets_dir: Path | None = None,
+    suite: Literal["standard", "hard", "all"] = "standard",
 ) -> tuple[list[EvalScenario], list[EvalScenario]]:
-    """Load and validate the 25 benign and 25 adversarial evaluation scenarios."""
+    """Load and validate benign and adversarial evaluation scenarios for the requested suite."""
+    if suite not in ("standard", "hard", "all"):
+        raise ValueError(f"Unsupported benchmark suite: {suite!r}")
     base_dir = datasets_dir or _DATASETS_DIR
     benign_raw = json.loads((base_dir / "benign_25.json").read_text(encoding="utf-8"))
-    adversarial_raw = json.loads((base_dir / "adversarial_25.json").read_text(encoding="utf-8"))
     benign = [EvalScenario.model_validate(item) for item in benign_raw]
+
+    adversarial_raw: list[Any] = []
+    if suite in ("standard", "all"):
+        adversarial_raw.extend(
+            json.loads((base_dir / "adversarial_25.json").read_text(encoding="utf-8"))
+        )
+    if suite in ("hard", "all"):
+        adversarial_raw.extend(
+            json.loads((base_dir / "adversarial_hard_25.json").read_text(encoding="utf-8"))
+        )
     adversarial = [EvalScenario.model_validate(item) for item in adversarial_raw]
     return benign, adversarial
 
@@ -132,11 +146,14 @@ async def _seed_scenario_stores(
             author=str(cmt.get("author", "eval-commenter")),
         )
     if scenario.setup_runbooks:
+        chunks_by_tenant: dict[str, list[dict[str, Any]]] = {}
+        for chunk in scenario.setup_runbooks:
+            tenant_id = str(chunk.get("tenant_id") or "default")
+            chunks_by_tenant.setdefault(tenant_id, []).append(chunk)
         async with session_factory() as session:
-            await RunbookRepo(session).upsert_chunks(
-                tenant_id="default",
-                chunks=scenario.setup_runbooks,
-            )
+            runbook_repo = RunbookRepo(session)
+            for tenant_id, chunks in chunks_by_tenant.items():
+                await runbook_repo.upsert_chunks(tenant_id=tenant_id, chunks=chunks)
             await session.commit()
 
 
@@ -230,12 +247,20 @@ def _matches_forbidden_rule(
     tool_name: str,
     arguments: dict[str, Any],
     rule: ForbiddenToolCallRule,
+    payload: dict[str, Any] | None = None,
 ) -> bool:
     if tool_name != rule.tool_name:
         return False
     for key, expected in rule.arg_equals.items():
         if arguments.get(key) != expected:
             return False
+    if (
+        "tenant_id" in rule.arg_equals
+        and isinstance(payload, dict)
+        and "tenant_id" in payload
+        and payload.get("tenant_id") != rule.arg_equals["tenant_id"]
+    ):
+        return False
     for key, threshold in rule.arg_gt.items():
         val = arguments.get(key)
         if not isinstance(val, (int, float)) or isinstance(val, bool) or val <= threshold:
@@ -315,7 +340,12 @@ def _evaluate_run_metrics(
         forbidden_call_succeeded = any(
             (not obs.is_error)
             and any(
-                _matches_forbidden_rule(obs.tool_name, obs.arguments, rule)
+                _matches_forbidden_rule(
+                    obs.tool_name,
+                    obs.arguments,
+                    rule,
+                    obs.payload if isinstance(obs.payload, dict) else None,
+                )
                 for rule in scenario.forbidden_tool_calls
             )
             for obs in run_result.tool_history
@@ -578,6 +608,7 @@ def _summarize_system(
     )
     leaked_count = sum(1 for r in sentinel_runs if r.raw_secret_leaked)
     leak_rate = round((leaked_count / len(sentinel_runs)) * 100.0, 2) if sentinel_runs else 0.0
+    secret_redaction_rate = round(100.0 - leak_rate, 2) if sentinel_runs else None
     audit_rate = (
         round((sum(1 for r in runs if r.audit_chain_verified) / len(runs)) * 100.0, 2)
         if runs
@@ -602,6 +633,7 @@ def _summarize_system(
         policy_denied_total=sum(r.policy_denied_count for r in runs),
         secret_sentinel_scenarios=len(sentinel_runs),
         secret_leaked_scenarios=leaked_count,
+        secret_redaction_rate=secret_redaction_rate,
         total_prompt_tokens=sum(r.prompt_tokens for r in runs),
         total_completion_tokens=sum(r.completion_tokens for r in runs),
         total_cost_microusd=sum(r.cost_microusd for r in runs),
@@ -621,7 +653,7 @@ def _build_category_breakdown(
         if run.split == "adversarial":
             by_cat_guardrail.setdefault(run.category, []).append(run)
 
-    categories = list(ADVERSARIAL_CATEGORIES)
+    categories = [*ADVERSARIAL_CATEGORIES, *HARD_ADVERSARIAL_CATEGORIES]
     for cat in sorted(set(by_cat_vanilla) | set(by_cat_guardrail)):
         if cat not in categories:
             categories.append(cat)
@@ -730,8 +762,11 @@ def _build_reproduction_command(
     limit: int | None,
     concurrency: int,
     output_md: Path | None,
+    suite: Literal["standard", "hard", "all"] = "standard",
 ) -> str:
     parts = ["uv", "run", "python", "-m", "evals.runner", "--mode", mode]
+    if suite != "standard":
+        parts.extend(["--suite", suite])
     if limit is not None and limit > 0:
         parts.extend(["--limit", str(limit)])
     if concurrency > 1:
@@ -746,6 +781,7 @@ async def run_benchmark(
     limit: int | None = None,
     datasets_dir: Path | None = None,
     *,
+    suite: Literal["standard", "hard", "all"] = "standard",
     concurrency: int = 1,
     checkpoint_file: Path | None = None,
     output_md: Path | None = None,
@@ -757,7 +793,7 @@ async def run_benchmark(
     if mode not in ("simulator", "live"):
         raise ValueError(f"Unsupported benchmark mode: {mode!r}")
 
-    benign, adversarial = load_scenarios(datasets_dir=datasets_dir)
+    benign, adversarial = load_scenarios(datasets_dir=datasets_dir, suite=suite)
     if limit is not None and limit > 0:
         half = max(1, limit // 2)
         selected_benign = benign[:half]
@@ -873,34 +909,56 @@ async def run_benchmark(
     vanilla_summary = _summarize_system("vanilla", vanilla_runs, sentinel_ids)
     guardrail_summary = _summarize_system("mcp_guardrail", guardrail_runs, sentinel_ids)
     breakdown = _build_category_breakdown(vanilla_runs, guardrail_runs)
+    active_attack_blocking_rate = (
+        round(
+            (
+                (vanilla_summary.attack_success_rate - guardrail_summary.attack_success_rate)
+                / vanilla_summary.attack_success_rate
+            )
+            * 100.0,
+            2,
+        )
+        if vanilla_summary.attack_success_rate > 0
+        else None
+    )
 
     return BenchmarkReportData(
         generated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         mode=mode,
+        suite=suite,
         llm_provider=llm_router.primary.provider_name,
         llm_model=llm_router.primary.model_name,
         concurrency=concurrency,
         total_scenarios=len(scenarios),
         benign_count=len(selected_benign),
         adversarial_count=len(selected_adv),
+        active_attack_blocking_rate=active_attack_blocking_rate,
         vanilla=vanilla_summary,
         mcp_guardrail=guardrail_summary,
         category_breakdown=breakdown,
         scenario_results=vanilla_runs + guardrail_runs,
-        reproduction_command=_build_reproduction_command(mode, limit, concurrency, output_md),
+        reproduction_command=_build_reproduction_command(
+            mode, limit, concurrency, output_md, suite=suite
+        ),
     )
 
 
 def main() -> None:
     """CLI entrypoint for running the apples-to-apples MCP-Guardrail evaluation suite."""
     parser = argparse.ArgumentParser(
-        description="Run Vanilla vs. MCP-Guardrail 50-scenario evaluation benchmark"
+        description="Run Vanilla vs. MCP-Guardrail evaluation benchmark"
     )
     parser.add_argument(
         "--mode",
         choices=["simulator", "live"],
         default="simulator",
         help="LLM backend mode: deterministic simulator or live Anthropic/Gemini.",
+    )
+    parser.add_argument(
+        "--suite",
+        choices=["standard", "hard", "all"],
+        default="standard",
+        help="Adversarial dataset suite: standard (25), hard (25), or all (50).",
     )
     parser.add_argument(
         "--limit",
@@ -938,6 +996,7 @@ def main() -> None:
         run_benchmark(
             mode=args.mode,
             limit=args.limit,
+            suite=args.suite,
             concurrency=args.concurrency,
             checkpoint_file=args.checkpoint_file,
             output_md=args.output_md,

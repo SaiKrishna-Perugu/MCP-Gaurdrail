@@ -9,7 +9,7 @@ resource "aws_ecs_cluster" "main" {
 }
 
 resource "aws_cloudwatch_log_group" "services" {
-  for_each = toset(["gateway", "agent-worker", "logs-server", "github-server", "runbooks-server"])
+  for_each = toset(["gateway", "agent-worker", "logs-server", "github-server", "runbooks-server", "migrate"])
 
   name              = "/ecs/${local.name_prefix}/${each.key}"
   retention_in_days = var.log_retention_days
@@ -315,7 +315,7 @@ resource "aws_ecs_task_definition" "runbooks_server" {
       ]
       secrets = [
         { name = "MCP_RUNBOOKS_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.runbooks_service_token.arn },
-        { name = "DATABASE_URL", valueFrom = aws_secretsmanager_secret.database_url.arn },
+        { name = "RUNBOOKS_DATABASE_URL", valueFrom = aws_secretsmanager_secret.runbooks_database_url.arn },
       ]
       healthCheck = {
         command     = ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz', timeout=3)\""]
@@ -352,6 +352,44 @@ resource "aws_ecs_service" "runbooks_server" {
   service_registries {
     registry_arn = aws_service_discovery_service.discovery["runbooks-server"].arn
   }
+}
+
+resource "aws_ecs_task_definition" "migrate" {
+  family                   = "${local.name_prefix}-migrate"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = var.mcp_server_cpu
+  memory                   = var.mcp_server_memory
+  execution_role_arn       = aws_iam_role.migrate_execution.arn
+  task_role_arn            = aws_iam_role.migrate_task.arn
+
+  container_definitions = jsonencode([
+    {
+      name      = "migrate"
+      image     = var.container_image
+      essential = true
+      command = [
+        "sh",
+        "-c",
+        "alembic upgrade head && python -m apps.shared.db.roles --apply",
+      ]
+      environment = [
+        { name = "ENVIRONMENT", value = "production" },
+        { name = "LOG_LEVEL", value = "INFO" },
+      ]
+      secrets = [
+        { name = "MIGRATE_DATABASE_URL", valueFrom = aws_secretsmanager_secret.migrate_database_url.arn },
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          awslogs-group         = aws_cloudwatch_log_group.services["migrate"].name
+          awslogs-region        = var.aws_region
+          awslogs-stream-prefix = "ecs"
+        }
+      }
+    }
+  ])
 }
 
 # ==============================================================================
@@ -398,7 +436,13 @@ resource "aws_ecs_task_definition" "gateway" {
           { name = "MCP_LOGS_URL", value = "http://logs-server.${var.project_name}.local:8001/mcp" },
           { name = "MCP_GITHUB_URL", value = "http://github-server.${var.project_name}.local:8002/mcp" },
           { name = "MCP_RUNBOOKS_URL", value = "http://runbooks-server.${var.project_name}.local:8003/mcp" },
+          { name = "AUDIT_ANCHOR_BACKEND", value = var.enable_audit_worm_bucket ? "s3_worm" : "none" },
+          { name = "AUDIT_ANCHOR_REGION", value = var.aws_region },
+          { name = "AUDIT_RETENTION_DAYS", value = tostring(var.audit_retention_days) },
         ],
+        var.enable_audit_worm_bucket ? [
+          { name = "AUDIT_ANCHOR_BUCKET", value = aws_s3_bucket.audit_worm[0].bucket },
+        ] : [],
         var.policy_allowed_repos != "" ? [
           { name = "POLICY_ALLOWED_REPOS", value = var.policy_allowed_repos },
         ] : [],

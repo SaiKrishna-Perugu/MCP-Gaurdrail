@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from apps.gateway.audit_anchor import build_audit_anchor_service
 from apps.gateway.auth import (
     _SYMMETRIC_ALGORITHMS,
     JWTAuthenticator,
@@ -402,11 +403,20 @@ def create_gateway_app(
         redis_client=cb_redis_client,
         owns_redis_client=cb_redis_client is not None,
     )
+    anchor_service = build_audit_anchor_service(
+        cfg,
+        active_session_factory,
+        metrics=active_metrics,
+        utc_clock=utc_clock,
+    )
     reaper = BackgroundReaper(
         active_session_factory,
         metrics=active_metrics,
         interval_seconds=cfg.REAPER_INTERVAL_SECONDS,
         job_retry_base_backoff_seconds=cfg.JOB_RETRY_BASE_BACKOFF_SECONDS,
+        anchor_service=anchor_service,
+        audit_prune_enabled=cfg.AUDIT_PRUNE_ENABLED,
+        audit_retention_days=cfg.AUDIT_RETENTION_DAYS,
         utc_clock=utc_clock,
     )
 
@@ -502,6 +512,7 @@ def create_gateway_app(
     app.state.authenticator = active_authenticator
     app.state.rate_limiter = active_rate_limiter
     app.state.oidc_client = oidc_client
+    app.state.audit_anchor_service = anchor_service
 
     @app.exception_handler(GuardrailError)
     async def guardrail_error_handler(_request: Request, exc: GuardrailError) -> JSONResponse:

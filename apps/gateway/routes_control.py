@@ -56,10 +56,18 @@ from apps.shared.contracts import (
     ToolCallAuditRecord,
     validate_bounded_identifier,
 )
-from apps.shared.db.models import AgentJob, Approval, AuditEvent, Incident, RevokedToken
+from apps.shared.db.models import (
+    AgentJob,
+    Approval,
+    AuditAnchor,
+    AuditEvent,
+    Incident,
+    RevokedToken,
+)
 from apps.shared.db.repositories import (
     AgentJobRepo,
     ApprovalRepo,
+    AuditAnchorRepo,
     AuditRepo,
     BudgetRepo,
     IncidentRepo,
@@ -124,6 +132,29 @@ class AuditVerifyResponse(BaseModel):
     checked_count: int
     broken_seq: int | None = None
     tenant_id: str
+
+
+class AuditAnchorDTO(BaseModel):
+    """WORM-anchored audit chain checkpoint record."""
+
+    id: str
+    tenant_id: str
+    first_seq: int
+    last_seq: int
+    head_hash: str
+    previous_anchor_hash: str
+    anchor_hash: str
+    sink_backend: str
+    anchor_uri: str
+    anchored_at: datetime
+
+
+class AuditAnchorTriggerResponse(BaseModel):
+    """Result of triggering an on-demand WORM audit anchor for a tenant."""
+
+    anchored: bool
+    tenant_id: str
+    anchor: AuditAnchorDTO | None = None
 
 
 class ReportUsageRequest(BaseModel):
@@ -310,6 +341,21 @@ def _to_audit_dto(ev: AuditEvent) -> ToolCallAuditRecord:
         prev_hash=ev.prev_hash,
         event_hash=ev.event_hash,
         created_at=ev.created_at,
+    )
+
+
+def _to_anchor_dto(anchor: AuditAnchor) -> AuditAnchorDTO:
+    return AuditAnchorDTO(
+        id=anchor.id,
+        tenant_id=anchor.tenant_id,
+        first_seq=anchor.first_seq,
+        last_seq=anchor.last_seq,
+        head_hash=anchor.head_hash,
+        previous_anchor_hash=anchor.previous_anchor_hash,
+        anchor_hash=anchor.anchor_hash,
+        sink_backend=anchor.sink_backend,
+        anchor_uri=anchor.anchor_uri,
+        anchored_at=anchor.anchored_at,
     )
 
 
@@ -1857,5 +1903,49 @@ def build_control_router(
                 broken_seq=broken_seq,
                 tenant_id=principal.tenant_id,
             )
+
+    @router.post("/v1/audit/anchor", response_model=AuditAnchorTriggerResponse)
+    async def trigger_audit_anchor(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> AuditAnchorTriggerResponse:
+        principal, _ = await _authenticate(request, authorization)
+        if not policy.can_verify_audit(principal):
+            raise GuardrailError(
+                ErrorCode.FORBIDDEN,
+                "Caller lacks control-plane permission 'audit:verify'",
+                status_code=403,
+            )
+        anchor_service = getattr(request.app.state, "audit_anchor_service", None)
+        if anchor_service is None:
+            raise GuardrailError(
+                ErrorCode.VALIDATION_ERROR,
+                "Audit WORM anchor backend is not configured",
+                status_code=400,
+            )
+        anchor = await anchor_service.anchor_tenant(principal.tenant_id)
+        return AuditAnchorTriggerResponse(
+            anchored=anchor is not None,
+            tenant_id=principal.tenant_id,
+            anchor=_to_anchor_dto(anchor) if anchor is not None else None,
+        )
+
+    @router.get("/v1/audit/anchors", response_model=list[AuditAnchorDTO])
+    async def list_audit_anchors(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+        authorization: str | None = Header(default=None),
+    ) -> list[AuditAnchorDTO]:
+        principal, _ = await _authenticate(request, authorization)
+        if not policy.can_verify_audit(principal):
+            raise GuardrailError(
+                ErrorCode.FORBIDDEN,
+                "Caller lacks control-plane permission 'audit:verify'",
+                status_code=403,
+            )
+        session_factory = request.app.state.session_factory
+        async with session_factory() as session:
+            anchors = await AuditAnchorRepo(session).list_anchors(principal.tenant_id, limit=limit)
+            return [_to_anchor_dto(item) for item in anchors]
 
     return router

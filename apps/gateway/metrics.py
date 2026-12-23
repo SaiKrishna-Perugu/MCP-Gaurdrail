@@ -68,6 +68,12 @@ class GatewayMetrics:
             labelnames=["kind"],
             registry=self.registry,
         )
+        self.audit_anchors_total = Counter(
+            "mcp_gateway_audit_anchors_total",
+            "Total audit chain-hash WORM anchor attempts.",
+            labelnames=["status"],
+            registry=self.registry,
+        )
         self.tool_latency_seconds = Histogram(
             "mcp_gateway_tool_latency_seconds",
             "End-to-end latency of allowed downstream MCP tool calls in seconds.",

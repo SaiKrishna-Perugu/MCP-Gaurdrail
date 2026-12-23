@@ -44,6 +44,14 @@ resource "google_service_account" "agent_worker" {
   depends_on = [google_project_service.apis["iam.googleapis.com"]]
 }
 
+resource "google_service_account" "migrate" {
+  project      = var.project_id
+  account_id   = "${local.sa_prefix}-mig-sa"
+  display_name = "${local.name_prefix} DB Migration Service Account"
+
+  depends_on = [google_project_service.apis["iam.googleapis.com"]]
+}
+
 # ---- Strict Per-Secret Accessor Bindings (Least Privilege) ----
 
 locals {
@@ -73,7 +81,11 @@ locals {
 
   runbooks_server_secrets = {
     runbooks_service_token = google_secret_manager_secret.runbooks_service_token.secret_id
-    gateway_database_url   = google_secret_manager_secret.gateway_database_url.secret_id
+    runbooks_database_url  = google_secret_manager_secret.runbooks_database_url.secret_id
+  }
+
+  migrate_secrets = {
+    migrate_database_url = google_secret_manager_secret.migrate_database_url.secret_id
   }
 
   agent_worker_secrets = {
@@ -133,6 +145,14 @@ resource "google_secret_manager_secret_iam_member" "agent_worker_secrets" {
   member    = "serviceAccount:${google_service_account.agent_worker.email}"
 }
 
+resource "google_secret_manager_secret_iam_member" "migrate_secrets" {
+  for_each  = local.migrate_secrets
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.migrate.email}"
+}
+
 # ---- Project IAM Roles (Cloud SQL Client + Vertex AI User) ----
 
 resource "google_project_iam_member" "cloudsql_client" {
@@ -140,6 +160,7 @@ resource "google_project_iam_member" "cloudsql_client" {
     google_service_account.gateway.email,
     google_service_account.runbooks_server.email,
     google_service_account.agent_worker.email,
+    google_service_account.migrate.email,
   ])
 
   project = var.project_id
