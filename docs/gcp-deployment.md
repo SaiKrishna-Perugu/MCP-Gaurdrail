@@ -59,28 +59,24 @@ flowchart LR
 
 The Terraform blueprint defaults to **production HA** sizing (`cloudsql_tier = "db-custom-2-4096"`, `cloudsql_availability_type = "REGIONAL"`, `cloudsql_disk_gb = 20`, `cloudsql_retained_backups = 14`, `gateway_min_instances = 2` / `max = 6`, `mcp_server_min_instances = 1` / `max = 4`, `ready_require_all_downstream = true`).
 
-### Low-Cost Dev / Sandbox Overrides (~$9–$12/month idle)
+### Low-Cost Staging (~$15–$20/month)
 
-For non-production sandboxes, override the HA variables in `terraform.tfvars`:
+[`staging.tfvars`](../infra/terraform-gcp/staging.tfvars) holds a small configuration for tests and demos, not for production or load tests:
 
-```hcl
-cloudsql_tier              = "db-f1-micro"
-cloudsql_disk_gb           = 10
-cloudsql_availability_type = "ZONAL"
-gateway_min_instances      = 0
-mcp_server_min_instances   = 0
-enable_redis               = false
+```powershell
+.\scripts\deploy_gcp.ps1 -ProjectId "my-gcp-project-id" -Environment staging -VarFile staging.tfvars
 ```
 
-With scale-to-zero (`min_instance_count = 0`) and a zonal `db-f1-micro` Cloud SQL instance:
-
-| Resource | Low-Cost Sandbox Configuration | Estimated Idle Monthly Cost |
+| Resource | Staging configuration | Estimated monthly cost |
 | :--- | :--- | ---: |
-| **Cloud Run v2 (`gateway`, 3 MCP servers, 2 jobs)** | `min_instance_count = 0` (scale-to-zero) | $0.00 |
-| **Cloud SQL PostgreSQL 16 (`postgres`)** | `db-f1-micro`, Zonal, 10 GB PD-SSD, private IP | ~$9.00 – $11.00 |
-| **Cloud NAT (`enable_cloud_nat = false`)** | Disabled by default (`mock` mode uses Private Google Access) | $0.00 |
-| **Artifact Registry & Secret Manager** | Single image + Secret Manager containers | ~$0.20 – $1.00 |
-| **Total Idle Baseline** | | **~$9 – $12 / month** |
+| **Cloud SQL PostgreSQL 16** | `db-f1-micro`, zonal, 10 GB SSD | ~$9.50 |
+| **Cloud Run** | Scale to zero, billed per request, worker every 15 minutes | ~$5, mostly the worker (about 3 minutes per run) |
+| **Artifact Registry, Secret Manager, storage** | One image, small buckets | ~$1–$5 |
+
+Model usage is extra. Two settings matter most for cost:
+
+- `worker_schedule`: each worker run idles for 60 seconds, so the default of every minute keeps one instance running around the clock (~$50/month).
+- `gateway_cpu_always_allocated`: `true` (default) also bills the Gateway between requests (~$50/month per running instance).
 
 > Enabling `separate_checkpoint_instance = true` adds a second Cloud SQL instance, and enabling `enable_cloud_nat = true` (needed only when running live SaaS connectors such as GitHub/Datadog/OpenSearch from VPC-egress services) adds Cloud NAT hourly + per-GB charges.
 
@@ -106,21 +102,14 @@ Cloud Run's startup probe on `gateway` targets `/readyz` (`port 8000`). With `RE
 
 ## 4. Database Isolation Hardening (`cloudsqlsuperuser` vs. Dedicated Instance)
 
-Cloud SQL PostgreSQL grants newly created roles `cloudsqlsuperuser` membership by default when created via the Cloud SQL Admin API, and in the default cost-optimized topology (`separate_checkpoint_instance = false`), `mcp_guardrail` and `mcp_checkpoint` share one Cloud SQL instance.
+Cloud SQL gives every user created through its API the `cloudsqlsuperuser` admin role, and by default (`separate_checkpoint_instance = false`) `mcp_guardrail` and `mcp_checkpoint` share one instance.
 
-To harden role isolation between the LangGraph checkpointer (`mcp_checkpoint`) and the Gateway security ledger (`mcp_guardrail`):
-
-1. **Logical Database Hardening (Single-Instance Mode):**
-   Print and execute the non-secret SQL statements as an admin role (`postgres`):
+1. **Runtime logins (automated by `deploy_gcp.ps1`):** migrations grant `mcp_gateway`, `mcp_runbooks` and `mcp_checkpoint` only the access they need, then the admin role is removed from all three. For a manual deployment, run this after the migration job:
    ```bash
-   uv run python scripts/gcp_bootstrap_secrets.py --emit-sql-hardening
+   uv run python scripts/gcp_bootstrap_secrets.py --restrict-db-users \
+     --project-id my-gcp-project-id --cloudsql-instance mcp-guardrail-prod-pg16
    ```
-   Output:
-   ```sql
-   REVOKE ALL ON DATABASE mcp_guardrail FROM PUBLIC, mcp_checkpoint;
-   GRANT ALL PRIVILEGES ON DATABASE mcp_checkpoint TO mcp_checkpoint;
-   ```
-   Additionally, in Cloud SQL `postgres` superuser sessions, consider revoking `cloudsqlsuperuser` from `mcp_checkpoint` if your operational policy requires strict least-privilege at the SQL role level.
+   `mcp_migrate` keeps the role because it creates extensions and tables; only the migration job uses it.
 2. **Physical Instance Isolation Upgrade Path:**
    Set `separate_checkpoint_instance = true` in `terraform.tfvars` to provision a dedicated second Cloud SQL instance (`mcp-guardrail-prod-checkpoint-pg16`) exclusively for `agent-worker`. Re-run `scripts/gcp_bootstrap_secrets.py` with `--checkpoint-db-host <checkpoint_cloudsql_private_ip>` so `checkpoint-database-url` points to the isolated instance.
 
@@ -145,7 +134,7 @@ gcloud config set project my-gcp-project-id
 
 # 2. Stage 1: VPC, Artifact Registry, Cloud SQL, Secret Manager containers, IAM
 cd infra/terraform-gcp
-terraform init
+terraform init -backend-config=backend.hcl   # copy backend.hcl.example first
 terraform apply \
   -var="project_id=my-gcp-project-id" \
   -var="container_image=us-central1-docker.pkg.dev/my-gcp-project-id/mcp-guardrail/mcp-guardrail:v0.1.0" \
@@ -162,6 +151,7 @@ GW_IP=$(terraform output -raw cloudsql_private_ip)
 CP_IP=$(terraform output -raw checkpoint_cloudsql_private_ip)
 uv run python ../../scripts/gcp_bootstrap_secrets.py \
   --project-id my-gcp-project-id \
+  --cloudsql-instance mcp-guardrail-prod-pg16 \
   --gateway-db-host "$GW_IP" \
   --checkpoint-db-host "$CP_IP"
 
@@ -173,6 +163,8 @@ terraform apply \
   -var="enable_cloud_run_services=false"
 
 gcloud run jobs execute mcp-guardrail-prod-migrate --region us-central1 --wait
+uv run python ../../scripts/gcp_bootstrap_secrets.py --restrict-db-users \
+  --project-id my-gcp-project-id --cloudsql-instance mcp-guardrail-prod-pg16
 
 # 6. Stage 3: Deploy south MCP servers, north Gateway, and agent-worker job
 terraform apply \
@@ -190,7 +182,7 @@ terraform apply \
 
 ```bash
 GATEWAY_URL=$(terraform -chdir=infra/terraform-gcp output -raw gateway_url)
-curl -sf "$GATEWAY_URL/healthz"
+curl -sf "$GATEWAY_URL/health"   # Cloud Run reserves some paths ending in "z"
 curl -sf -o /dev/null -w "%{http_code}\n" "$GATEWAY_URL/ui"
 ```
 

@@ -405,7 +405,7 @@ class GoogleGeminiAdapter:
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.8-flash",
         *,
         use_vertexai: bool = False,
         use_adc: bool = False,

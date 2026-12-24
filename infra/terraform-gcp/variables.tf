@@ -60,13 +60,13 @@ variable "cloudsql_availability_type" {
 }
 
 variable "cloudsql_retained_backups" {
-  description = "Number of automated Cloud SQL backups to retain (1..365)."
+  description = "Number of automated Cloud SQL backups to retain (7..365)."
   type        = number
   default     = 14
 
   validation {
-    condition     = var.cloudsql_retained_backups >= 1 && var.cloudsql_retained_backups <= 365
-    error_message = "cloudsql_retained_backups must be between 1 and 365."
+    condition     = var.cloudsql_retained_backups >= 7 && var.cloudsql_retained_backups <= 365
+    error_message = "cloudsql_retained_backups must be between 7 and 365: Cloud SQL rejects fewer backups than days of transaction logs (7)."
   }
 }
 
@@ -96,6 +96,12 @@ variable "gateway_max_instances" {
     condition     = var.gateway_max_instances >= 1
     error_message = "gateway_max_instances must be >= 1."
   }
+}
+
+variable "gateway_cpu_always_allocated" {
+  description = "Bill the Gateway for its whole lifetime so background cleanup also runs between requests. Set false to pay only while requests are served."
+  type        = bool
+  default     = true
 }
 
 variable "mcp_server_min_instances" {

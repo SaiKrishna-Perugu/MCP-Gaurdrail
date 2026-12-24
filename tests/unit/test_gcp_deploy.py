@@ -1,5 +1,6 @@
 """Unit tests for scripts/gcp_bootstrap_secrets.py."""
 
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -14,6 +15,8 @@ from scripts.gcp_bootstrap_secrets import (
     generate_secret_payloads,
     main,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_database_url_builders_enforce_distinct_ssl_query_params() -> None:
@@ -160,3 +163,73 @@ def test_emit_sql_hardening_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert "audit_events" in out
     assert "audit_anchors" in out
     assert expected.strip() == out.strip()
+
+
+def test_rerun_keeps_database_passwords_that_match_the_kept_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    users: list[str] = []
+    monkeypatch.setattr(
+        "scripts.gcp_bootstrap_secrets.ensure_cloudsql_user",
+        lambda *, user, **_kwargs: users.append(user),
+    )
+
+    bootstrap_secrets(
+        project_id="demo-project",
+        prefix="mcp-guardrail-prod",
+        gateway_db_host="10.41.0.3",
+        checkpoint_db_host="10.41.0.3",
+        cloudsql_instance="mcp-guardrail-prod-pg16",
+        skip_existing=True,
+        environ={},
+        exists_fn=lambda name, _proj: not name.endswith("-runbooks-database-url"),
+        push_fn=lambda _name, _val, _proj: None,
+    )
+
+    assert users == ["mcp_runbooks"]
+
+
+def test_first_deploy_creates_every_database_user() -> None:
+    script = (REPO_ROOT / "scripts" / "deploy_gcp.ps1").read_text(encoding="utf-8")
+    assert '"--cloudsql-instance", "$NamePrefix-pg16"' in script
+    assert script.count("@InstanceArgs") == 2
+
+
+def test_cloud_run_services_choose_their_cpu_billing() -> None:
+    # Leaving cpu_idle unset next to limits silently bills idle instances.
+    cloudrun = (REPO_ROOT / "infra" / "terraform-gcp" / "cloudrun.tf").read_text(encoding="utf-8")
+    assert cloudrun.count("cpu_idle") == cloudrun.count('resource "google_cloud_run_v2_service"')
+
+
+def test_cloud_run_callers_avoid_reserved_health_path() -> None:
+    for path in ("scripts/deploy_gcp.ps1", "apps/gateway/downstream/client.py"):
+        assert "/healthz" not in (REPO_ROOT / path).read_text(encoding="utf-8")
+
+
+def test_gateway_uses_its_own_database_login() -> None:
+    cloudrun = (REPO_ROOT / "infra" / "terraform-gcp" / "cloudrun.tf").read_text(encoding="utf-8")
+    gateway = cloudrun.split('resource "google_cloud_run_v2_service" "gateway"')[1]
+    gateway = gateway.split('\nresource "')[0]
+    assert 'name = "DATABASE_URL"' in gateway
+    assert "secret.gateway_database_url." in gateway
+    assert "runbooks_database_url" not in gateway
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected"),
+    [
+        ([], ["mcp_gateway", "mcp_runbooks", "mcp_checkpoint"]),
+        (["--checkpoint-cloudsql-instance", "cp-pg16"], ["mcp_gateway", "mcp_runbooks"]),
+    ],
+)
+def test_restrict_db_users_covers_runtime_logins_but_not_migrations(
+    monkeypatch: pytest.MonkeyPatch, extra_args: list[str], expected: list[str]
+) -> None:
+    users: list[str] = []
+    monkeypatch.setattr(
+        "scripts.gcp_bootstrap_secrets.restrict_cloudsql_user",
+        lambda *, user, **_kwargs: users.append(user),
+    )
+    args = ["--restrict-db-users", "--project-id", "demo", "--cloudsql-instance", "pg16"]
+    assert main([*args, *extra_args]) == 0
+    assert users == expected

@@ -382,11 +382,11 @@ class DownstreamClientManager:
         return {name: replace(health) for name, health in self._server_health.items()}
 
     async def check_readiness(self, timeout_seconds: float = 2.0) -> dict[str, str]:
-        """Concurrently probe /healthz on all configured downstream servers."""
+        """Concurrently probe /health on all configured downstream servers."""
 
         async def _probe(cfg: DownstreamServerConfig) -> tuple[str, str]:
             health = self._server_health[cfg.name]
-            healthz_url = _build_server_sub_url(cfg, "/healthz")
+            healthz_url = _build_server_sub_url(cfg, "/health")
             headers: dict[str, str] = {}
             if cfg.use_gcp_id_token:
                 parsed = urlsplit(cfg.url)

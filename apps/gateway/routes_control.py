@@ -595,6 +595,7 @@ def build_control_router(
             )
         return f"cid_{uuid.uuid4().hex[:16]}"
 
+    @router.get("/health")
     @router.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok", "service": "mcp-guardrail-gateway"}

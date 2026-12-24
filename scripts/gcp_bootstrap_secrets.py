@@ -300,8 +300,7 @@ def ensure_cloudsql_user(
             safe_instance,
             "--project",
             safe_project,
-            "--password",
-            password,
+            f"--password={password}",
             "--quiet",
         ],
         check=False,
@@ -327,8 +326,7 @@ def ensure_cloudsql_user(
             safe_instance,
             "--project",
             safe_project,
-            "--password",
-            password,
+            f"--password={password}",
             "--quiet",
         ],
         check=False,
@@ -341,6 +339,36 @@ def ensure_cloudsql_user(
             f"Failed to update Cloud SQL user {safe_user!r} on {safe_instance!r} "
             f"(exit={update_proc.returncode})"
         )
+
+
+def restrict_cloudsql_user(
+    *, instance: str, user: str, project_id: str, gcloud_bin: str | None = None
+) -> None:
+    """Remove cloudsqlsuperuser, which Cloud SQL gives every new user, from a runtime login."""
+    bin_path = gcloud_bin or _resolve_gcloud_bin()
+    safe_user = _validate_sql_identifier(user, "db_user")
+    proc = subprocess.run(  # noqa: S603
+        [
+            bin_path,
+            "sql",
+            "users",
+            "assign-roles",
+            safe_user,
+            "--instance",
+            _validate_identifier(instance, "cloudsql_instance"),
+            "--project",
+            _validate_identifier(project_id, "project_id"),
+            "--type=BUILT_IN",
+            "--revoke-existing-roles",
+            "--quiet",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to restrict Cloud SQL user {safe_user!r}: {proc.stderr}")
+    print(f"[ok] Removed admin role from Cloud SQL user: {safe_user}")
 
 
 def bootstrap_secrets(
@@ -379,6 +407,18 @@ def bootstrap_secrets(
         environ=environ,
     )
 
+    active_push = push_fn or (
+        lambda name, val, proj: push_secret_version(name, val, project_id=proj)
+    )
+    active_exists = exists_fn or (
+        lambda name, proj: secret_has_enabled_version(name, project_id=proj)
+    )
+    skipped = {
+        name
+        for name in payloads
+        if skip_existing and not dry_run and active_exists(name, safe_project)
+    }
+
     if cloudsql_instance and not dry_run:
         from urllib.parse import unquote_plus, urlsplit
 
@@ -387,7 +427,11 @@ def bootstrap_secrets(
             ("gateway-database-url", gateway_db_user),
             ("runbooks-database-url", runbooks_db_user),
         ):
-            dsn = payloads[f"{safe_prefix}-{secret_suffix}"]
+            secret_name = f"{safe_prefix}-{secret_suffix}"
+            if secret_name in skipped:
+                # The kept secret holds the current password; a reset would lock the app out.
+                continue
+            dsn = payloads[secret_name]
             db_pass = unquote_plus(urlsplit(dsn).password or "")
             ensure_cloudsql_user(
                 instance=cloudsql_instance,
@@ -397,27 +441,21 @@ def bootstrap_secrets(
             )
             print(f"[ok] Provisioned Cloud SQL user: {db_user} on {cloudsql_instance}")
 
-        cp_dsn = payloads[f"{safe_prefix}-checkpoint-database-url"]
-        cp_pass = unquote_plus(urlsplit(cp_dsn).password or "")
-        cp_inst = checkpoint_cloudsql_instance or cloudsql_instance
-        ensure_cloudsql_user(
-            instance=cp_inst,
-            user=checkpoint_db_user,
-            password=cp_pass,
-            project_id=safe_project,
-        )
-        print(f"[ok] Provisioned Cloud SQL user: {checkpoint_db_user} on {cp_inst}")
-
-    active_push = push_fn or (
-        lambda name, val, proj: push_secret_version(name, val, project_id=proj)
-    )
-    active_exists = exists_fn or (
-        lambda name, proj: secret_has_enabled_version(name, project_id=proj)
-    )
+        cp_secret = f"{safe_prefix}-checkpoint-database-url"
+        if cp_secret not in skipped:
+            cp_pass = unquote_plus(urlsplit(payloads[cp_secret]).password or "")
+            cp_inst = checkpoint_cloudsql_instance or cloudsql_instance
+            ensure_cloudsql_user(
+                instance=cp_inst,
+                user=checkpoint_db_user,
+                password=cp_pass,
+                project_id=safe_project,
+            )
+            print(f"[ok] Provisioned Cloud SQL user: {checkpoint_db_user} on {cp_inst}")
 
     updated: list[str] = []
     for secret_name, secret_value in payloads.items():
-        if skip_existing and not dry_run and active_exists(secret_name, safe_project):
+        if secret_name in skipped:
             print(f"[skip] Secret already has an enabled version: {secret_name}")
             continue
         if dry_run:
@@ -469,6 +507,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-existing", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--emit-sql-hardening", action="store_true")
+    parser.add_argument(
+        "--restrict-db-users",
+        action="store_true",
+        help="Remove cloudsqlsuperuser from the runtime logins. Run after migrations, which "
+        "grant the access those logins need.",
+    )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -486,6 +530,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.project_id:
         parser.error("--project-id is required unless running --emit-sql-hardening alone")
+    if args.restrict_db_users:
+        if not args.cloudsql_instance:
+            parser.error("--restrict-db-users requires --cloudsql-instance")
+        runtime_users = [args.gateway_db_user, args.runbooks_db_user]
+        # On its own instance the checkpoint login has no other data to reach, and migrations
+        # cannot grant it access there.
+        if not args.checkpoint_cloudsql_instance:
+            runtime_users.append(args.checkpoint_db_user)
+        for db_user in runtime_users:
+            restrict_cloudsql_user(
+                instance=args.cloudsql_instance, user=db_user, project_id=args.project_id
+            )
+        return 0
     if not args.gateway_db_host:
         parser.error("--gateway-db-host is required unless running --emit-sql-hardening alone")
 

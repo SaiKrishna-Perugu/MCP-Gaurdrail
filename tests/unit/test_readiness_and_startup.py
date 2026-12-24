@@ -425,7 +425,7 @@ async def test_check_readiness_attaches_gcp_id_token_and_never_service_token(
     healthz_headers: list[dict[str, str]] = []
 
     async def _recording_asgi(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope.get("path") == "/healthz":
+        if scope["type"] == "http" and scope.get("path") == "/health":
             raw_headers = {
                 k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])
             }
@@ -470,3 +470,22 @@ async def test_check_readiness_attaches_gcp_id_token_and_never_service_token(
     for hdrs in healthz_headers:
         assert hdrs["x-serverless-authorization"] == "Bearer oidc-readyz-token"
         assert SERVICE_TOKEN_HEADER.lower() not in hdrs
+
+
+@pytest.mark.parametrize(("environment", "status"), [("production", 404), ("test", 200)])
+async def test_api_docs_are_not_served_in_production(environment: str, status: int) -> None:
+    app = create_gateway_app(
+        settings=GatewaySettings(
+            ENVIRONMENT=environment,
+            JWT_SECRET="docs-test-jwt-secret-at-least-32-bytes!!",
+            DATABASE_URL="sqlite+aiosqlite:///:memory:",
+            MCP_LOGS_SERVICE_TOKEN="logs-token-at-least-32-bytes-long!!",
+            MCP_GITHUB_SERVICE_TOKEN="github-token-at-least-32-bytes-long!!",
+            MCP_RUNBOOKS_SERVICE_TOKEN="runbooks-token-at-least-32-bytes-long!!",
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert (await client.get(path)).status_code == status
