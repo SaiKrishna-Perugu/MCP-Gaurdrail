@@ -682,7 +682,7 @@ The resumed worker reloads the exact `PendingAction` and original `Idempotency-K
 
 ```bash
 # Verify full SHA-256 hash chain integrity (requires admin role -> audit:verify)
-curl -sS -X POST http://127.0.0.1:8000/v1/audit/verify \
+curl -sS -X POST -d "" http://127.0.0.1:8000/v1/audit/verify \
   -H "Authorization: Bearer ${ADMIN_JWT}" | python -m json.tool
 
 # Inspect recent hash-chained audit events
