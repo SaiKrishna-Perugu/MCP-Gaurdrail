@@ -192,8 +192,8 @@ resource "aws_ecs_service" "logs_server" {
   launch_type     = "FARGATE"
 
   network_configuration {
-    subnets          = aws_subnet.south_isolated[*].id
-    security_groups  = [aws_security_group.mcp_servers.id]
+    subnets          = local.logs_needs_egress ? aws_subnet.north_private[*].id : aws_subnet.south_isolated[*].id
+    security_groups  = concat([aws_security_group.mcp_servers.id], local.logs_needs_egress ? aws_security_group.mcp_saas_egress[*].id : [])
     assign_public_ip = false
   }
 
@@ -273,8 +273,8 @@ resource "aws_ecs_service" "github_server" {
   launch_type     = "FARGATE"
 
   network_configuration {
-    subnets          = aws_subnet.south_isolated[*].id
-    security_groups  = [aws_security_group.mcp_servers.id]
+    subnets          = local.github_needs_egress ? aws_subnet.north_private[*].id : aws_subnet.south_isolated[*].id
+    security_groups  = concat([aws_security_group.mcp_servers.id], local.github_needs_egress ? aws_security_group.mcp_saas_egress[*].id : [])
     assign_public_ip = false
   }
 
@@ -446,8 +446,12 @@ resource "aws_ecs_task_definition" "gateway" {
         var.policy_allowed_repos != "" ? [
           { name = "POLICY_ALLOWED_REPOS", value = var.policy_allowed_repos },
         ] : [],
+        var.enable_redis ? [
+          { name = "RATE_LIMIT_BACKEND", value = "redis" },
+          { name = "CIRCUIT_BREAKER_BACKEND", value = "redis" },
+        ] : [],
       )
-      secrets = [
+      secrets = concat([
         { name = "JWT_SECRET", valueFrom = aws_secretsmanager_secret.jwt_secret.arn },
         { name = "AGENT_CLIENT_ID", valueFrom = aws_secretsmanager_secret.agent_client_id.arn },
         { name = "AGENT_CLIENT_SECRET", valueFrom = aws_secretsmanager_secret.agent_client_secret.arn },
@@ -456,7 +460,9 @@ resource "aws_ecs_task_definition" "gateway" {
         { name = "MCP_LOGS_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.logs_service_token.arn },
         { name = "MCP_GITHUB_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.github_service_token.arn },
         { name = "MCP_RUNBOOKS_SERVICE_TOKEN", valueFrom = aws_secretsmanager_secret.runbooks_service_token.arn },
-      ]
+        ], var.enable_redis ? [
+        { name = "REDIS_URL", valueFrom = aws_secretsmanager_secret.redis_url[0].arn },
+      ] : [])
       healthCheck = {
         command     = ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)\""]
         interval    = 15
@@ -499,7 +505,14 @@ resource "aws_ecs_service" "gateway" {
     registry_arn = aws_service_discovery_service.discovery["gateway"].arn
   }
 
-  depends_on = [aws_lb_listener.http]
+  depends_on = [aws_lb_listener.http, aws_lb_listener.https]
+
+  lifecycle {
+    precondition {
+      condition     = var.acm_certificate_arn != ""
+      error_message = "acm_certificate_arn is required: the HTTP listener only redirects to HTTPS, so without a certificate no traffic can reach the Gateway."
+    }
+  }
 }
 
 # ==============================================================================

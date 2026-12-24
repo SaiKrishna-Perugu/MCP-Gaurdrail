@@ -44,6 +44,7 @@ from apps.shared.db.repositories import (
 from apps.shared.injection import sanitize_and_wrap_untrusted
 from apps.shared.redaction import RedactionSummary, redact_value
 from apps.shared.telemetry import get_logger, trace_mcp_tool_call
+from apps.shared.tool_names import is_read_tool
 
 logger = get_logger(__name__)
 
@@ -61,15 +62,6 @@ _MARKER_APPEND_TOOLS: frozenset[str] = frozenset(
         "github__create_issue",
     }
 )
-
-
-def _is_untrusted_read_tool(tool_name: str) -> bool:
-    return (
-        tool_name.startswith("logs__")
-        or tool_name.startswith("github__get_")
-        or tool_name.startswith("github__list_")
-        or tool_name.startswith("runbooks__")
-    )
 
 
 def _metric_tool_name(downstream: DownstreamClientManager, tool_name: str) -> str:
@@ -177,7 +169,12 @@ async def _peek_idempotency(
         .execution_options(populate_existing=True)
     )
     entry = (await session.execute(stmt)).scalar_one_or_none()
-    if entry is not None and entry.expires_at <= now:
+    if (
+        entry is not None
+        and entry.expires_at <= now
+        and entry.status not in ("unknown", "in_progress")
+    ):
+        # Unsettled writes never expire: they must be reconciled before any retry.
         return None
     return entry
 
@@ -392,6 +389,44 @@ def create_mcp_server(
                 f"Argument canonicalization failed: {exc}",
                 {"tool_name": tool_name},
             )
+
+        # A lost reply may be retried under a fresh key. Continue the caller's identical
+        # unresolved write under its original key instead of executing it a second time.
+        if idempotency_key is not None and not is_read_tool(tool_name):
+            async with session_factory() as session:
+                adopt_now = utc_clock()
+                if (
+                    await _peek_idempotency(
+                        session, principal.tenant_id, idempotency_key, adopt_now
+                    )
+                    is None
+                ):
+                    unresolved = await IdempotencyRepo(session).find_unresolved_write(
+                        principal.tenant_id,
+                        principal.sub,
+                        tool_name,
+                        args_hash,
+                        window_seconds=policy.defaults.idempotency_ttl_seconds,
+                        now=adopt_now,
+                    )
+                    if unresolved is not None and unresolved.idempotency_key != idempotency_key:
+                        await AuditRepo(session).append_event(
+                            tenant_id=principal.tenant_id,
+                            event_type="tool_call",
+                            actor_sub=principal.sub,
+                            correlation_id=correlation_id,
+                            tool_name=tool_name,
+                            args_hash=args_hash,
+                            decision="idempotency_key_adopted",
+                            policy_rule_id=decision.rule_id,
+                            payload={
+                                "requested_idempotency_key": idempotency_key,
+                                "idempotency_key": unresolved.idempotency_key,
+                            },
+                            now=adopt_now,
+                        )
+                        idempotency_key = unresolved.idempotency_key
+                        await session.commit()
 
         dedupe_marker = (
             build_idempotency_marker(
@@ -973,7 +1008,7 @@ def create_mcp_server(
                 ).inc()
 
             # Step 8: Outbound Redaction (write tools), dedupe marker injection, & Downstream I/O
-            is_read = _is_untrusted_read_tool(tool_name)
+            is_read = is_read_tool(tool_name)
             outbound_args = dict(arguments) if is_read else dict(args_redacted)
             if _tool_accepts_tenant_id(tool_entry):
                 outbound_args["tenant_id"] = principal.tenant_id

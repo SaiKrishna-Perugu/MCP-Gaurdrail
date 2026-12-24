@@ -9,7 +9,7 @@ aws_region   = "us-east-1"
 container_image = "123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-guardrail:v0.1.0"
 
 alb_internal        = true
-acm_certificate_arn = ""
+acm_certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/replace-me" # required
 
 db_instance_class        = "db.t4g.medium"
 db_allocated_storage     = 50
@@ -20,6 +20,12 @@ db_multi_az              = true
 
 gateway_desired_count = 2
 worker_desired_count  = 1
+
+# While Redis is disabled, each Gateway task enforces its own rate limit.
+enable_redis = false
+
+# An empty alert_email creates no CloudWatch alarms.
+alert_email = ""
 
 llm_primary_provider  = "anthropic"
 llm_fallback_provider = "gemini"

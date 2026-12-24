@@ -982,6 +982,18 @@ async def test_pg_duplicate_write_unknown_and_github_reconciliation() -> None:
                 arguments=args,
             )
 
+            # Second approval for the later retry with the SAME Idempotency-Key. Request it now:
+            # once the write is unresolved, the same request reports the original outcome.
+            apr_2 = await _request_and_approve(
+                env,
+                agent_token=caller_tok,
+                approver_token=approver_tok,
+                incident_id=inc_id,
+                idempotency_key=f"{idem_key}-fresh-apr",
+                tool_name=tool_name,
+                arguments=args,
+            )
+
             env.github_backend.fault_mode = "after_write"
             async with env.open_mcp(
                 caller_tok,
@@ -1012,17 +1024,6 @@ async def test_pg_duplicate_write_unknown_and_github_reconciliation() -> None:
                     )
                 ).scalar_one()
                 calls_before = budget_before.tool_calls_count
-
-            # Brand-new approved HITL approval before retrying with SAME Idempotency-Key
-            apr_2 = await _request_and_approve(
-                env,
-                agent_token=caller_tok,
-                approver_token=approver_tok,
-                incident_id=inc_id,
-                idempotency_key=f"{idem_key}-fresh-apr",
-                tool_name=tool_name,
-                arguments=args,
-            )
 
             env.github_backend.fault_mode = "none"
             async with env.open_mcp(

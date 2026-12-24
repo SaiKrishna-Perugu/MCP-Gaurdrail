@@ -569,6 +569,39 @@ class IdempotencyRepo:
             return existing.actor_sub != actor_sub
         return False
 
+    async def find_unresolved_write(
+        self,
+        tenant_id: str,
+        actor_sub: str,
+        tool_name: str,
+        args_hash: str,
+        *,
+        window_seconds: int,
+        now: datetime | None = None,
+    ) -> IdempotencyLedger | None:
+        """Return the caller's oldest identical write whose outcome is still unresolved."""
+        current = _utc_now(now)
+        stmt = (
+            sa.select(IdempotencyLedger)
+            .where(
+                IdempotencyLedger.tenant_id == tenant_id,
+                IdempotencyLedger.actor_sub == actor_sub,
+                IdempotencyLedger.tool_name == tool_name,
+                IdempotencyLedger.args_hash == args_hash,
+                IdempotencyLedger.updated_at > current - timedelta(seconds=window_seconds),
+                sa.or_(
+                    IdempotencyLedger.status == "unknown",
+                    sa.and_(
+                        IdempotencyLedger.status == "in_progress",
+                        IdempotencyLedger.lease_expires_at <= current,
+                    ),
+                ),
+            )
+            .order_by(IdempotencyLedger.created_at, IdempotencyLedger.id)
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
     async def claim_or_get(
         self,
         tenant_id: str,
@@ -589,7 +622,13 @@ class IdempotencyRepo:
         current = _utc_now(now)
         lease_expires = current + timedelta(seconds=lease_seconds)
         existing = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
-        if existing is not None and existing.expires_at <= current:
+        if (
+            existing is not None
+            and existing.expires_at <= current
+            and existing.status in ("completed", "failed")
+        ):
+            # Only settled outcomes may expire. An unknown (or abandoned in_progress) write
+            # must be reconciled however old it is, or a retry would silently repeat it.
             await self.session.delete(existing)
             await self.session.flush()
             existing = None
@@ -730,15 +769,18 @@ class IdempotencyRepo:
         response_payload: dict[str, Any],
         now: datetime | None = None,
     ) -> IdempotencyLedger:
-        return await self._update_entry(
-            tenant_id,
-            idempotency_key,
-            now,
-            status="completed",
-            response_payload=response_payload,
-            error_payload=None,
-            lease_expires_at=None,
-        )
+        values: dict[str, Any] = {
+            "status": "completed",
+            "response_payload": response_payload,
+            "error_payload": None,
+            "lease_expires_at": None,
+        }
+        current = _utc_now(now)
+        entry = await self._get_entry(tenant_id, idempotency_key, populate_existing=True)
+        if entry is not None and entry.expires_at <= current:
+            # Settled after its original TTL: grant a fresh replay window of the same length.
+            values["expires_at"] = current + (entry.expires_at - entry.created_at)
+        return await self._update_entry(tenant_id, idempotency_key, current, **values)
 
     async def fail(
         self,
@@ -885,6 +927,7 @@ class IdempotencyRepo:
             "lease_expires_at": lease_expires,
             "error_payload": None,
             "reconcile_attempts": IdempotencyLedger.reconcile_attempts + 1,
+            "expires_at": current + timedelta(seconds=ttl_seconds),
             "updated_at": current,
         }
         if actor_sub is not None:

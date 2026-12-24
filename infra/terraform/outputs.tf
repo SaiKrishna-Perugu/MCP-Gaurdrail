@@ -58,3 +58,13 @@ output "secret_arns" {
     opensearch_password     = aws_secretsmanager_secret.opensearch_password.arn
   }
 }
+
+output "redis_primary_endpoint" {
+  description = "ElastiCache Redis primary endpoint (null when enable_redis=false)."
+  value       = var.enable_redis ? aws_elasticache_replication_group.redis[0].primary_endpoint_address : null
+}
+
+output "redis_url_secret_arn" {
+  description = "Secrets Manager ARN for REDIS_URL (null when enable_redis=false)."
+  value       = var.enable_redis ? aws_secretsmanager_secret.redis_url[0].arn : null
+}

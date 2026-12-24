@@ -25,7 +25,8 @@ mcp_server_min_instances     = 1
 mcp_server_max_instances     = 4
 ready_require_all_downstream = true
 
-# Optional Memorystore for Redis (STANDARD_HA + TLS SERVER_AUTHENTICATION + AUTH).
+# Memorystore for Redis (STANDARD_HA + TLS SERVER_AUTHENTICATION + AUTH). While disabled, each
+# Gateway instance enforces its own rate limit.
 enable_redis         = false
 redis_tier           = "STANDARD_HA"
 redis_memory_size_gb = 1
@@ -34,6 +35,10 @@ redis_auth_enabled   = true
 enable_cloud_nat              = false
 cloud_run_deletion_protection = true
 gateway_allow_unauthenticated = true
+
+# Starts the agent-worker job; an empty alert_email creates no alert policies.
+worker_schedule = "* * * * *"
+alert_email     = ""
 
 llm_primary_provider  = "gemini"
 llm_fallback_provider = "anthropic"

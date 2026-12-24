@@ -1,0 +1,19 @@
+# Sends every alert to the webhook in ALERTMANAGER_WEBHOOK_URL (e.g. a PagerDuty, Opsgenie or
+# chat relay endpoint), critical alerts first.
+route:
+  receiver: operator-webhook
+  group_by: ["alertname"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: operator-webhook
+      group_wait: 0s
+      repeat_interval: 1h
+
+receivers:
+  - name: operator-webhook
+    webhook_configs:
+      - url_file: /tmp/webhook_url
+        send_resolved: true

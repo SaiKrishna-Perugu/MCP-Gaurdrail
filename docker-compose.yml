@@ -371,6 +371,24 @@ services:
         "umask 077 && printf '%s' \"$METRICS_AUTH_TOKEN\" > /tmp/metrics_token && exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus",
       ]
 
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - north_net
+    environment:
+      ALERTMANAGER_WEBHOOK_URL: ${ALERTMANAGER_WEBHOOK_URL:-}
+    volumes:
+      - ./infra/prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    entrypoint:
+      [
+        "/bin/sh",
+        "-c",
+        "umask 077; [ -n \"$$ALERTMANAGER_WEBHOOK_URL\" ] || echo 'WARNING: ALERTMANAGER_WEBHOOK_URL is not set; alerts are only visible at http://127.0.0.1:9093'; printf '%s' \"$${ALERTMANAGER_WEBHOOK_URL:-http://127.0.0.1:9/unset}\" > /tmp/webhook_url && exec /bin/alertmanager --config.file=/etc/alertmanager/alertmanager.yml --storage.path=/alertmanager",
+      ]
+
   jaeger:
     image: jaegertracing/all-in-one:1.63.0
     restart: unless-stopped

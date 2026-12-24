@@ -55,10 +55,19 @@ def test_prometheus_config_and_alerts_yaml() -> None:
         (_REPO_ROOT / "infra" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
     )
     assert prom_cfg["rule_files"] == ["alerts.yml"]
+    targets = prom_cfg["alerting"]["alertmanagers"][0]["static_configs"][0]["targets"]
+    assert targets == ["alertmanager:9093"]
+
+    alertmanager_cfg = yaml.safe_load(
+        (_REPO_ROOT / "infra" / "prometheus" / "alertmanager.yml").read_text(encoding="utf-8")
+    )
+    receivers = {receiver["name"] for receiver in alertmanager_cfg["receivers"]}
+    assert alertmanager_cfg["route"]["receiver"] in receivers
 
     compose = yaml.safe_load((_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     services = compose["services"]
     assert "grafana" not in services
+    assert "alertmanager" in services
     prom_volumes = services["prometheus"]["volumes"]
     assert "./infra/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" in prom_volumes
 

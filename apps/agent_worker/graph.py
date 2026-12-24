@@ -1,6 +1,8 @@
 """Stateful single-agent LangGraph incident triage workflow with isolated HITL interrupt."""
 
+import asyncio
 import uuid
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -10,7 +12,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import interrupt
 
 from apps.agent_worker.llm_adapter import ResilientLLMRouter, synthesize_triage_report
-from apps.agent_worker.mcp_client import McpToolClient
+from apps.agent_worker.mcp_client import McpToolClient, ToolCallResponse
 from apps.agent_worker.state import (
     PendingAction,
     PendingApproval,
@@ -19,6 +21,7 @@ from apps.agent_worker.state import (
 )
 from apps.shared.contracts import TriageReport
 from apps.shared.telemetry import get_logger
+from apps.shared.tool_names import is_read_tool
 
 logger = get_logger(__name__)
 
@@ -26,6 +29,47 @@ _HITL_ERROR_CODES: frozenset[str] = frozenset({"APPROVAL_REQUIRED", "HITL_APPROV
 _TERMINAL_STATUSES: frozenset[str] = frozenset(
     {"completed", "max_steps_reached", "budget_exceeded", "failed"}
 )
+
+# Waits between same-key retries of a write whose outcome is unknown. They outlast the
+# gateway's reconciliation grace (10s) and, in total, its in-progress lease plus grace (70s).
+DEFAULT_OUTCOME_RETRY_DELAYS: tuple[float, ...] = (2.0, 12.0, 30.0, 35.0)
+
+# First-attempt errors that leave it unclear whether the write was applied.
+_UNCERTAIN_WRITE_CODES: frozenset[str] = frozenset(
+    {
+        "DOWNSTREAM_ERROR",
+        "INTERNAL_ERROR",
+        "MCP_TOOL_ERROR",
+        "IDEMPOTENCY_IN_PROGRESS",
+        "IDEMPOTENCY_OUTCOME_UNKNOWN",
+    }
+)
+# Gateway errors that can only follow a reconciliation which found the write was not applied.
+_RECONCILED_NOT_APPLIED_CODES: frozenset[str] = frozenset(
+    {
+        "APPROVAL_NOT_FOUND",
+        "APPROVAL_EXPIRED",
+        "APPROVAL_ALREADY_CONSUMED",
+        "APPROVAL_NOT_APPROVED",
+        "BUDGET_EXCEEDED",
+    }
+)
+
+
+class WriteOutcomeUnknownError(RuntimeError):
+    """A write may or may not have been applied, and bounded reconciliation did not settle it.
+
+    Raised out of the graph so that the checkpoint stays on ``execute_tool``: retrying the run
+    continues the same write under the same idempotency key.
+    """
+
+
+def _is_uncertain(resp: ToolCallResponse) -> bool:
+    return (
+        resp.is_error
+        and resp.error_code in _UNCERTAIN_WRITE_CODES
+        and resp.details.get("write_outcome") != "not_sent"
+    )
 
 
 def _mint_idempotency_key(incident_id: str, step: int) -> str:
@@ -36,6 +80,9 @@ def build_triage_graph(
     mcp_client: McpToolClient,
     llm_router: ResilientLLMRouter,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    *,
+    outcome_retry_delays: Sequence[float] = DEFAULT_OUTCOME_RETRY_DELAYS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> CompiledStateGraph[TriageState, Any, TriageState, TriageState]:
     """Build and compile the single-agent LangGraph triage graph with checkpointing."""
 
@@ -173,6 +220,64 @@ def build_triage_graph(
             "hitl_resolution": None,
         }
 
+    async def _call(state: TriageState, pending: PendingAction) -> ToolCallResponse:
+        return await mcp_client.call_tool(
+            pending.tool_name,
+            pending.arguments,
+            idempotency_key=pending.idempotency_key,
+            approval_id=pending.approval_id,
+            incident_id=state.get("incident_id"),
+            correlation_id=state.get("correlation_id"),
+        )
+
+    async def _call_write(state: TriageState, pending: PendingAction) -> ToolCallResponse:
+        """Execute a write, retrying under the same key until its outcome is known."""
+        uncertain_reason = ""
+        for delay in (0.0, *outcome_retry_delays):
+            if uncertain_reason:
+                logger.warning(
+                    "write_outcome_unknown_retrying",
+                    incident_id=state.get("incident_id"),
+                    tool_name=pending.tool_name,
+                    idempotency_key=pending.idempotency_key,
+                    delay_seconds=delay,
+                    reason=uncertain_reason,
+                )
+                await sleep(delay)
+            try:
+                resp = await _call(state, pending)
+            except Exception as exc:
+                uncertain_reason = str(exc) or exc.__class__.__name__
+                continue
+
+            if _is_uncertain(resp):
+                uncertain_reason = resp.error_message or str(resp.error_code)
+                continue
+            if not uncertain_reason or not resp.is_error:
+                return resp
+            if resp.error_code in _RECONCILED_NOT_APPLIED_CODES:
+                message = f"Write was not applied: {uncertain_reason}"
+                return ToolCallResponse(
+                    tool_name=pending.tool_name,
+                    is_error=True,
+                    error_code="WRITE_NOT_APPLIED",
+                    error_message=message,
+                    payload={"code": "WRITE_NOT_APPLIED", "message": message},
+                )
+            if (
+                resp.error_code in _HITL_ERROR_CODES
+                or resp.error_code == "IDEMPOTENCY_CONFLICT"
+                or resp.details.get("write_outcome") == "not_sent"
+            ):
+                return resp
+            # Anything else (e.g. RATE_LIMITED) says nothing about the earlier attempt.
+
+        raise WriteOutcomeUnknownError(
+            f"Outcome of '{pending.tool_name}' is unknown "
+            f"(idempotency_key={pending.idempotency_key}); verify it downstream before "
+            f"repeating the write. Last error: {uncertain_reason}"
+        )
+
     async def execute_tool(state: TriageState) -> dict[str, Any]:
         raw_pending = state.get("pending_action")
         if not raw_pending:
@@ -184,14 +289,12 @@ def build_triage_graph(
 
         pending = PendingAction.model_validate(raw_pending)
         try:
-            resp = await mcp_client.call_tool(
-                pending.tool_name,
-                pending.arguments,
-                idempotency_key=pending.idempotency_key,
-                approval_id=pending.approval_id,
-                incident_id=state.get("incident_id"),
-                correlation_id=state.get("correlation_id"),
-            )
+            if is_read_tool(pending.tool_name):
+                resp = await _call(state, pending)
+            else:
+                resp = await _call_write(state, pending)
+        except WriteOutcomeUnknownError:
+            raise
         except Exception as exc:
             obs = ToolObservation(
                 step=int(state.get("step_count", 0)),
