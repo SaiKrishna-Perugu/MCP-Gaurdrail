@@ -203,3 +203,12 @@ def test_cloud_run_services_choose_their_cpu_billing() -> None:
 def test_cloud_run_callers_avoid_reserved_health_path() -> None:
     for path in ("scripts/deploy_gcp.ps1", "apps/gateway/downstream/client.py"):
         assert "/healthz" not in (REPO_ROOT / path).read_text(encoding="utf-8")
+
+
+def test_gateway_uses_its_own_database_login() -> None:
+    cloudrun = (REPO_ROOT / "infra" / "terraform-gcp" / "cloudrun.tf").read_text(encoding="utf-8")
+    gateway = cloudrun.split('resource "google_cloud_run_v2_service" "gateway"')[1]
+    gateway = gateway.split('\nresource "')[0]
+    assert 'name = "DATABASE_URL"' in gateway
+    assert "secret.gateway_database_url." in gateway
+    assert "runbooks_database_url" not in gateway

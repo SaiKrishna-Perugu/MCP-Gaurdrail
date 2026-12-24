@@ -60,18 +60,13 @@ variable "cloudsql_availability_type" {
 }
 
 variable "cloudsql_retained_backups" {
-  description = "Number of automated Cloud SQL backups to retain (1..365)."
+  description = "Number of automated Cloud SQL backups to retain (7..365)."
   type        = number
   default     = 14
 
   validation {
-    condition     = var.cloudsql_retained_backups >= 1 && var.cloudsql_retained_backups <= 365
-    error_message = "cloudsql_retained_backups must be between 1 and 365."
-  }
-
-  validation {
-    condition     = var.cloudsql_retained_backups >= 7
-    error_message = "cloudsql_retained_backups must be at least 7: Cloud SQL rejects fewer backups than days of transaction logs (7)."
+    condition     = var.cloudsql_retained_backups >= 7 && var.cloudsql_retained_backups <= 365
+    error_message = "cloudsql_retained_backups must be between 7 and 365: Cloud SQL rejects fewer backups than days of transaction logs (7)."
   }
 }
 

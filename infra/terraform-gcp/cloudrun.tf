@@ -686,10 +686,10 @@ resource "google_cloud_run_v2_service" "gateway" {
         }
       }
       env {
-        name = "RUNBOOKS_DATABASE_URL"
+        name = "DATABASE_URL"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.runbooks_database_url.secret_id
+            secret  = google_secret_manager_secret.gateway_database_url.secret_id
             version = "latest"
           }
         }
