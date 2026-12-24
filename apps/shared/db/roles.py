@@ -336,6 +336,63 @@ async def apply_post_migration_grants(
     return applied
 
 
+def build_checkpoint_grant_statements(
+    *, checkpoint_database: str = "mcp_checkpoint", checkpoint_role: str = "mcp_checkpoint"
+) -> list[str]:
+    """Build the grants the agent worker needs to own its checkpoint tables, and nothing more."""
+    db = psycopg_sql.Identifier(validate_sql_identifier(checkpoint_database, "checkpoint_database"))
+    cp = psycopg_sql.Identifier(validate_sql_identifier(checkpoint_role, "checkpoint_role"))
+    return [
+        psycopg_sql.SQL(stmt).format(db=db, cp=cp).as_string(None)
+        for stmt in (
+            "REVOKE ALL ON DATABASE {db} FROM PUBLIC;",
+            "GRANT CONNECT ON DATABASE {db} TO {cp};",
+            "GRANT USAGE, CREATE ON SCHEMA public TO {cp};",
+        )
+    ]
+
+
+async def apply_checkpoint_grants(
+    database_url: str,
+    *,
+    checkpoint_database: str = "mcp_checkpoint",
+    checkpoint_role: str = "mcp_checkpoint",
+) -> int:
+    """Grant checkpoint access when that database shares this server and we administer it."""
+    parsed_url = make_url(database_url)
+    if parsed_url.get_backend_name() == "sqlite":
+        return 0
+    statements = build_checkpoint_grant_statements(
+        checkpoint_database=checkpoint_database, checkpoint_role=checkpoint_role
+    )
+
+    engine = create_async_engine(database_url, poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            administered = await conn.scalar(
+                sa.text(
+                    "SELECT pg_has_role(d.datdba, 'USAGE') FROM pg_database d, pg_roles r "
+                    "WHERE d.datname = :db AND r.rolname = :role"
+                ),
+                {"db": checkpoint_database, "role": checkpoint_role},
+            )
+    finally:
+        await engine.dispose()
+    if not administered:
+        return 0
+
+    checkpoint_engine = create_async_engine(
+        parsed_url.set(database=checkpoint_database), poolclass=NullPool
+    )
+    try:
+        async with checkpoint_engine.begin() as conn:
+            for stmt_sql in statements:
+                await conn.exec_driver_sql(stmt_sql)
+    finally:
+        await checkpoint_engine.dispose()
+    return len(statements)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for applying or printing least-privilege PostgreSQL grants."""
     parser = argparse.ArgumentParser(
@@ -381,6 +438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             checkpoint_role=args.checkpoint_role,
         )
     )
+    applied += asyncio.run(apply_checkpoint_grants(db_url, checkpoint_role=args.checkpoint_role))
     print(f"Applied {applied} least-privilege grant statements.")
     return 0
 

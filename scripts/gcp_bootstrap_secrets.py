@@ -341,6 +341,36 @@ def ensure_cloudsql_user(
         )
 
 
+def restrict_cloudsql_user(
+    *, instance: str, user: str, project_id: str, gcloud_bin: str | None = None
+) -> None:
+    """Remove cloudsqlsuperuser, which Cloud SQL gives every new user, from a runtime login."""
+    bin_path = gcloud_bin or _resolve_gcloud_bin()
+    safe_user = _validate_sql_identifier(user, "db_user")
+    proc = subprocess.run(  # noqa: S603
+        [
+            bin_path,
+            "sql",
+            "users",
+            "assign-roles",
+            safe_user,
+            "--instance",
+            _validate_identifier(instance, "cloudsql_instance"),
+            "--project",
+            _validate_identifier(project_id, "project_id"),
+            "--type=BUILT_IN",
+            "--revoke-existing-roles",
+            "--quiet",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to restrict Cloud SQL user {safe_user!r}: {proc.stderr}")
+    print(f"[ok] Removed admin role from Cloud SQL user: {safe_user}")
+
+
 def bootstrap_secrets(
     *,
     project_id: str,
@@ -477,6 +507,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-existing", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--emit-sql-hardening", action="store_true")
+    parser.add_argument(
+        "--restrict-db-users",
+        action="store_true",
+        help="Remove cloudsqlsuperuser from the runtime logins. Run after migrations, which "
+        "grant the access those logins need.",
+    )
 
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -494,6 +530,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.project_id:
         parser.error("--project-id is required unless running --emit-sql-hardening alone")
+    if args.restrict_db_users:
+        if not args.cloudsql_instance:
+            parser.error("--restrict-db-users requires --cloudsql-instance")
+        runtime_users = [args.gateway_db_user, args.runbooks_db_user]
+        # On its own instance the checkpoint login has no other data to reach, and migrations
+        # cannot grant it access there.
+        if not args.checkpoint_cloudsql_instance:
+            runtime_users.append(args.checkpoint_db_user)
+        for db_user in runtime_users:
+            restrict_cloudsql_user(
+                instance=args.cloudsql_instance, user=db_user, project_id=args.project_id
+            )
+        return 0
     if not args.gateway_db_host:
         parser.error("--gateway-db-host is required unless running --emit-sql-hardening alone")
 

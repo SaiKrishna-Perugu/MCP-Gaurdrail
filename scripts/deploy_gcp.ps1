@@ -8,7 +8,7 @@
       3. Builds & pushes container image to Artifact Registry (unless -SkipBuild)
       4. Bootstraps Secret Manager versions via scripts/gcp_bootstrap_secrets.py
       5. Terraform Stage 2: Alembic Cloud Run v2 migrate job
-      6. Executes Alembic migration job (`gcloud run jobs execute ... --wait`)
+      6. Executes Alembic migration job, then removes the admin role from the runtime DB logins
       7. Terraform Stage 3: Full apply (Cloud Run services + agent-worker job)
       8. Runs live HTTPS smoke tests against /health and /ui
 
@@ -177,18 +177,17 @@ finally {
 }
 
 Write-Host "==> [4/8] Bootstrapping Secret Manager versions (never written to disk)..." -ForegroundColor Cyan
+$InstanceArgs = @("--cloudsql-instance", "$NamePrefix-pg16")
+if ($CheckpointDbIp -ne $GatewayDbIp) {
+    $InstanceArgs += @("--checkpoint-cloudsql-instance", "$NamePrefix-checkpoint-pg16")
+}
 & uv run python (Join-Path $RepoRoot "scripts\gcp_bootstrap_secrets.py") `
     --project-id $ProjectId `
     --prefix $NamePrefix `
-    --cloudsql-instance "$NamePrefix-pg16" `
     --gateway-db-host $GatewayDbIp `
     --checkpoint-db-host $CheckpointDbIp `
-    --skip-existing
+    --skip-existing @InstanceArgs
 Assert-LastExitCode "gcp_bootstrap_secrets.py"
-
-Write-Host "==> Note: Ensure Cloud SQL roles (mcp_gateway, mcp_checkpoint) exist and run SQL hardening:" -ForegroundColor Yellow
-& uv run python (Join-Path $RepoRoot "scripts\gcp_bootstrap_secrets.py") --emit-sql-hardening
-Assert-LastExitCode "gcp_bootstrap_secrets.py --emit-sql-hardening"
 
 Write-Host "==> [5/8] Terraform Stage 2 apply (Alembic migrate Cloud Run Job)..." -ForegroundColor Cyan
 $MigrateVars = @("-var=enable_migrate_job=true", "-var=enable_cloud_run_services=false")
@@ -200,6 +199,10 @@ Invoke-Terraform -TfArgs (@("apply") + $CommonVars + $MigrateVars + $ApproveFlag
 Write-Host "==> [6/8] Executing Alembic database migration job..." -ForegroundColor Cyan
 & gcloud run jobs execute "$NamePrefix-migrate" --region $Region --project $ProjectId --wait
 Assert-LastExitCode "gcloud run jobs execute migrate"
+
+Write-Host "    Removing the Cloud SQL admin role from the runtime database logins..." -ForegroundColor Cyan
+& uv run python (Join-Path $RepoRoot "scripts\gcp_bootstrap_secrets.py") --restrict-db-users --project-id $ProjectId @InstanceArgs
+Assert-LastExitCode "gcp_bootstrap_secrets.py --restrict-db-users"
 
 Write-Host "==> [7/8] Terraform Stage 3 full apply (Cloud Run services + agent-worker job)..." -ForegroundColor Cyan
 Invoke-Terraform -TfArgs (@("apply") + $CommonVars + @("-var=enable_migrate_job=true", "-var=enable_cloud_run_services=true") + $ApproveFlag)

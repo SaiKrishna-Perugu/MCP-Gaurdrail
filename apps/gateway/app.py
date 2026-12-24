@@ -499,10 +499,13 @@ def create_gateway_app(
             if tracing_enabled:
                 shutdown_tracing()
 
+    # /docs, /redoc and /openapi.json need no login, so production does not serve them.
+    is_production = cfg.ENVIRONMENT.strip().lower() == "production"
     app = FastAPI(
         title="MCP Guardrail Gateway",
         version="0.1.0",
         lifespan=lifespan,
+        openapi_url=None if is_production else "/openapi.json",
     )
     app.state.session_factory = active_session_factory
     app.state.downstream = downstream

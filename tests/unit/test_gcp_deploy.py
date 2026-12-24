@@ -191,7 +191,8 @@ def test_rerun_keeps_database_passwords_that_match_the_kept_secrets(
 
 def test_first_deploy_creates_every_database_user() -> None:
     script = (REPO_ROOT / "scripts" / "deploy_gcp.ps1").read_text(encoding="utf-8")
-    assert '--cloudsql-instance "$NamePrefix-pg16"' in script
+    assert '"--cloudsql-instance", "$NamePrefix-pg16"' in script
+    assert script.count("@InstanceArgs") == 2
 
 
 def test_cloud_run_services_choose_their_cpu_billing() -> None:
@@ -212,3 +213,23 @@ def test_gateway_uses_its_own_database_login() -> None:
     assert 'name = "DATABASE_URL"' in gateway
     assert "secret.gateway_database_url." in gateway
     assert "runbooks_database_url" not in gateway
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected"),
+    [
+        ([], ["mcp_gateway", "mcp_runbooks", "mcp_checkpoint"]),
+        (["--checkpoint-cloudsql-instance", "cp-pg16"], ["mcp_gateway", "mcp_runbooks"]),
+    ],
+)
+def test_restrict_db_users_covers_runtime_logins_but_not_migrations(
+    monkeypatch: pytest.MonkeyPatch, extra_args: list[str], expected: list[str]
+) -> None:
+    users: list[str] = []
+    monkeypatch.setattr(
+        "scripts.gcp_bootstrap_secrets.restrict_cloudsql_user",
+        lambda *, user, **_kwargs: users.append(user),
+    )
+    args = ["--restrict-db-users", "--project-id", "demo", "--cloudsql-instance", "pg16"]
+    assert main([*args, *extra_args]) == 0
+    assert users == expected

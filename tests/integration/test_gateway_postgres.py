@@ -82,7 +82,7 @@ from apps.shared.db.repositories import (
     RunbookRepo,
     TokenRevocationRepo,
 )
-from apps.shared.db.roles import apply_post_migration_grants
+from apps.shared.db.roles import apply_checkpoint_grants, apply_post_migration_grants
 from scripts.dr_drill import export_backup, restore_backup, verify_all_audit_chains
 from tests.conftest import (
     TEST_GITHUB_TOKEN,
@@ -2704,6 +2704,62 @@ def _assert_pg_insufficient_privilege(exc: DBAPIError) -> None:
     assert sqlstate == "42501" or "InsufficientPrivilege" in type(orig).__name__, (
         f"Expected PostgreSQL InsufficientPrivilegeError (42501), got {type(orig).__name__}: {orig}"
     )
+
+
+async def test_pg_checkpoint_grants_are_enough_and_private() -> None:
+    async with isolated_postgres_db() as pg_db:
+        suffix = uuid.uuid4().hex[:8]
+        cp_role, other_role = f"mcp_cp_{suffix}", f"mcp_other_{suffix}"
+        role_password = f"PgRoleTest_{uuid.uuid4().hex}_1!"
+        try:
+            async with pg_db.engine.begin() as conn:
+                await conn.exec_driver_sql("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+                for role in (cp_role, other_role):
+                    await conn.exec_driver_sql(
+                        psycopg_sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}")
+                        .format(psycopg_sql.Identifier(role), psycopg_sql.Literal(role_password))
+                        .as_string(None)
+                    )
+
+            absent = await apply_checkpoint_grants(
+                pg_db.url, checkpoint_database="mcp_not_here", checkpoint_role=cp_role
+            )
+            assert absent == 0
+            applied = await apply_checkpoint_grants(
+                pg_db.url, checkpoint_database=pg_db.db_name, checkpoint_role=cp_role
+            )
+            assert applied == 3
+
+            def url(role: str) -> str:
+                return (
+                    make_url(pg_db.url)
+                    .set(username=role, password=role_password)
+                    .render_as_string(hide_password=False)
+                )
+
+            cp_engine = create_async_db_engine(url(cp_role))
+            try:
+                async with cp_engine.begin() as conn:
+                    await conn.exec_driver_sql("CREATE TABLE cp_probe (id int)")
+                    await conn.exec_driver_sql("INSERT INTO cp_probe VALUES (1)")
+            finally:
+                await cp_engine.dispose()
+
+            other_engine = create_async_db_engine(url(other_role))
+            try:
+                with pytest.raises(Exception, match="permission denied for database"):
+                    async with other_engine.connect():
+                        pass
+            finally:
+                await other_engine.dispose()
+        finally:
+            async with pg_db.engine.begin() as conn:
+                for role in (cp_role, other_role):
+                    ident = psycopg_sql.Identifier(role)
+                    for stmt in ("DROP OWNED BY {}", "DROP ROLE IF EXISTS {}"):
+                        await conn.exec_driver_sql(
+                            psycopg_sql.SQL(stmt).format(ident).as_string(None)
+                        )
 
 
 async def test_pg_least_privilege_db_roles_enforced() -> None:
