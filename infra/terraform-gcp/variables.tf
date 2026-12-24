@@ -68,6 +68,11 @@ variable "cloudsql_retained_backups" {
     condition     = var.cloudsql_retained_backups >= 1 && var.cloudsql_retained_backups <= 365
     error_message = "cloudsql_retained_backups must be between 1 and 365."
   }
+
+  validation {
+    condition     = var.cloudsql_retained_backups >= 7
+    error_message = "cloudsql_retained_backups must be at least 7: Cloud SQL rejects fewer backups than days of transaction logs (7)."
+  }
 }
 
 variable "cloudsql_deletion_protection" {

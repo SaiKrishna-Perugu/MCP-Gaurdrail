@@ -4,7 +4,7 @@
 cloudsql_tier                = "db-f1-micro"
 cloudsql_disk_gb             = 10
 cloudsql_availability_type   = "ZONAL"
-cloudsql_retained_backups    = 3
+cloudsql_retained_backups    = 7
 cloudsql_deletion_protection = false
 
 # db-f1-micro allows few database connections, so each service stays at one instance.
