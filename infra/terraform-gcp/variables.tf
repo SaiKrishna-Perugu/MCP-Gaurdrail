@@ -322,3 +322,9 @@ variable "audit_worm_lock_retention_policy" {
   type        = bool
   default     = false
 }
+
+variable "audit_worm_log_bucket" {
+  description = "Optional dedicated GCS bucket name for audit WORM bucket access logs (defaults to self-logging under access-logs/)."
+  type        = string
+  default     = ""
+}

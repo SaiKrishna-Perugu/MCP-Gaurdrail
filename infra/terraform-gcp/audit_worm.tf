@@ -18,6 +18,11 @@ resource "google_storage_bucket" "audit_worm" {
     is_locked        = var.audit_worm_lock_retention_policy
   }
 
+  logging {
+    log_bucket        = var.audit_worm_log_bucket != "" ? var.audit_worm_log_bucket : "${local.name_prefix}-audit-worm-${data.google_project.current.number}"
+    log_object_prefix = "access-logs/"
+  }
+
   depends_on = [google_project_service.apis["storage.googleapis.com"]]
 }
 
