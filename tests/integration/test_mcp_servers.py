@@ -114,9 +114,10 @@ async def test_healthz_unauthenticated_and_mcp_auth_enforced(
                 base_url="http://testserver",
             ) as client,
         ):
-            health_resp = await client.get("/healthz")
-            assert health_resp.status_code == 200
-            assert health_resp.json() == {"status": "ok", "service": service_name}
+            for health_path in ("/health", "/healthz"):
+                health_resp = await client.get(health_path)
+                assert health_resp.status_code == 200
+                assert health_resp.json() == {"status": "ok", "service": service_name}
 
             # Missing service token on /mcp and /mcp/* subpath
             for path in ("/mcp", "/mcp/subpath"):

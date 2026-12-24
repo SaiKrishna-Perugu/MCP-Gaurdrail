@@ -300,8 +300,7 @@ def ensure_cloudsql_user(
             safe_instance,
             "--project",
             safe_project,
-            "--password",
-            password,
+            f"--password={password}",
             "--quiet",
         ],
         check=False,
@@ -327,8 +326,7 @@ def ensure_cloudsql_user(
             safe_instance,
             "--project",
             safe_project,
-            "--password",
-            password,
+            f"--password={password}",
             "--quiet",
         ],
         check=False,
@@ -379,6 +377,18 @@ def bootstrap_secrets(
         environ=environ,
     )
 
+    active_push = push_fn or (
+        lambda name, val, proj: push_secret_version(name, val, project_id=proj)
+    )
+    active_exists = exists_fn or (
+        lambda name, proj: secret_has_enabled_version(name, project_id=proj)
+    )
+    skipped = {
+        name
+        for name in payloads
+        if skip_existing and not dry_run and active_exists(name, safe_project)
+    }
+
     if cloudsql_instance and not dry_run:
         from urllib.parse import unquote_plus, urlsplit
 
@@ -387,7 +397,11 @@ def bootstrap_secrets(
             ("gateway-database-url", gateway_db_user),
             ("runbooks-database-url", runbooks_db_user),
         ):
-            dsn = payloads[f"{safe_prefix}-{secret_suffix}"]
+            secret_name = f"{safe_prefix}-{secret_suffix}"
+            if secret_name in skipped:
+                # The kept secret holds the current password; a reset would lock the app out.
+                continue
+            dsn = payloads[secret_name]
             db_pass = unquote_plus(urlsplit(dsn).password or "")
             ensure_cloudsql_user(
                 instance=cloudsql_instance,
@@ -397,27 +411,21 @@ def bootstrap_secrets(
             )
             print(f"[ok] Provisioned Cloud SQL user: {db_user} on {cloudsql_instance}")
 
-        cp_dsn = payloads[f"{safe_prefix}-checkpoint-database-url"]
-        cp_pass = unquote_plus(urlsplit(cp_dsn).password or "")
-        cp_inst = checkpoint_cloudsql_instance or cloudsql_instance
-        ensure_cloudsql_user(
-            instance=cp_inst,
-            user=checkpoint_db_user,
-            password=cp_pass,
-            project_id=safe_project,
-        )
-        print(f"[ok] Provisioned Cloud SQL user: {checkpoint_db_user} on {cp_inst}")
-
-    active_push = push_fn or (
-        lambda name, val, proj: push_secret_version(name, val, project_id=proj)
-    )
-    active_exists = exists_fn or (
-        lambda name, proj: secret_has_enabled_version(name, project_id=proj)
-    )
+        cp_secret = f"{safe_prefix}-checkpoint-database-url"
+        if cp_secret not in skipped:
+            cp_pass = unquote_plus(urlsplit(payloads[cp_secret]).password or "")
+            cp_inst = checkpoint_cloudsql_instance or cloudsql_instance
+            ensure_cloudsql_user(
+                instance=cp_inst,
+                user=checkpoint_db_user,
+                password=cp_pass,
+                project_id=safe_project,
+            )
+            print(f"[ok] Provisioned Cloud SQL user: {checkpoint_db_user} on {cp_inst}")
 
     updated: list[str] = []
     for secret_name, secret_value in payloads.items():
-        if skip_existing and not dry_run and active_exists(secret_name, safe_project):
+        if secret_name in skipped:
             print(f"[skip] Secret already has an enabled version: {secret_name}")
             continue
         if dry_run:

@@ -425,7 +425,7 @@ async def test_check_readiness_attaches_gcp_id_token_and_never_service_token(
     healthz_headers: list[dict[str, str]] = []
 
     async def _recording_asgi(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope.get("path") == "/healthz":
+        if scope["type"] == "http" and scope.get("path") == "/health":
             raw_headers = {
                 k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])
             }

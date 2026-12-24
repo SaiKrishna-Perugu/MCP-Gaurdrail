@@ -184,6 +184,8 @@ def build_tool_server_app(
 
     mcp_asgi_app = mcp.streamable_http_app()
     routes = [
+        # Cloud Run reserves some paths ending in "z", so remote callers use /health.
+        Route("/health", endpoint=healthz, methods=["GET"]),
         Route("/healthz", endpoint=healthz, methods=["GET"]),
         *(extra_routes or []),
         Mount("/mcp", app=mcp_asgi_app),

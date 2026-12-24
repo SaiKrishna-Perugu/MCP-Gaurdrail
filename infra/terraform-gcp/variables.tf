@@ -98,6 +98,12 @@ variable "gateway_max_instances" {
   }
 }
 
+variable "gateway_cpu_always_allocated" {
+  description = "Bill the Gateway for its whole lifetime so background cleanup also runs between requests. Set false to pay only while requests are served."
+  type        = bool
+  default     = true
+}
+
 variable "mcp_server_min_instances" {
   description = "Minimum Cloud Run v2 instance count for each south MCP server (1 for prod HA, 0 for dev)."
   type        = number

@@ -99,6 +99,7 @@ resource "google_cloud_run_v2_service" "logs_server" {
       }
 
       resources {
+        cpu_idle = true
         limits = {
           cpu    = "1"
           memory = "512Mi"
@@ -271,6 +272,7 @@ resource "google_cloud_run_v2_service" "github_server" {
       }
 
       resources {
+        cpu_idle = true
         limits = {
           cpu    = "1"
           memory = "512Mi"
@@ -398,6 +400,7 @@ resource "google_cloud_run_v2_service" "runbooks_server" {
       }
 
       resources {
+        cpu_idle = true
         limits = {
           cpu    = "1"
           memory = "512Mi"
@@ -515,6 +518,7 @@ resource "google_cloud_run_v2_service" "gateway" {
       }
 
       resources {
+        cpu_idle = !var.gateway_cpu_always_allocated
         limits = {
           cpu    = "1"
           memory = "1Gi"
