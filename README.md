@@ -549,7 +549,7 @@ uv run python scripts/hitl_demo.py --mode live --gateway-url http://127.0.0.1:80
 
 ### 5.3 Full Docker Compose Stack, Control Plane UI & Jaeger Tracing
 
-Start all 10 isolated services (`postgres`, `migrate`, `logs-server`, `github-server`, `runbooks-server`, `gateway`, `checkpoint-postgres`, `agent-worker`, `prometheus`, `jaeger`):
+Start all 12 isolated services (`postgres`, `migrate`, `redis`, `logs-server`, `github-server`, `runbooks-server`, `gateway`, `checkpoint-postgres`, `agent-worker`, `prometheus`, `alertmanager`, `jaeger`):
 
 ```bash
 docker compose up --build -d
@@ -560,13 +560,15 @@ docker compose ps
 | :--- | :--- | :--- | :--- | :--- |
 | `postgres` | `pgvector/pgvector:pg16` | `south_net` | None | `pg_isready`; stores Gateway ledgers + `runbook_chunks`. |
 | `migrate` | Local `Dockerfile` | `south_net` | None | Runs `alembic upgrade head` once and exits `0`. |
+| `redis` | `redis:7-alpine` | `south_net` | None | Optional shared rate-limit and circuit-breaker store (`RATE_LIMIT_BACKEND=redis`). |
 | `logs-server` | Local `Dockerfile` | `south_net` | None (`:8001` internal) | `GET /healthz`; observability MCP server (`LOGS_BACKEND`, no OTLP env). |
 | `github-server` | Local `Dockerfile` | `south_net` | None (`:8002` internal) | `GET /healthz`; GitHub MCP server (`GITHUB_BACKEND`, no OTLP env). |
 | `runbooks-server` | Local `Dockerfile` | `south_net` | None (`:8003` internal) | `GET /healthz`; auto-seeds 5 `DEFAULT_RUNBOOKS` on startup (no OTLP env). |
 | `gateway` | Local `Dockerfile` | `north_net`, `south_net` | `8000:8000` | `GET /healthz`; bridges planes, enforces `/mcp` + `/v1/*` + `/ui`, exports OTLP traces to `jaeger`. |
 | `checkpoint-postgres` | `postgres:16-alpine` | `north_net` | None | `pg_isready`; isolated LangGraph state store for `agent-worker`. |
-| `agent-worker` | Local `Dockerfile` | `north_net` | None | Standby worker container invoked via `docker compose exec`; injects `traceparent` & exports OTLP traces. |
+| `agent-worker` | Local `Dockerfile` | `north_net` | None | Runs the job-queue daemon (`worker serve`), and accepts one-off runs via `docker compose exec`; injects `traceparent` & exports OTLP traces. |
 | `prometheus` | `prom/prometheus:v2.55.1` | `north_net` | `9090:9090` | Scrapes `gateway:8000/metrics` every `15s`. |
+| `alertmanager` | `prom/alertmanager:v0.27.0` | `north_net` | `127.0.0.1:9093` | Sends Prometheus alerts to `ALERTMANAGER_WEBHOOK_URL`. |
 | `jaeger` | `jaegertracing/all-in-one:1.63.0` | `north_net` | `16686:16686` | Receives OTLP/HTTP traces (`:4318`, `COLLECTOR_OTLP_ENABLED=true`) from `gateway` and `agent-worker` only. |
 
 > **Port Defaults Note:** Inside `docker-compose.yml`, Terraform, and server `__main__` blocks, south servers bind ports `8001` (`logs-server`), `8002` (`github-server`), and `8003` (`runbooks-server`). In [`apps/shared/config.py`](apps/shared/config.py), `GatewaySettings` defaults `MCP_LOGS_URL`, `MCP_GITHUB_URL`, and `MCP_RUNBOOKS_URL` to `http://localhost:8101/mcp`, `8102/mcp`, and `8103/mcp` for local non-Compose runs; `docker-compose.yml` explicitly overrides them to `http://logs-server:8001/mcp`, `http://github-server:8002/mcp`, and `http://runbooks-server:8003/mcp`.
