@@ -173,7 +173,7 @@ variable "separate_checkpoint_instance" {
 }
 
 variable "enable_cloud_nat" {
-  description = "Provision Cloud Router and Cloud NAT for outbound internet egress from VPC subnets (required for live SaaS connectors)."
+  description = "Provision Cloud Router and Cloud NAT for outbound internet access from the VPC. Only the gateway, runbooks server and migration job send all traffic through the VPC; the GitHub and logs servers reach the internet without it."
   type        = bool
   default     = false
 }
