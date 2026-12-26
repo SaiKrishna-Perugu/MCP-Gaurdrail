@@ -1028,7 +1028,7 @@ def create_mcp_server(
             except GuardrailError as exc:
                 write_outcome = str(exc.details.get("write_outcome") or "unknown")
                 if idempotency_key is not None:
-                    if not is_read and write_outcome != "not_sent":
+                    if not is_read and write_outcome not in {"not_sent", "rejected"}:
                         await idem_repo.mark_unknown(
                             principal.tenant_id,
                             idempotency_key,

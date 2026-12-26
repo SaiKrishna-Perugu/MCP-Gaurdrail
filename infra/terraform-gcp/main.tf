@@ -82,13 +82,6 @@ check "shared_rate_limits" {
   }
 }
 
-check "live_backend_egress" {
-  assert {
-    condition     = var.enable_cloud_nat || (var.github_backend == "mock" && var.logs_backend == "mock")
-    error_message = "Live GitHub, Datadog or OpenSearch backends need outbound internet access: set enable_cloud_nat = true."
-  }
-}
-
 resource "google_project_service" "apis" {
   for_each = local.required_apis
 

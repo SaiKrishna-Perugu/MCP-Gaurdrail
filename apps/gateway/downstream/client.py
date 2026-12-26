@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
@@ -150,6 +151,20 @@ def _extract_call_tool_payload(result: types.CallToolResult) -> Any:
     if text_blocks:
         return {"texts": text_blocks}
     return {}
+
+
+# Upstream answers that mean the request was refused, so a write was certainly not applied.
+# Timeouts, rate limits and 5xx are left out: they do not settle the outcome.
+_REJECTED_STATUSES = frozenset({"400", "401", "403", "404", "405", "409", "410", "422"})
+# Anchored at the start, because the rest of the message quotes the upstream response body.
+_UPSTREAM_STATUS_RE = re.compile(
+    r"Error executing tool \w+: \w+ \w+: (?:upstream HTTP |resource not found \(HTTP )(\d{3})\b"
+)
+
+
+def _write_outcome_from_error(message: str) -> str:
+    match = _UPSTREAM_STATUS_RE.match(message)
+    return "rejected" if match and match.group(1) in _REJECTED_STATUSES else "unknown"
 
 
 def _extract_error_message(result: types.CallToolResult) -> str:
@@ -528,14 +543,15 @@ class DownstreamClientManager:
         self._sync_breaker_metric(entry.server_name, breaker)
 
         if result.isError:
+            error_message = _extract_error_message(result)
             raise GuardrailError(
                 ErrorCode.DOWNSTREAM_ERROR,
-                _extract_error_message(result),
+                error_message,
                 status_code=502,
                 details={
                     "server": entry.server_name,
                     "tool_name": qualified_name,
-                    "write_outcome": "unknown",
+                    "write_outcome": _write_outcome_from_error(error_message),
                 },
             )
 
