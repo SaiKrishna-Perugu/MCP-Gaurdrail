@@ -10,6 +10,7 @@ from apps.agent_worker.llm_adapter import LLMDecision
 from apps.agent_worker.mcp_client import ToolCallResponse
 from apps.agent_worker.state import TriageInput, TriageRunResult
 from apps.agent_worker.worker import TriageAgentWorker
+from apps.gateway.downstream.client import _write_outcome_from_error
 from apps.mcp_servers.github_server.backends import LiveGitHubBackend
 from apps.shared.contracts import ErrorCode, GuardrailError
 from tests.conftest import GatewayTestEnv
@@ -318,3 +319,48 @@ async def test_pr_diff_reports_no_head_when_it_never_settles() -> None:
     heads = [c * 40 for c in "abcdef"]
     diff = await _live_backend(heads).get_pr_diff("acme/payments-api", 42)
     assert diff["head_sha"] is None
+
+
+async def test_refused_write_reports_the_reason_without_retrying(
+    gateway_env: GatewayTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = gateway_env
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("github post_pr_comment: upstream HTTP 403: not accessible by token")
+
+    client = _Gateway(env)
+    worker = _worker(env, client)
+    paused = await worker.start_triage(_triage_input(await _create_incident(env)))
+    assert paused.pending_approval is not None
+    approval_id = paused.pending_approval.approval_id
+    await _approve(env, approval_id)
+    first_key = client.keys[0]
+    monkeypatch.setattr(env.github_store, "post_pr_comment", refuse)
+    monkeypatch.setattr(env.github_store, "create_issue", refuse)
+    result = await worker.resume_hitl(paused.thread_id, "approved", approval_id)
+
+    refused = result.tool_history[0]
+    assert refused.error_code == "DOWNSTREAM_ERROR"
+    assert "HTTP 403" in str(refused.error_message)
+    assert client.keys.count(first_key) == 2  # the approval request and a single attempt
+    assert env.github_store.mutations == []
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        ("upstream HTTP 422: x", "rejected"),
+        ("resource not found (HTTP 404)", "rejected"),
+        ("upstream HTTP 502: x", "unknown"),
+        ("upstream rate limit exceeded (HTTP 403)", "unknown"),
+        ("upstream request failed (ReadTimeout)", "unknown"),
+        (
+            "upstream HTTP 500: Error executing tool x: github x: upstream HTTP 403",
+            "unknown",
+        ),
+    ],
+)
+def test_only_clear_refusals_settle_a_write(error: str, outcome: str) -> None:
+    message = f"Error executing tool create_issue: github create_issue: {error}"
+    assert _write_outcome_from_error(message) == outcome

@@ -44,6 +44,8 @@ _UNCERTAIN_WRITE_CODES: frozenset[str] = frozenset(
         "IDEMPOTENCY_OUTCOME_UNKNOWN",
     }
 )
+# Outcomes the gateway reports when the write certainly did not happen.
+_NOT_APPLIED_OUTCOMES: frozenset[str] = frozenset({"not_sent", "rejected"})
 # Gateway errors that can only follow a reconciliation which found the write was not applied.
 _RECONCILED_NOT_APPLIED_CODES: frozenset[str] = frozenset(
     {
@@ -68,7 +70,7 @@ def _is_uncertain(resp: ToolCallResponse) -> bool:
     return (
         resp.is_error
         and resp.error_code in _UNCERTAIN_WRITE_CODES
-        and resp.details.get("write_outcome") != "not_sent"
+        and resp.details.get("write_outcome") not in _NOT_APPLIED_OUTCOMES
     )
 
 
@@ -267,7 +269,7 @@ def build_triage_graph(
             if (
                 resp.error_code in _HITL_ERROR_CODES
                 or resp.error_code == "IDEMPOTENCY_CONFLICT"
-                or resp.details.get("write_outcome") == "not_sent"
+                or resp.details.get("write_outcome") in _NOT_APPLIED_OUTCOMES
             ):
                 return resp
             # Anything else (e.g. RATE_LIMITED) says nothing about the earlier attempt.
