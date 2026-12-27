@@ -46,7 +46,7 @@ SignIn = Callable[[httpx.AsyncClient, dict[str, Any]], Any]
 async def _google_env(
     monkeypatch: pytest.MonkeyPatch, **overrides: Any
 ) -> AsyncIterator[tuple[GatewayTestEnv, SignIn]]:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     pem = key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
