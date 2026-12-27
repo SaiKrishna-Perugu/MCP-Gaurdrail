@@ -78,13 +78,17 @@ Model usage is extra. Two settings matter most for cost:
 - `worker_schedule`: each worker run idles for 60 seconds, so the default of every minute keeps one instance running around the clock (~$50/month).
 - `gateway_cpu_always_allocated`: `true` (default) also bills the Gateway between requests (~$50/month per running instance).
 
-> Enabling `separate_checkpoint_instance = true` adds a second Cloud SQL instance, and enabling `enable_cloud_nat = true` (needed only if the gateway must call an outside service, such as a login provider's JWKS URL) adds Cloud NAT hourly + per-GB charges.
+> Enabling `separate_checkpoint_instance = true` adds a second Cloud SQL instance, and enabling `enable_cloud_nat = true` (needed only if the gateway must call an outside service, such as a sign-in provider other than Google) adds Cloud NAT hourly + per-GB charges.
 
 ### Agent worker schedule and alerts
 
 - Cloud Scheduler starts the `agent-worker` job on `worker_schedule` (default: every minute). Each run drains the queue and exits after 60 idle seconds. A slower schedule costs less but makes new incidents and approved writes wait longer.
 - Set `alert_email` to create Cloud Monitoring alerts for Gateway 5xx responses and failed worker runs.
 - Live GitHub and Datadog backends do not need Cloud NAT: the GitHub and logs servers are not attached to the VPC, so they use Cloud Run's own internet access.
+
+### Sign-in for people
+
+Set `oidc_client_id` and `oidc_email_roles` to let people sign in to `/ui` with Google. Store the client secret first: see [Using the gateway](using-the-gateway.md#let-people-sign-in-with-google).
 
 ### Optional Memorystore for Redis (`enable_redis = true`)
 

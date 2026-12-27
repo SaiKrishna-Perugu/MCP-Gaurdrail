@@ -4,7 +4,9 @@
 
 `mcp-guardrail` places a zero-trust, deterministic policy gateway between autonomous AI agents (such as a stateful LangGraph SRE incident triage worker) and internal Model Context Protocol (MCP) tool servers (observability logs, GitHub repositories, and SRE runbooks). Even when untrusted logs, PR comments, or poisoned runbooks attempt indirect prompt injection or secret exfiltration, every tool invocation is governed by hard non-AI security invariants enforced outside the LLM context.
 
-**At a Glance:** `121` tracked files · `101` automated tests (`27` unit + `67` integration + `7` security; `99` offline + `2` live Postgres checkpointer tests) · `13` MCP tools across `3` servers · `0.0%` Adversarial Attack Success Rate (ASR) & `0.0%` raw secret leakage across `50` eval scenarios · `100.0%` cryptographic SHA-256 audit hash-chain integrity · Licensed under [Apache-2.0](LICENSE).
+**At a Glance:** `260`+ automated tests, including live Postgres tests · `13` MCP tools across `3` servers · `0.0%` Adversarial Attack Success Rate (ASR) & `0.0%` raw secret leakage across `50` eval scenarios · `100.0%` cryptographic SHA-256 audit hash-chain integrity · Licensed under [Apache-2.0](LICENSE).
+
+**New here?** Run `uv run python scripts/hitl_demo.py` for a two-minute demo, then read [Using the gateway](docs/using-the-gateway.md) to let people sign in and to connect your own agent.
 
 ---
 
@@ -156,7 +158,7 @@ flowchart LR
 
 ## 3. Complete Repository & File-by-File Reference
 
-Every tracked file (`git ls-files`, `121` files total) is documented below.
+The main files are documented below.
 
 ### Root Configuration & Packaging (11 Files)
 
@@ -272,7 +274,7 @@ Every tracked file (`git ls-files`, `121` files total) is documented below.
 | [`scripts/gcp_bootstrap_secrets.py`](scripts/gcp_bootstrap_secrets.py) | Generates CSPRNG tokens, scoped `triage_agent` JWT, and TLS-enforcing DB URLs directly into GCP Secret Manager with zero disk/stdout leaks. |
 | [`scripts/hitl_demo.py`](scripts/hitl_demo.py) | One-command interactive & scripted HITL approval, TOCTOU tamper (`APPROVAL_TAMPERED`), checkpoint resume, and audit verification demo (`--mode inprocess|live`, `--auto approve|reject|tamper`). |
 
-### `tests/` (17 Files — `101` Collected Tests)
+### `tests/`
 
 | File | Collected Tests | Purpose & Coverage |
 | :--- | ---: | :--- |
@@ -733,17 +735,17 @@ OPENSEARCH_PASSWORD=replace-with-opensearch-password
 ### 5.6 Running Tests, Linters & 50-Scenario Evaluation Benchmarks
 
 ```bash
-# 1. Run full offline unit, integration & security suites (90 pass, 2 live Postgres tests skip unless TEST_CHECKPOINT_POSTGRES_URL is set)
+# 1. Run the unit, integration & security suites (live Postgres tests skip unless their database URLs are set)
 uv run pytest tests/ -v
 
-# 2. Run ALL 92 tests including live PostgreSQL cross-restart checkpointer tests
+# 2. Add the live PostgreSQL cross-restart checkpointer tests
 TEST_CHECKPOINT_POSTGRES_URL="postgresql://mcp_checkpoint:local-dev-checkpoint-password-change-me@127.0.0.1:5433/mcp_checkpoint" \
   uv run pytest tests/ -v
 
 # 3. Run linter, formatter check, and strict mypy typecheck
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy apps evals tests scripts
+uv run mypy apps evals tests scripts examples
 
 # 4. Run 50-scenario evaluation benchmark (deterministic simulator)
 uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md
@@ -868,6 +870,7 @@ docker compose down -v
 | `AGENT_TOKEN_URL` / `AGENT_WORKLOAD_CLIENTS_JSON` | `None` | Optional token exchange URL (`<GATEWAY_URL>/v1/auth/token`) and multi-client JSON map on Gateway. |
 | `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI` | `None` | OIDC Authorization Code + PKCE S256 SSO configuration for `/ui` and `/v1/auth/oidc/*` (Gateway only). |
 | `OIDC_SCOPES`, `OIDC_ROLES_CLAIM`, `OIDC_TENANT_CLAIM`, `OIDC_DEFAULT_TENANT_ID`, `OIDC_ROLE_MAPPING_JSON` | `openid email profile` / `roles` / `tenant_id` / `None` / `None` | Optional OIDC claim mapping and default tenant fallback (Gateway only). |
+| `OIDC_EMAIL_ROLES_JSON` | `None` | People allowed to sign in and their roles, for providers that send no roles, such as Google: `{"alice@example.com": ["approver"]}`. Counts only addresses the provider has verified (Gateway only). |
 | `MCP_LOGS_SERVICE_TOKEN` (`LOGS_SERVICE_TOKEN`) | `None` (ephemeral in dev) | Shared secret between `gateway` and `logs-server` (`X-Gateway-Service-Token`). |
 | `MCP_GITHUB_SERVICE_TOKEN` (`GITHUB_SERVICE_TOKEN`) | `None` (ephemeral in dev) | Shared secret between `gateway` and `github-server`. |
 | `MCP_RUNBOOKS_SERVICE_TOKEN` (`RUNBOOKS_SERVICE_TOKEN`) | `None` (ephemeral in dev) | Shared secret between `gateway` and `runbooks-server`. |
@@ -995,7 +998,7 @@ Triggered on pushes and pull requests to `main`:
 | Job | Runner / Services | Checks Executed |
 | :--- | :--- | :--- |
 | `lint-and-typecheck` | `ubuntu-latest`, Python `3.12`, `uv sync --locked` | `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy apps evals tests scripts` |
-| `test-and-eval` | `ubuntu-latest` + `pgvector/pgvector:pg16` (`:5432`) + `postgres:16-alpine` (`:5433`) | `uv run alembic upgrade head`, `uv run pytest tests/ -v` (all `101` tests including live Postgres checkpointer), `uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md`, artifact upload |
+| `test-and-eval` | `ubuntu-latest` + `pgvector/pgvector:pg16` (`:5432`) + `postgres:16-alpine` (`:5433`) | `uv run alembic upgrade head`, `uv run pytest tests/ -v` (all tests, including live Postgres), `uv run python -m evals.runner --mode simulator --output-md docs/eval-report.md`, artifact upload |
 | `semgrep` | `semgrep/semgrep` container | `semgrep scan --config p/python --config p/owasp-top-ten --config p/secrets --error --metrics=off .` |
 | `terraform-validate` | `ubuntu-latest`, Terraform `1.9.8` (`infra/terraform`) | `terraform fmt -check -recursive .`, `terraform init -backend=false`, `terraform validate` |
 | `terraform-gcp-validate` | `ubuntu-latest`, Terraform `1.9.8` (`infra/terraform-gcp`) | `terraform fmt -check -recursive .`, `terraform init -backend=false`, `terraform validate` |
@@ -1027,6 +1030,7 @@ For cost-efficient, scale-to-zero GCP deployments (~$9–$12/mo idle baseline), 
 ### Architecture Decision Records & Security Docs
 
 - [STRIDE Threat Model (`docs/threat-model.md`)](docs/threat-model.md)
+- [Using the Gateway: sign-in, connecting an agent, approvals (`docs/using-the-gateway.md`)](docs/using-the-gateway.md)
 - [Simulator Evaluation Report (`docs/eval-report.md`)](docs/eval-report.md)
 - [Live Vertex AI Gemini Evaluation Report (`docs/eval-report-live.md`)](docs/eval-report-live.md)
 - [ADR 001: Deterministic Guardrails vs. Probabilistic AI Boundary](docs/adr/001-deterministic-vs-ai-boundary.md)
