@@ -47,6 +47,8 @@ from apps.agent_worker.state import TriageInput
 from apps.gateway.app import create_gateway_app
 from apps.gateway.audit_anchor import AuditAnchorService, LocalWormFileAnchorSink
 from apps.gateway.downstream.registry import DownstreamServerConfig
+from apps.gateway.injection_signals import load_injection_warnings, record_injection_signal
+from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.policy import PolicyConfig, PolicyEngine
 from apps.gateway.reaper import BackgroundReaper
 from apps.mcp_servers.github_server import GitHubStore
@@ -83,6 +85,7 @@ from apps.shared.db.repositories import (
     TokenRevocationRepo,
 )
 from apps.shared.db.roles import apply_checkpoint_grants, apply_post_migration_grants
+from apps.shared.injection import InjectionScanResult
 from scripts.dr_drill import export_backup, restore_backup, verify_all_audit_chains
 from tests.conftest import (
     TEST_GITHUB_TOKEN,
@@ -2212,6 +2215,38 @@ async def test_pg_e2e_hitl_auto_resume_and_approve_before_complete_race(
 # ---------------------------------------------------------------------------
 # 13. Token Revocation Fail-Closed & Purge Expired
 # ---------------------------------------------------------------------------
+
+
+async def test_pg_injection_warnings_stay_with_their_incident() -> None:
+    now = datetime.now(UTC)
+    async with isolated_postgres_db() as db, db.session_factory() as session:
+        for tenant, incident, source, score in (
+            ("t1", "inc_a", "alert", 0.4),
+            ("t1", "inc_a", "alert", 0.9),
+            ("t1", "inc_b", "logs__query_logs", 0.4),
+            ("t2", "inc_a", "runbooks__get_runbook", 0.4),
+        ):
+            await record_injection_signal(
+                session,
+                GatewayMetrics(),
+                InjectionScanResult(
+                    suspicious=True,
+                    risk_score=score,
+                    matched_patterns=["instruction_override"],
+                    source=source,
+                ),
+                tenant_id=tenant,
+                actor_sub="agent",
+                correlation_id="cid",
+                incident_id=incident,
+                now=now,
+            )
+        await session.commit()
+        warnings = await load_injection_warnings(session, "t1", ["inc_a", None])
+    assert list(warnings) == ["inc_a"]
+    [warning] = warnings["inc_a"]
+    assert (warning.source, warning.risk_score) == ("alert", 0.9)
+    assert warning.patterns == ["instruction_override"]
 
 
 async def test_pg_token_revocation_fail_closed_and_purge() -> None:

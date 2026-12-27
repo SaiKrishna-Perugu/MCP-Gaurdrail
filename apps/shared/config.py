@@ -149,6 +149,7 @@ class GatewaySettings(BaseSettings):
     JOB_RETRY_BASE_BACKOFF_SECONDS: int = Field(default=5, ge=1, le=300)
 
     POLICY_PATH: str = "policies/rbac.yaml"
+    TOOL_LOCK_PATH: str = "policies/tool_lock.json"
     POLICY_ALLOWED_REPOS: str | None = None
     POLICY_READ_ONLY_MODE: bool = False
     ALLOW_MOCK_BACKENDS: bool = False

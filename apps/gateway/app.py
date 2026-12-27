@@ -30,6 +30,7 @@ from apps.gateway.auth import (
 from apps.gateway.circuit_breaker import create_shared_redis_client
 from apps.gateway.downstream.client import DownstreamClientManager
 from apps.gateway.downstream.registry import DownstreamServerConfig
+from apps.gateway.downstream.tool_lock import load_tool_lock
 from apps.gateway.mcp_proxy import create_mcp_server
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.oidc import OIDCClient
@@ -405,6 +406,7 @@ def create_gateway_app(
         circuit_breaker_fail_closed=cfg.CIRCUIT_BREAKER_FAIL_CLOSED,
         redis_client=cb_redis_client,
         owns_redis_client=cb_redis_client is not None,
+        tool_lock=load_tool_lock(cfg.TOOL_LOCK_PATH),
     )
     anchor_service = build_audit_anchor_service(
         cfg,

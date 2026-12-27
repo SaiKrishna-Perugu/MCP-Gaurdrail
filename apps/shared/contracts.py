@@ -174,6 +174,14 @@ class ToolCallAuditRecord(BaseModel):
     created_at: datetime
 
 
+class InjectionWarning(BaseModel):
+    """Text read during an incident that looked like an attempt to instruct the agent."""
+
+    source: str
+    patterns: list[str] = Field(default_factory=list)
+    risk_score: float = 0.0
+
+
 class ApprovalDTO(BaseModel):
     """Human-in-the-loop approval request data transfer object."""
 
@@ -185,6 +193,7 @@ class ApprovalDTO(BaseModel):
     tool_schema_hash: str
     args_hash: str
     args_redacted: dict[str, Any] = Field(default_factory=dict)
+    injection_warnings: list[InjectionWarning] = Field(default_factory=list)
     risk_level: str
     status: str
     approved_by: str | None = None

@@ -26,6 +26,7 @@ from apps.gateway.auth import (
     load_workload_clients,
     mint_signed_token,
 )
+from apps.gateway.injection_signals import load_injection_warnings, record_injection_signal
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.oidc import OIDCClient
 from apps.gateway.pagerduty import PagerDutyReceiver
@@ -74,6 +75,7 @@ from apps.shared.db.repositories import (
     IncidentRepo,
     TokenRevocationRepo,
 )
+from apps.shared.injection import InjectionScanResult, sanitize_and_wrap_untrusted
 from apps.shared.redaction import redact_value
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -303,6 +305,28 @@ def _to_incident_dto(inc: Incident) -> IncidentDTO:
         created_at=inc.created_at,
         updated_at=inc.updated_at,
     )
+
+
+def _scan_incident_text(title: str, description: str) -> tuple[str, str, InjectionScanResult]:
+    """Scan text from outside. The words are kept, but fake chat markers are removed."""
+    wrapped, scan = sanitize_and_wrap_untrusted(
+        {"title": title, "description": description}, source="alert"
+    )
+    content = wrapped["content"]
+    return content["title"][:MAX_TITLE_LEN], content["description"][:MAX_DESCRIPTION_LEN], scan
+
+
+async def _to_approval_dtos(session: AsyncSession, items: list[Approval]) -> list[ApprovalDTO]:
+    """Add what the reviewer should know: suspicious text seen in the same incident."""
+    if not items:
+        return []
+    warnings = await load_injection_warnings(
+        session, items[0].tenant_id, [item.incident_id for item in items]
+    )
+    dtos = [_to_approval_dto(item) for item in items]
+    for dto in dtos:
+        dto.injection_warnings = warnings.get(dto.incident_id or "", [])
+    return dtos
 
 
 def _to_approval_dto(apr: Approval) -> ApprovalDTO:
@@ -1138,14 +1162,15 @@ def build_control_router(
         _require_permission(principal, "incidents:create")
         session_factory = request.app.state.session_factory
         cid = _correlation(x_correlation_id)
+        title, description, scan = _scan_incident_text(body.title, body.description)
 
         async with session_factory() as session:
             incident = await IncidentRepo(session).create(
                 tenant_id=principal.tenant_id,
                 service=body.service,
                 severity=body.severity,
-                title=body.title,
-                description=body.description,
+                title=title,
+                description=description,
                 created_by=principal.sub,
             )
             await AuditRepo(session).append_event(
@@ -1159,6 +1184,16 @@ def build_control_router(
                     "service": body.service,
                     "severity": body.severity,
                 },
+                now=utc_clock(),
+            )
+            await record_injection_signal(
+                session,
+                metrics,
+                scan,
+                tenant_id=principal.tenant_id,
+                actor_sub=principal.sub,
+                correlation_id=cid,
+                incident_id=incident.id,
                 now=utc_clock(),
             )
             await session.commit()
@@ -1215,6 +1250,7 @@ def build_control_router(
             else None
         )
         dedupe_key = _alert_dedupe_key(cleaned_alert_id) if cleaned_alert_id is not None else None
+        title, description, scan = _scan_incident_text(body.title, body.description)
 
         session_factory = request.app.state.session_factory
         now = utc_clock()
@@ -1242,8 +1278,8 @@ def build_control_router(
                         tenant_id=principal.tenant_id,
                         service=body.service,
                         severity=body.severity,
-                        title=body.title,
-                        description=body.description,
+                        title=title,
+                        description=description,
                         created_by=principal.sub,
                     )
                     thread_id = f"triage-{incident.id}-{uuid.uuid4().hex[:8]}"
@@ -1252,8 +1288,8 @@ def build_control_router(
                         "tenant_id": principal.tenant_id,
                         "service": body.service,
                         "severity": body.severity,
-                        "title": body.title,
-                        "description": body.description,
+                        "title": title,
+                        "description": description,
                         "repo": cleaned_repo,
                         "pr_number": body.pr_number,
                         "trace_id": cleaned_trace_id,
@@ -1305,6 +1341,16 @@ def build_control_router(
                     "service": body.service,
                     "severity": body.severity,
                 },
+                now=now,
+            )
+            await record_injection_signal(
+                session,
+                metrics,
+                scan,
+                tenant_id=principal.tenant_id,
+                actor_sub=principal.sub,
+                correlation_id=cid,
+                incident_id=incident.id,
                 now=now,
             )
             await audit_repo.append_event(
@@ -1512,7 +1558,7 @@ def build_control_router(
             items = await ApprovalRepo(session).list_approvals(
                 principal.tenant_id, status=status_str, limit=limit
             )
-            return [_to_approval_dto(item) for item in items]
+            return await _to_approval_dtos(session, items)
 
     @router.get("/v1/approvals/{approval_id}", response_model=ApprovalDTO)
     async def get_approval(
@@ -1532,7 +1578,7 @@ def build_control_router(
                     f"Approval '{validated_id}' not found",
                     status_code=404,
                 )
-            return _to_approval_dto(item)
+            return (await _to_approval_dtos(session, [item]))[0]
 
     @router.post("/v1/approvals/{approval_id}/approve", response_model=ApprovalDTO)
     async def approve_request(
@@ -1589,7 +1635,7 @@ def build_control_router(
                 now=now,
             )
             await session.commit()
-            return _to_approval_dto(approval)
+            return (await _to_approval_dtos(session, [approval]))[0]
 
     @router.post("/v1/approvals/{approval_id}/reject", response_model=ApprovalDTO)
     async def reject_request(
@@ -1646,7 +1692,7 @@ def build_control_router(
                 now=now,
             )
             await session.commit()
-            return _to_approval_dto(approval)
+            return (await _to_approval_dtos(session, [approval]))[0]
 
     @router.post("/v1/jobs/claim", response_model=AgentJobDTO)
     async def claim_next_job(

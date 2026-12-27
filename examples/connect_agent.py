@@ -90,13 +90,10 @@ class GuardedTools:
         ):
             await session.initialize()
             result = await session.call_tool(tool, arguments)
-        text = "".join(getattr(block, "text", "") for block in result.content)
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError:
-            payload = {"text": text}
-        if not isinstance(payload, dict):
-            payload = {"result": payload}
+        # The text form is meant for a model: it is tagged as untrusted data.
+        payload = dict(result.structuredContent or {})
+        if not payload:
+            payload = {"text": "".join(getattr(block, "text", "") for block in result.content)}
         if result.isError:
             payload.setdefault("code", "TOOL_ERROR")
         return payload

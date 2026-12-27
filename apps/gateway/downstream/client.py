@@ -5,7 +5,7 @@ import base64
 import json
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -18,6 +18,7 @@ from redis.exceptions import RedisError
 
 from apps.gateway.circuit_breaker import AsyncCircuitBreaker, build_circuit_breaker
 from apps.gateway.downstream.registry import DownstreamServerConfig, DownstreamToolEntry
+from apps.gateway.downstream.tool_lock import compute_tool_hash
 from apps.gateway.metrics import GatewayMetrics
 from apps.mcp_servers.auth_middleware import SERVICE_TOKEN_HEADER
 from apps.shared.canonical import compute_schema_hash
@@ -207,7 +208,10 @@ class DownstreamClientManager:
         circuit_breaker_fail_closed: bool = False,
         redis_client: Any | None = None,
         owns_redis_client: bool = False,
+        tool_lock: Mapping[str, str] | None = None,
     ) -> None:
+        self._tool_lock = tool_lock
+        self._refused_tools: dict[str, list[str]] = {}
         self._configs: dict[str, DownstreamServerConfig] = {}
         self._breakers: dict[str, AsyncCircuitBreaker] = {}
         self._tools: dict[str, DownstreamToolEntry] = {}
@@ -342,6 +346,7 @@ class DownstreamClientManager:
                     continue
 
                 server_tools: dict[str, DownstreamToolEntry] = {}
+                refused: list[str] = []
                 for raw_tool in tools:
                     if "__" in raw_tool.name:
                         raise ValueError(
@@ -351,6 +356,11 @@ class DownstreamClientManager:
                     qualified_name = f"{cfg.name}__{raw_tool.name}"
                     input_schema = dict(raw_tool.inputSchema or {"type": "object"})
                     namespaced_tool = raw_tool.model_copy(update={"name": qualified_name})
+                    if self._tool_lock is not None and self._tool_lock.get(
+                        qualified_name
+                    ) != compute_tool_hash(namespaced_tool):
+                        refused.append(qualified_name)
+                        continue
                     server_tools[qualified_name] = DownstreamToolEntry(
                         qualified_name=qualified_name,
                         server_name=cfg.name,
@@ -364,12 +374,21 @@ class DownstreamClientManager:
                 new_tools.update(server_tools)
                 self._tools = new_tools
 
+                if refused and refused != self._refused_tools.get(cfg.name):
+                    logger.error(
+                        "downstream_tools_refused",
+                        server=cfg.name,
+                        tools=refused,
+                        reason="definition does not match the tool lock file",
+                    )
+                self._refused_tools[cfg.name] = refused
+
                 prev_healthy = self._server_health[cfg.name].healthy
                 now_healthy = len(server_tools) > 0
                 self._server_health[cfg.name] = ServerHealth(
                     healthy=now_healthy,
                     tools_count=len(server_tools),
-                    last_error=None,
+                    last_error="tool_definition_refused" if refused else None,
                     last_checked_at=datetime.now(UTC),
                 )
                 if not prev_healthy and now_healthy:
@@ -382,11 +401,11 @@ class DownstreamClientManager:
             return dict(self._tools)
 
     async def refresh_unhealthy_servers(self) -> dict[str, bool]:
-        """Re-run discovery for servers currently marked unhealthy or with zero tools."""
+        """Re-run discovery for servers that are unhealthy, empty, or have refused tools."""
         unhealthy = [
             name
             for name, health in self._server_health.items()
-            if not health.healthy or health.tools_count == 0
+            if not health.healthy or health.tools_count == 0 or self._refused_tools.get(name)
         ]
         if unhealthy:
             await self.discover_tools(fail_fast=False, server_names=unhealthy)
