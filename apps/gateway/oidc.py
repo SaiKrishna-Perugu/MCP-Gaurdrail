@@ -9,7 +9,7 @@ import secrets
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
@@ -40,34 +40,46 @@ def _b64url_decode(encoded: str) -> bytes:
     return base64.urlsafe_b64decode(encoded + padding)
 
 
-def _parse_role_mapping(raw_json: str | None) -> dict[str, list[str]] | None:
+def _parse_role_mapping(
+    raw_json: str | None, setting: str = "OIDC_ROLE_MAPPING_JSON"
+) -> dict[str, list[str]] | None:
     if raw_json is None or not raw_json.strip():
         return None
     try:
         parsed = json.loads(raw_json)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid OIDC_ROLE_MAPPING_JSON: {exc}") from exc
+        raise ValueError(f"Invalid {setting}: {exc}") from exc
     if not isinstance(parsed, dict):
-        raise ValueError("OIDC_ROLE_MAPPING_JSON must be a JSON object")
+        raise ValueError(f"{setting} must be a JSON object")
 
     mapping: dict[str, list[str]] = {}
     for ext_role, target in parsed.items():
         if not isinstance(ext_role, str) or not ext_role.strip():
-            raise ValueError("OIDC_ROLE_MAPPING_JSON keys must be non-empty strings")
+            raise ValueError(f"{setting} keys must be non-empty strings")
         if isinstance(target, str):
             targets = [target.strip()] if target.strip() else []
         elif isinstance(target, list) and all(isinstance(t, str) for t in target):
             targets = [t.strip() for t in target if t.strip()]
         else:
-            raise ValueError(
-                "OIDC_ROLE_MAPPING_JSON values must be a role string or list of role strings"
-            )
+            raise ValueError(f"{setting} values must be a role string or list of role strings")
         if not targets:
-            raise ValueError(
-                f"OIDC_ROLE_MAPPING_JSON entry for {ext_role!r} must map to at least one role"
-            )
+            raise ValueError(f"{setting} entry for {ext_role!r} must map to at least one role")
         mapping[ext_role.strip()] = targets
     return mapping
+
+
+def _parse_email_roles(raw_json: str | None) -> dict[str, list[str]]:
+    """Parse the email-to-roles list used with providers that send no roles, such as Google."""
+    setting = "OIDC_EMAIL_ROLES_JSON"
+    email_roles: dict[str, list[str]] = {}
+    for raw_email, roles in (_parse_role_mapping(raw_json, setting) or {}).items():
+        email = raw_email.lower()
+        if "@" not in email:
+            raise ValueError(f"{setting} key {raw_email!r} is not an email address")
+        if email in email_roles:
+            raise ValueError(f"{setting} lists {email!r} more than once")
+        email_roles[email] = roles
+    return email_roles
 
 
 class OIDCClient:
@@ -85,6 +97,7 @@ class OIDCClient:
         tenant_claim: str = "tenant_id",
         default_tenant_id: str | None = None,
         role_mapping: dict[str, list[str]] | None = None,
+        email_roles: dict[str, list[str]] | None = None,
         environment: str = "production",
         transport: httpx.AsyncBaseTransport | None = None,
         discovery_ttl_seconds: int = _DISCOVERY_CACHE_TTL_SECONDS,
@@ -113,6 +126,7 @@ class OIDCClient:
             else None
         )
         self._role_mapping = role_mapping
+        self._email_roles = email_roles or {}
         self._transport = transport
         self._discovery_ttl_seconds = discovery_ttl_seconds
         self._monotonic_clock = monotonic_clock
@@ -162,11 +176,25 @@ class OIDCClient:
             tenant_claim=settings.OIDC_TENANT_CLAIM,
             default_tenant_id=settings.OIDC_DEFAULT_TENANT_ID,
             role_mapping=role_mapping,
+            email_roles=_parse_email_roles(settings.OIDC_EMAIL_ROLES_JSON),
             environment=settings.ENVIRONMENT,
             transport=transport,
             monotonic_clock=monotonic_clock,
             wall_clock=wall_clock,
         )
+
+    @property
+    def public_origin(self) -> str:
+        """Origin users see in their browser, taken from the registered redirect URL."""
+        parsed = urlsplit(self._redirect_uri)
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    def check_email_roles(self, policy: PolicyEngine) -> None:
+        """Reject misspelled roles at startup instead of locking people out at sign-in."""
+        listed = {role for roles in self._email_roles.values() for role in roles}
+        unknown = sorted(listed - set(policy.config.roles))
+        if unknown:
+            raise ValueError(f"OIDC_EMAIL_ROLES_JSON uses unknown roles: {', '.join(unknown)}")
 
     def _state_signing_key(self) -> bytes:
         return hashlib.sha256(
@@ -376,6 +404,11 @@ class OIDCClient:
                 mapped.extend(self._role_mapping.get(ext, []))
         else:
             mapped = extracted
+
+        # Only an address the provider has verified proves who is signing in.
+        email = claims.get("email")
+        if claims.get("email_verified") is True and isinstance(email, str):
+            mapped = [*mapped, *self._email_roles.get(email.strip().lower(), [])]
 
         allowed_policy_roles = policy.config.roles
         resolved: list[str] = []

@@ -340,3 +340,40 @@ variable "alert_email" {
   type        = string
   default     = ""
 }
+
+variable "oidc_client_id" {
+  description = "OAuth client ID that lets people sign in to the review page. Leave empty to keep sign-in off. Store the client secret in <prefix>-oidc-client-secret first."
+  type        = string
+  default     = ""
+}
+
+variable "oidc_issuer_url" {
+  description = "Sign-in provider. The default is Google. The gateway reaches Google through Private Google Access; any other provider also needs enable_cloud_nat."
+  type        = string
+  default     = "https://accounts.google.com"
+}
+
+variable "oidc_email_roles" {
+  description = "People allowed to sign in and their roles, for example { \"alice@example.com\" = [\"approver\"] }. Everyone else is refused."
+  type        = map(list(string))
+  default     = {}
+
+  validation {
+    condition = alltrue([
+      for roles in values(var.oidc_email_roles) :
+      length(roles) > 0 && length(setsubtract(roles, ["viewer", "intake", "approver", "admin"])) == 0
+    ])
+    error_message = "Each person needs at least one role out of viewer, intake, approver, and admin."
+  }
+}
+
+variable "gateway_public_url" {
+  description = "Public HTTPS address of the gateway when it has a custom domain. Leave empty to use its Cloud Run address."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.gateway_public_url == "" || startswith(var.gateway_public_url, "https://")
+    error_message = "gateway_public_url must start with https://."
+  }
+}

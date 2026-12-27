@@ -28,6 +28,11 @@ output "gateway_url" {
   value       = var.enable_cloud_run_services ? google_cloud_run_v2_service.gateway[0].uri : null
 }
 
+output "sign_in_redirect_uri" {
+  description = "Redirect address to register with the sign-in provider."
+  value       = "${local.gateway_public_url}/v1/auth/oidc/callback"
+}
+
 output "south_service_urls" {
   description = "Deterministic internal Cloud Run URLs for the three south MCP tool servers."
   value = var.enable_cloud_run_services ? {
