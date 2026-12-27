@@ -100,4 +100,4 @@ Apps that require an OAuth login of their own, such as the Claude and ChatGPT co
 
 ## Handle incidents with the included agent
 
-Send alerts to `POST /v1/alerts`, or create an incident with `POST /v1/incidents`. The agent worker picks it up, reads logs, recent changes, and runbooks, and writes a report. If it wants to post a comment or open an issue, the request appears on `/ui` for a person to decide. A request that nobody decides within 15 minutes expires.
+Send alerts to `POST /v1/alerts`. Each new alert creates an incident and queues it for the agent worker. An incident created with `POST /v1/incidents` is only recorded: it does not start the agent. The worker picks up the queued incident, reads logs, recent changes, and runbooks, and writes a report. If it wants to post a comment or open an issue, the request appears on `/ui` for a person to decide. A request that nobody decides within 15 minutes expires.
