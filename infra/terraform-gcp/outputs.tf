@@ -90,3 +90,8 @@ output "redis_url_secret_id" {
   description = "Secret Manager secret ID for REDIS_URL (null when enable_redis=false)."
   value       = var.enable_redis ? google_secret_manager_secret.redis_url[0].secret_id : null
 }
+
+output "pagerduty_webhook_url" {
+  description = "Webhook URL to enter in PagerDuty."
+  value       = "${local.gateway_public_url}/v1/alerts/pagerduty"
+}

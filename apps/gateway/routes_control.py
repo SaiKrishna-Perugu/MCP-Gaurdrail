@@ -28,6 +28,7 @@ from apps.gateway.auth import (
 )
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.oidc import OIDCClient
+from apps.gateway.pagerduty import PagerDutyReceiver
 from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import AsyncRateLimiter, RateLimiter, RedisRateLimiter
 from apps.shared.config import GatewaySettings, get_settings, validate_metrics_token
@@ -502,6 +503,7 @@ def build_control_router(
     rate_limiter: AsyncRateLimiter | None = None,
     metrics_auth_token: str | None = None,
     alert_webhook_secret: str | None = None,
+    pagerduty: PagerDutyReceiver | None = None,
     max_request_bytes: int = 262144,
     job_default_lease_seconds: int = 120,
     job_default_max_attempts: int = 3,
@@ -1162,18 +1164,8 @@ def build_control_router(
             await session.commit()
             return _to_incident_dto(incident)
 
-    @router.post("/v1/alerts", response_model=AlertIntakeResponse)
-    async def intake_alert(
-        request: Request,
-        response: Response,
-        authorization: str | None = Header(default=None),
-        x_correlation_id: str | None = Header(default=None),
-        x_alert_signature: str | None = Header(default=None),
-    ) -> AlertIntakeResponse:
-        principal, _ = await _authenticate(request, authorization)
-        _require_permission(principal, "incidents:create")
-        cid = _correlation(x_correlation_id)
-
+    async def _read_alert_body(request: Request) -> bytes:
+        """Read the body, stopping as soon as it passes the size limit."""
         raw_len = request.headers.get("content-length")
         if raw_len is not None:
             try:
@@ -1190,26 +1182,25 @@ def build_control_router(
                     status_code=400,
                 ) from exc
 
-        raw_body = await request.body()
-        if len(raw_body) > max_request_bytes:
-            raise GuardrailError(
-                ErrorCode.PAYLOAD_TOO_LARGE,
-                f"Request body exceeds MAX_REQUEST_BYTES ({max_request_bytes})",
-                status_code=413,
-            )
+        raw_body = bytearray()
+        async for chunk in request.stream():
+            raw_body += chunk
+            if len(raw_body) > max_request_bytes:
+                raise GuardrailError(
+                    ErrorCode.PAYLOAD_TOO_LARGE,
+                    f"Request body exceeds MAX_REQUEST_BYTES ({max_request_bytes})",
+                    status_code=413,
+                )
+        return bytes(raw_body)
 
-        if alert_webhook_secret:
-            _verify_alert_signature(raw_body, x_alert_signature, alert_webhook_secret)
-
-        try:
-            body = CreateAlertRequest.model_validate_json(raw_body)
-        except ValidationError as exc:
-            raise GuardrailError(
-                ErrorCode.VALIDATION_ERROR,
-                f"Invalid alert payload: {exc}",
-                status_code=422,
-            ) from exc
-
+    async def _accept_alert(
+        request: Request,
+        response: Response,
+        principal: Principal,
+        cid: str,
+        body: CreateAlertRequest,
+    ) -> AlertIntakeResponse:
+        """Create the incident and queue the agent, once per alert_id."""
         cleaned_alert_id = (
             validate_bounded_identifier(body.alert_id, MAX_DEDUPE_KEY_LEN, "alert_id")
             if body.alert_id is not None
@@ -1337,6 +1328,62 @@ def build_control_router(
                 job=_to_job_dto(job),
                 deduplicated=False,
             )
+
+    @router.post("/v1/alerts", response_model=AlertIntakeResponse)
+    async def intake_alert(
+        request: Request,
+        response: Response,
+        authorization: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+        x_alert_signature: str | None = Header(default=None),
+    ) -> AlertIntakeResponse:
+        principal, _ = await _authenticate(request, authorization)
+        _require_permission(principal, "incidents:create")
+        cid = _correlation(x_correlation_id)
+
+        raw_body = await _read_alert_body(request)
+        if alert_webhook_secret:
+            _verify_alert_signature(raw_body, x_alert_signature, alert_webhook_secret)
+
+        try:
+            body = CreateAlertRequest.model_validate_json(raw_body)
+        except ValidationError as exc:
+            raise GuardrailError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid alert payload: {exc}",
+                status_code=422,
+            ) from exc
+        return await _accept_alert(request, response, principal, cid, body)
+
+    @router.post("/v1/alerts/pagerduty", response_model=None)
+    async def intake_pagerduty(
+        request: Request,
+        response: Response,
+        x_pagerduty_signature: str | None = Header(default=None),
+    ) -> AlertIntakeResponse | dict[str, str]:
+        """Accept PagerDuty V3 webhooks. The signature takes the place of a token."""
+        if pagerduty is None:
+            raise GuardrailError(
+                ErrorCode.NOT_FOUND, "PagerDuty alerts are not configured", status_code=404
+            )
+        raw_body = await _read_alert_body(request)
+        if not pagerduty.is_signed(raw_body, x_pagerduty_signature):
+            raise GuardrailError(
+                ErrorCode.UNAUTHORIZED, "Invalid X-PagerDuty-Signature", status_code=401
+            )
+        try:
+            event_type, fields = pagerduty.to_alert(raw_body)
+            if fields is None:
+                return {"status": "ignored", "event_type": event_type}
+            body = CreateAlertRequest.model_validate(fields)
+        except ValidationError as exc:
+            raise GuardrailError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Unexpected PagerDuty payload: {exc.error_count()} invalid field(s)",
+                status_code=422,
+            ) from exc
+        principal = Principal(sub="pagerduty", tenant_id=pagerduty.tenant_id, role="intake")
+        return await _accept_alert(request, response, principal, _correlation(None), body)
 
     @router.get("/v1/incidents", response_model=list[IncidentDTO])
     async def list_incidents(

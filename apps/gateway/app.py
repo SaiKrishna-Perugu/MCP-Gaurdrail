@@ -33,6 +33,7 @@ from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.mcp_proxy import create_mcp_server
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.oidc import OIDCClient
+from apps.gateway.pagerduty import PagerDutyReceiver
 from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import AsyncRateLimiter, build_rate_limiter, validate_redis_url
 from apps.gateway.reaper import BackgroundReaper
@@ -555,6 +556,7 @@ def create_gateway_app(
         rate_limiter=active_rate_limiter,
         metrics_auth_token=metrics_auth_token,
         alert_webhook_secret=cfg.ALERT_WEBHOOK_SECRET,
+        pagerduty=PagerDutyReceiver.from_settings(cfg),
         max_request_bytes=cfg.MAX_REQUEST_BYTES,
         job_default_lease_seconds=cfg.JOB_DEFAULT_LEASE_SECONDS,
         job_default_max_attempts=cfg.JOB_DEFAULT_MAX_ATTEMPTS,

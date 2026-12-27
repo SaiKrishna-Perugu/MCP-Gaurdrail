@@ -428,6 +428,7 @@ def test_docker_compose_worker_serve_and_allow_mock_isolation() -> None:
         "JWT_SECRET",
         "DATABASE_URL",
         "ALERT_WEBHOOK_SECRET",
+        "PAGERDUTY_WEBHOOK_SECRET",
         "MCP_LOGS_SERVICE_TOKEN",
         "MCP_GITHUB_SERVICE_TOKEN",
         "MCP_RUNBOOKS_SERVICE_TOKEN",

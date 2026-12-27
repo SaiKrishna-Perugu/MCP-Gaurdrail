@@ -90,6 +90,10 @@ Model usage is extra. Two settings matter most for cost:
 
 Set `oidc_client_id` and `oidc_email_roles` to let people sign in to `/ui` with Google. Store the client secret first: see [Using the gateway](using-the-gateway.md#let-people-sign-in-with-google).
 
+### Alerts from PagerDuty
+
+Set `pagerduty_enabled` and `pagerduty_services` to let PagerDuty start the agent. Store the signing secret first: see [Using the gateway](using-the-gateway.md#start-the-agent-from-pagerduty).
+
 ### Optional Memorystore for Redis (`enable_redis = true`)
 
 To enable distributed Redis rate limiting and circuit breaking across Gateway replicas (`RATE_LIMIT_BACKEND=redis`, `CIRCUIT_BREAKER_BACKEND=redis`):
