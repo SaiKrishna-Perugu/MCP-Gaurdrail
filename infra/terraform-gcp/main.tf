@@ -36,6 +36,9 @@ locals {
   github_host   = "${local.github_service_name}-${data.google_project.current.number}.${var.region}.run.app"
   runbooks_host = "${local.runbooks_service_name}-${data.google_project.current.number}.${var.region}.run.app"
 
+  sign_in_enabled    = var.oidc_client_id != ""
+  gateway_public_url = var.gateway_public_url != "" ? trimsuffix(var.gateway_public_url, "/") : "https://${local.gateway_service_name}-${data.google_project.current.number}.${var.region}.run.app"
+
   required_apis = toset([
     "run.googleapis.com",
     "sqladmin.googleapis.com",
@@ -72,6 +75,13 @@ check "cloud_run_scaling_bounds" {
       var.mcp_server_max_instances >= var.mcp_server_min_instances
     )
     error_message = "Cloud Run max_instances must be >= min_instances for both gateway and south MCP servers."
+  }
+}
+
+check "sign_in_has_people" {
+  assert {
+    condition     = !local.sign_in_enabled || length(var.oidc_email_roles) > 0
+    error_message = "oidc_client_id is set but oidc_email_roles is empty: nobody will be able to sign in."
   }
 }
 

@@ -128,6 +128,7 @@ class GatewaySettings(BaseSettings):
     OIDC_TENANT_CLAIM: str = "tenant_id"
     OIDC_DEFAULT_TENANT_ID: str | None = None
     OIDC_ROLE_MAPPING_JSON: str | None = None
+    OIDC_EMAIL_ROLES_JSON: str | None = None
     OIDC_SESSION_TTL_SECONDS: int = 3600
     OIDC_SESSION_COOKIE_NAME: str = "mcp_guardrail_session"
     OIDC_STATE_COOKIE_NAME: str = "mcp_guardrail_oidc_state"

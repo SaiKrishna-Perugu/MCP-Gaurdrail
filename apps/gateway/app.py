@@ -382,6 +382,8 @@ def create_gateway_app(
         active_authenticator.set_revocation_checker(_check_revoked)
 
     oidc_client = OIDCClient.from_settings(cfg)
+    if oidc_client is not None:
+        oidc_client.check_email_roles(active_policy)
 
     configs = (
         downstream_configs if downstream_configs is not None else _default_downstream_configs(cfg)

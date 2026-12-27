@@ -519,6 +519,10 @@ def build_control_router(
         for origin in cfg.CORS_ALLOWED_ORIGINS
         if origin and origin.strip()
     }
+    # Behind a TLS-terminating proxy the app sees http, so the browser's https origin never
+    # matches the request URL. The registered redirect URL states the real public origin.
+    if oidc_client is not None:
+        allowed_origins.add(oidc_client.public_origin)
     cookie_secure = (
         cfg.OIDC_COOKIE_SECURE
         if cfg.OIDC_COOKIE_SECURE is not None
@@ -707,7 +711,7 @@ def build_control_router(
         }
 
     @router.get("/v1/auth/oidc/login")
-    async def oidc_login(request: Request) -> RedirectResponse:
+    async def oidc_login(request: Request, moved: bool = Query(default=False)) -> RedirectResponse:
         client_ip = request.client.host if request.client and request.client.host else "unknown"
         await _get_rate_limiter(request).check_or_raise("oidc", client_ip)
         if oidc_client is None:
@@ -715,6 +719,12 @@ def build_control_router(
                 ErrorCode.NOT_FOUND,
                 "OIDC SSO is not configured",
                 status_code=404,
+            )
+        # The state cookie must be set on the host the provider sends the browser back to.
+        public_host = urlsplit(oidc_client.public_origin).netloc
+        if not moved and request.url.netloc.lower() != public_host:
+            return RedirectResponse(
+                url=f"{oidc_client.public_origin}/v1/auth/oidc/login?moved=1", status_code=302
             )
         authorize_url, signed_state_cookie = await oidc_client.build_authorization_redirect()
         resp = RedirectResponse(url=authorize_url, status_code=302)

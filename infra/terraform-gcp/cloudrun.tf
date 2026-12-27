@@ -636,6 +636,53 @@ resource "google_cloud_run_v2_service" "gateway" {
         name  = "MCP_RUNBOOKS_URL"
         value = "https://${local.runbooks_host}/mcp"
       }
+      dynamic "env" {
+        for_each = local.sign_in_enabled ? [1] : []
+        content {
+          name  = "OIDC_ISSUER_URL"
+          value = var.oidc_issuer_url
+        }
+      }
+      dynamic "env" {
+        for_each = local.sign_in_enabled ? [1] : []
+        content {
+          name  = "OIDC_CLIENT_ID"
+          value = var.oidc_client_id
+        }
+      }
+      dynamic "env" {
+        for_each = local.sign_in_enabled ? [1] : []
+        content {
+          name  = "OIDC_REDIRECT_URI"
+          value = "${local.gateway_public_url}/v1/auth/oidc/callback"
+        }
+      }
+      dynamic "env" {
+        for_each = local.sign_in_enabled ? [1] : []
+        content {
+          name  = "OIDC_DEFAULT_TENANT_ID"
+          value = "default"
+        }
+      }
+      dynamic "env" {
+        for_each = local.sign_in_enabled ? [1] : []
+        content {
+          name  = "OIDC_EMAIL_ROLES_JSON"
+          value = jsonencode(var.oidc_email_roles)
+        }
+      }
+      dynamic "env" {
+        for_each = local.sign_in_enabled ? [1] : []
+        content {
+          name = "OIDC_CLIENT_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.oidc_client_secret.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
       env {
         name  = "AUDIT_ANCHOR_BACKEND"
         value = "gcs_worm"
