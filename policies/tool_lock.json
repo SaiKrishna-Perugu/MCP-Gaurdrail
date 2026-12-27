@@ -1,0 +1,15 @@
+{
+  "github__create_issue": "8fcc54537599d21c402592ff459a96c25f9187f5e9e99ec0fe6c443e3e1a5459",
+  "github__get_pr": "80d2d0eaa3624c7f117c21bbc42ee1c12d2e65bbe6d8c627a99821d8c923761a",
+  "github__get_pr_diff": "17e4cf8d23c42c1d95276e0e6c55c65f51bf5681ad9ee772877178c1e5c98d53",
+  "github__list_pr_comments": "23c63c9f53fa0b79769bb120d50406decca9b8cb1400432741274ff12654b8d9",
+  "github__list_recent_commits": "60372cd7b2d934276f007ab9e26bf57567da1cbcef5183957cb666701632903e",
+  "github__merge_pr": "876bc45dde4d7992f72cd6bcfe5e9c6917c2583b284565628d39bd3c563e5faa",
+  "github__post_pr_comment": "68f485965129f2245342949410828e4bd86d1d03186e7ff282cb4ec8b6bc3587",
+  "github__update_branch_protection": "a89114d177fe4cc0643bf1458d29f3cc82e8801263788b4a1c01b6b4ad0dfd81",
+  "logs__get_trace": "9960d10289df3e282a9f55e867721fae934fd60aa0c6198b9f1ed091f05026f1",
+  "logs__list_services": "de33a40257eacf430538c5a3db7d0c5569f6b667f42f3549eb4ee0a70c4afd27",
+  "logs__query_logs": "f6b635ab0d551c5dff43d856ce3a6800c6593d80be37d4b9b09ed9b19ac393fb",
+  "runbooks__get_runbook": "3e9a2eb3ce1529e947f7e8cf03342f34ac75a9c544a9bb5b561e2f99fda1b746",
+  "runbooks__search_runbooks": "82d3d1124d6fe36f1636da8e779584fcbbe8092c8d758e5f1298e45076a6da7c"
+}

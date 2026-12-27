@@ -3,6 +3,7 @@
 import hashlib
 import math
 import re
+import secrets
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -347,6 +348,12 @@ def _sanitize_recursive(
             max_clf_score = max(max_clf_score, clf_score)
         return result, total_delims, max_score, max_clf_score
     return value, 0, 0.0, 0.0
+
+
+def tag_untrusted(text: str) -> str:
+    """Put text between tags with a random id, so the text cannot fake its own end tag."""
+    boundary = secrets.token_hex(8)
+    return f'<untrusted_data id="{boundary}">\n{text}\n</untrusted_data id="{boundary}">'
 
 
 def sanitize_and_wrap_untrusted(

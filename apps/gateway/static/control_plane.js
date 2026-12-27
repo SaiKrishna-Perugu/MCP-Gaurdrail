@@ -247,6 +247,21 @@
       }
       card.appendChild(dl);
 
+      const warnings = Array.isArray(item.injection_warnings) ? item.injection_warnings : [];
+      if (warnings.length > 0) {
+        const sources = warnings.map((w) => {
+          const patterns = (w.patterns || []).join(", ");
+          return patterns ? `${w.source} (${patterns})` : String(w.source);
+        });
+        const warningEl = document.createElement("p");
+        warningEl.className = "banner banner-err";
+        warningEl.setAttribute("role", "alert");
+        warningEl.textContent =
+          "Check this request carefully. Text read during this incident looked like an attempt " +
+          `to give the assistant instructions. Found in: ${sources.join("; ")}.`;
+        card.appendChild(warningEl);
+      }
+
       const pre = document.createElement("pre");
       pre.className = "args-pre";
       pre.textContent = JSON.stringify(item.args_redacted || {}, null, 2);

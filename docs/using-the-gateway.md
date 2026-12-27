@@ -98,9 +98,27 @@ To give each agent its own identity, list them in `AGENT_WORKLOAD_CLIENTS_JSON`.
 
 Apps that require an OAuth login of their own, such as the Claude and ChatGPT connector screens, are not supported yet.
 
+### Text from outside
+
+Logs, pull requests, and runbooks can contain text written to trick an AI. The gateway helps, but your agent must do its part:
+
+- **Text for the model:** the text form of a tool result sits between `<untrusted_data id="...">` tags with a random ID. Tell your model never to follow instructions inside them.
+- **Data for your code:** read `structuredContent`. The text form is not plain JSON because of the tags.
+- **Incident ID:** send the real `X-Incident-Id` on every call. Warnings for reviewers are grouped by incident.
+
+### When a tool changes
+
+The gateway only offers tools that match `policies/tool_lock.json`. A tool whose description or inputs have changed is hidden and refused, and the gateway logs `downstream_tools_refused`. After you review a change to a tool in this repository, update the file and commit it:
+
+```powershell
+python -m scripts.update_tool_lock
+```
+
 ## Handle incidents with the included agent
 
 Send alerts to `POST /v1/alerts`, or [connect PagerDuty](#start-the-agent-from-pagerduty). Each new alert creates an incident and queues it for the agent worker. An incident created with `POST /v1/incidents` is only recorded: it does not start the agent. The worker picks up the queued incident, reads logs, recent changes, and runbooks, and writes a report. If it wants to post a comment or open an issue, the request appears on `/ui` for a person to decide. A request that nobody decides within 15 minutes expires.
+
+A red warning on a request means that text read during the incident looked like an attempt to instruct the assistant. The warning names the source. It can be a false alarm, and a clever attack may show no warning, so always read the request itself.
 
 ## Start the agent from PagerDuty
 

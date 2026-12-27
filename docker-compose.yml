@@ -231,6 +231,7 @@ services:
       GATEWAY_HOST: "0.0.0.0"
       PORT: "8000"
       POLICY_PATH: ${POLICY_PATH:-policies/rbac.yaml}
+      TOOL_LOCK_PATH: ${TOOL_LOCK_PATH-policies/tool_lock.json}
       POLICY_ALLOWED_REPOS: ${POLICY_ALLOWED_REPOS:-}
       POLICY_READ_ONLY_MODE: ${POLICY_READ_ONLY_MODE:-false}
       DATABASE_URL: postgresql+asyncpg://${MCP_GATEWAY_USER:-mcp_gateway}:${MCP_GATEWAY_PASSWORD:-local-dev-gateway-password-change-me}@postgres:5432/${POSTGRES_DB:-mcp_guardrail}

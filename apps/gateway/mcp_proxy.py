@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from apps.gateway.auth import RequestContext, request_context_var
 from apps.gateway.downstream.client import DownstreamClientManager
 from apps.gateway.downstream.registry import DownstreamToolEntry
+from apps.gateway.injection_signals import record_injection_signal
 from apps.gateway.metrics import GatewayMetrics, normalize_tool_name
 from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import AsyncRateLimiter
@@ -41,7 +42,7 @@ from apps.shared.db.repositories import (
     IdempotencyRepo,
     IncidentRepo,
 )
-from apps.shared.injection import sanitize_and_wrap_untrusted
+from apps.shared.injection import sanitize_and_wrap_untrusted, tag_untrusted
 from apps.shared.redaction import RedactionSummary, redact_value
 from apps.shared.telemetry import get_logger, trace_mcp_tool_call
 from apps.shared.tool_names import is_read_tool
@@ -109,15 +110,20 @@ def _error_result(
     code: ErrorCode,
     message: str,
     details: dict[str, Any] | None = None,
+    *,
+    untrusted: bool = False,
 ) -> types.ServerResult:
     payload: dict[str, Any] = {
         "code": code.value,
         "message": message,
         "details": details or {},
     }
+    text = json.dumps(payload)
     return types.ServerResult(
         types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(payload))],
+            content=[
+                types.TextContent(type="text", text=tag_untrusted(text) if untrusted else text)
+            ],
             structuredContent=payload,
             isError=True,
         )
@@ -125,9 +131,10 @@ def _error_result(
 
 
 def _cached_result(payload: dict[str, Any]) -> types.ServerResult:
+    """Return downstream data. Its text form is tagged, because models usually read that one."""
     return types.ServerResult(
         types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(payload))],
+            content=[types.TextContent(type="text", text=tag_untrusted(json.dumps(payload)))],
             structuredContent=payload,
             isError=False,
         )
@@ -1027,6 +1034,13 @@ def create_mcp_server(
                     raw_response = await downstream.call_tool(tool_name, outbound_args)
             except GuardrailError as exc:
                 write_outcome = str(exc.details.get("write_outcome") or "unknown")
+                # The message can repeat text from outside, so treat it like any tool result.
+                redacted_error, error_summary = redact_value(exc.message)
+                _record_redaction_metrics(metrics, error_summary, direction="inbound")
+                wrapped_error, error_scan = sanitize_and_wrap_untrusted(
+                    redacted_error, source=tool_name
+                )
+                error_message = str(wrapped_error["content"])
                 if idempotency_key is not None:
                     if not is_read and write_outcome not in {"not_sent", "rejected"}:
                         await idem_repo.mark_unknown(
@@ -1034,7 +1048,7 @@ def create_mcp_server(
                             idempotency_key,
                             {
                                 "code": exc.code.value,
-                                "message": exc.message,
+                                "message": error_message,
                                 "write_outcome": write_outcome,
                             },
                             now=utc_clock(),
@@ -1045,7 +1059,7 @@ def create_mcp_server(
                             idempotency_key,
                             {
                                 "code": exc.code.value,
-                                "message": exc.message,
+                                "message": error_message,
                                 "write_outcome": write_outcome,
                             },
                             now=utc_clock(),
@@ -1054,6 +1068,19 @@ def create_mcp_server(
                     tool_name=metric_tool,
                     decision="downstream_error",
                 ).inc()
+                await record_injection_signal(
+                    session,
+                    metrics,
+                    error_scan,
+                    tenant_id=principal.tenant_id,
+                    actor_sub=principal.sub,
+                    correlation_id=correlation_id,
+                    incident_id=incident_id,
+                    tool_name=tool_name,
+                    args_hash=args_hash,
+                    policy_rule_id=decision.rule_id,
+                    now=utc_clock(),
+                )
                 await audit_repo.append_event(
                     tenant_id=principal.tenant_id,
                     event_type="tool_call",
@@ -1063,11 +1090,11 @@ def create_mcp_server(
                     args_hash=args_hash,
                     decision="downstream_error",
                     policy_rule_id=decision.rule_id,
-                    payload={"error": exc.message, "details": exc.details},
+                    payload={"error": error_message, "details": exc.details},
                     now=utc_clock(),
                 )
                 await session.commit()
-                return _error_result(exc.code, exc.message, exc.details)
+                return _error_result(exc.code, error_message, exc.details, untrusted=True)
 
             elapsed = max(0.0, monotonic_clock() - started)
 
@@ -1081,30 +1108,19 @@ def create_mcp_server(
                     redacted_response,
                     source=tool_name,
                 )
-                if scan_result.suspicious:
-                    for pattern in scan_result.matched_patterns:
-                        metrics.injection_signals_total.labels(
-                            source=tool_name,
-                            pattern=pattern,
-                        ).inc()
-                    await audit_repo.append_event(
-                        tenant_id=principal.tenant_id,
-                        event_type="injection_signal",
-                        actor_sub=principal.sub,
-                        correlation_id=correlation_id,
-                        tool_name=tool_name,
-                        args_hash=args_hash,
-                        decision="flagged",
-                        policy_rule_id=decision.rule_id,
-                        payload={
-                            "source": tool_name,
-                            "matched_patterns": scan_result.matched_patterns,
-                            "risk_score": scan_result.risk_score,
-                            "classifier_score": scan_result.classifier_score,
-                            "delimiters_neutralized": scan_result.delimiters_neutralized,
-                        },
-                        now=utc_clock(),
-                    )
+                await record_injection_signal(
+                    session,
+                    metrics,
+                    scan_result,
+                    tenant_id=principal.tenant_id,
+                    actor_sub=principal.sub,
+                    correlation_id=correlation_id,
+                    incident_id=incident_id,
+                    tool_name=tool_name,
+                    args_hash=args_hash,
+                    policy_rule_id=decision.rule_id,
+                    now=utc_clock(),
+                )
 
                 sanitized_content = wrapped.get("content")
                 if isinstance(sanitized_content, dict):
