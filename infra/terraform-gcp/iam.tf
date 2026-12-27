@@ -56,15 +56,16 @@ resource "google_service_account" "migrate" {
 
 locals {
   gateway_secrets = {
-    jwt_secret             = google_secret_manager_secret.jwt_secret.secret_id
-    agent_client_id        = google_secret_manager_secret.agent_client_id.secret_id
-    agent_client_secret    = google_secret_manager_secret.agent_client_secret.secret_id
-    metrics_auth_token     = google_secret_manager_secret.metrics_auth_token.secret_id
-    oidc_client_secret     = google_secret_manager_secret.oidc_client_secret.secret_id
-    gateway_database_url   = google_secret_manager_secret.gateway_database_url.secret_id
-    logs_service_token     = google_secret_manager_secret.logs_service_token.secret_id
-    github_service_token   = google_secret_manager_secret.github_service_token.secret_id
-    runbooks_service_token = google_secret_manager_secret.runbooks_service_token.secret_id
+    jwt_secret               = google_secret_manager_secret.jwt_secret.secret_id
+    agent_client_id          = google_secret_manager_secret.agent_client_id.secret_id
+    agent_client_secret      = google_secret_manager_secret.agent_client_secret.secret_id
+    metrics_auth_token       = google_secret_manager_secret.metrics_auth_token.secret_id
+    oidc_client_secret       = google_secret_manager_secret.oidc_client_secret.secret_id
+    pagerduty_webhook_secret = google_secret_manager_secret.pagerduty_webhook_secret.secret_id
+    gateway_database_url     = google_secret_manager_secret.gateway_database_url.secret_id
+    logs_service_token       = google_secret_manager_secret.logs_service_token.secret_id
+    github_service_token     = google_secret_manager_secret.github_service_token.secret_id
+    runbooks_service_token   = google_secret_manager_secret.runbooks_service_token.secret_id
   }
 
   logs_server_secrets = {

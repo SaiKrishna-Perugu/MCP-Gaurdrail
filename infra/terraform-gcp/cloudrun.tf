@@ -683,6 +683,25 @@ resource "google_cloud_run_v2_service" "gateway" {
           }
         }
       }
+      dynamic "env" {
+        for_each = var.pagerduty_enabled ? [1] : []
+        content {
+          name = "PAGERDUTY_WEBHOOK_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.pagerduty_webhook_secret.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = var.pagerduty_enabled ? [1] : []
+        content {
+          name  = "PAGERDUTY_SERVICES_JSON"
+          value = jsonencode(var.pagerduty_services)
+        }
+      }
       env {
         name  = "AUDIT_ANCHOR_BACKEND"
         value = "gcs_worm"

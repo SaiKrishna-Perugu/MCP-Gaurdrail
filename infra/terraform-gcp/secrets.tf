@@ -50,6 +50,19 @@ resource "google_secret_manager_secret" "metrics_auth_token" {
   depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
 }
 
+# Always created, so the value can be stored before PagerDuty alerts are switched on.
+resource "google_secret_manager_secret" "pagerduty_webhook_secret" {
+  project   = var.project_id
+  secret_id = "${local.name_prefix}-pagerduty-webhook-secret"
+  labels    = local.common_labels
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
 # Always created, so the value can be stored before sign-in is switched on.
 resource "google_secret_manager_secret" "oidc_client_secret" {
   project   = var.project_id

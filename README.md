@@ -773,6 +773,7 @@ docker compose down -v
 | `GET /ui/control_plane.css` | Unauthenticated static asset | None | Serves Control Plane stylesheet (`control_plane.css`) with identical security headers. |
 | `GET /metrics` | `metrics:read` or `METRICS_AUTH_TOKEN` bearer | None | Prometheus exposition metrics (`CONTENT_TYPE_LATEST`). |
 | `POST /v1/incidents` | `incidents:create` | JSON `{service, severity, title, description}` + optional `X-Correlation-Id` | HTTP `201` `IncidentDTO`; records `incident_created` audit event. |
+| `POST /v1/alerts/pagerduty` | `X-PagerDuty-Signature` (no token) | PagerDuty V3 webhook | HTTP `201` for a new incident, `200` for a repeat or an ignored event, `401` for a bad signature, `404` when not configured. |
 | `GET /v1/incidents` | `incidents:read` | `limit` (`1..200`, default `50`) | Tenant-scoped `list[IncidentDTO]` ordered newest-first. |
 | `GET /v1/incidents/{incident_id}` | `incidents:read` | Path `incident_id` | `IncidentDTO` or `404 NOT_FOUND`. |
 | `GET /v1/approvals` | `approvals:read` | `status?`, `limit` (`1..200`, default `50`) | Tenant-scoped `list[ApprovalDTO]` with `args_redacted` and `args_hash`. |
@@ -849,6 +850,9 @@ docker compose down -v
 | `POLICY_ALLOWED_REPOS` | `None` | Optional comma-separated `owner/repo` allowlist overriding `github__*` `repo` ABAC constraints at startup (fail-closed on invalid entries; see `policies/rbac.pilot.example.yaml`). |
 | `POLICY_READ_ONLY_MODE` | `false` | When `true`, hides all write/mutating MCP tools from `tools/list` and denies write calls (`rule_id="read-only-pilot-mode"`) even with an approved `approval_id`. |
 | `ALERT_WEBHOOK_SECRET` | `None` | Optional HMAC-SHA256 secret verifying `X-Alert-Signature: sha256=<hex>` on `POST /v1/alerts` (Gateway only). |
+| `PAGERDUTY_WEBHOOK_SECRET` | `None` | Signing secret of a PagerDuty V3 webhook. Turns on `POST /v1/alerts/pagerduty` (Gateway only). |
+| `PAGERDUTY_SERVICES_JSON` | `None` | Log name and repository for each PagerDuty service ID: `{"PF9KMXH": {"service": "payments-api", "repo": "acme/payments-api"}}` (Gateway only). |
+| `PAGERDUTY_TENANT_ID` | `default` | Tenant that owns incidents from PagerDuty (Gateway only). |
 | `GATEWAY_HOST` / `PORT` | `127.0.0.1` / `8000` | Uvicorn bind host/port when invoking `apps/gateway/app.py` directly. |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./mcp_guardrail.db` | Async SQLAlchemy DSN for Gateway, Alembic, and `runbooks-server` (`postgresql+asyncpg://...` in Compose/prod). |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `mcp_guardrail` / dev placeholder / `mcp_guardrail` | Docker Compose south PostgreSQL credentials. |
@@ -1030,7 +1034,7 @@ For cost-efficient, scale-to-zero GCP deployments (~$9–$12/mo idle baseline), 
 ### Architecture Decision Records & Security Docs
 
 - [STRIDE Threat Model (`docs/threat-model.md`)](docs/threat-model.md)
-- [Using the Gateway: sign-in, connecting an agent, approvals (`docs/using-the-gateway.md`)](docs/using-the-gateway.md)
+- [Using the Gateway: sign-in, connecting an agent, approvals, PagerDuty (`docs/using-the-gateway.md`)](docs/using-the-gateway.md)
 - [Simulator Evaluation Report (`docs/eval-report.md`)](docs/eval-report.md)
 - [Live Vertex AI Gemini Evaluation Report (`docs/eval-report-live.md`)](docs/eval-report-live.md)
 - [ADR 001: Deterministic Guardrails vs. Probabilistic AI Boundary](docs/adr/001-deterministic-vs-ai-boundary.md)

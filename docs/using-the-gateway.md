@@ -100,4 +100,49 @@ Apps that require an OAuth login of their own, such as the Claude and ChatGPT co
 
 ## Handle incidents with the included agent
 
-Send alerts to `POST /v1/alerts`. Each new alert creates an incident and queues it for the agent worker. An incident created with `POST /v1/incidents` is only recorded: it does not start the agent. The worker picks up the queued incident, reads logs, recent changes, and runbooks, and writes a report. If it wants to post a comment or open an issue, the request appears on `/ui` for a person to decide. A request that nobody decides within 15 minutes expires.
+Send alerts to `POST /v1/alerts`, or [connect PagerDuty](#start-the-agent-from-pagerduty). Each new alert creates an incident and queues it for the agent worker. An incident created with `POST /v1/incidents` is only recorded: it does not start the agent. The worker picks up the queued incident, reads logs, recent changes, and runbooks, and writes a report. If it wants to post a comment or open an issue, the request appears on `/ui` for a person to decide. A request that nobody decides within 15 minutes expires.
+
+## Start the agent from PagerDuty
+
+PagerDuty can send each new incident straight to the gateway at `POST /v1/alerts/pagerduty`. PagerDuty signs every message with a secret, and the gateway refuses anything without a valid signature.
+
+### On Google Cloud
+
+The gateway cannot start with PagerDuty on until the secret is stored, so follow these steps in order.
+
+1. Deploy once with PagerDuty off (the default). This creates an empty secret. Then get the webhook address by running this in `infra/terraform-gcp`:
+
+   ```powershell
+   terraform output -raw pagerduty_webhook_url
+   ```
+
+2. In PagerDuty, open **Generic Webhooks (v3)** and choose **New Webhook**. Enter the address, limit it to the services the agent should investigate, and select only the `incident.triggered` event.
+3. PagerDuty shows a secret once. In Google Secret Manager, open `mcp-guardrail-<environment>-pagerduty-webhook-secret` and add it as a new version. Do not put it in a file or a chat.
+4. In your settings file, turn PagerDuty on and list your services. The ID is the last part of a service's web address in PagerDuty:
+
+   ```hcl
+   pagerduty_enabled = true
+
+   pagerduty_services = {
+     PF9KMXH = { service = "payments-api", repo = "acme/payments-api" }
+   }
+   ```
+
+5. Deploy again. In PagerDuty, open the webhook and choose **Send Test Event**. PagerDuty should report success. A test event does not create an incident.
+
+With Docker Compose, set `PAGERDUTY_WEBHOOK_SECRET` and `PAGERDUTY_SERVICES_JSON` in `.env`. PagerDuty must be able to reach the gateway from the internet.
+
+### What to expect
+
+| In PagerDuty | In the gateway |
+| :--- | :--- |
+| Priority P1, P2, P3, or P4 and P5 | `sev1`, `sev2`, `sev3`, or `sev4` |
+| No priority, urgency high or low | `sev2` or `sev3` |
+| The same incident sent again | No second investigation |
+| Acknowledged, resolved, reopened, and other events | Ignored |
+
+- **List every service:** a service that is not listed still starts the agent, but the agent gets no repository and has to guess the name used in the logs.
+- **Repositories:** the policy must also allow each repository (`policy_allowed_repos`).
+- **Start time:** the agent starts on the next `worker_schedule` run.
+- **Sleeping gateway:** keep `gateway_min_instances` at 1 or more. A gateway that has scaled to zero needs several seconds to wake, and PagerDuty may give up first.
+- **One direction only:** the report stays in the gateway. Nothing is written back to PagerDuty.

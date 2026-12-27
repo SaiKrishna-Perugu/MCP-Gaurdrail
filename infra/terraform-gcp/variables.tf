@@ -367,6 +367,21 @@ variable "oidc_email_roles" {
   }
 }
 
+variable "pagerduty_enabled" {
+  description = "Let PagerDuty start the agent. Store the webhook's signing secret in <prefix>-pagerduty-webhook-secret first."
+  type        = bool
+  default     = false
+}
+
+variable "pagerduty_services" {
+  description = "PagerDuty service IDs, with the name each service has in the logs and its repository, for example { PF9KMXH = { service = \"payments-api\", repo = \"acme/payments-api\" } }."
+  type = map(object({
+    service = string
+    repo    = optional(string)
+  }))
+  default = {}
+}
+
 variable "gateway_public_url" {
   description = "Public HTTPS address of the gateway when it has a custom domain. Leave empty to use its Cloud Run address."
   type        = string

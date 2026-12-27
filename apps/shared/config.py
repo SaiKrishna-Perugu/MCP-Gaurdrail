@@ -141,6 +141,9 @@ class GatewaySettings(BaseSettings):
 
     # --- Alert Intake & Durable Job Queue ---
     ALERT_WEBHOOK_SECRET: str | None = None
+    PAGERDUTY_WEBHOOK_SECRET: str | None = None
+    PAGERDUTY_SERVICES_JSON: str | None = None
+    PAGERDUTY_TENANT_ID: str = "default"
     JOB_DEFAULT_LEASE_SECONDS: int = Field(default=120, ge=10, le=600)
     JOB_DEFAULT_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
     JOB_RETRY_BASE_BACKOFF_SECONDS: int = Field(default=5, ge=1, le=300)
