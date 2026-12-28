@@ -26,6 +26,7 @@ from apps.gateway.auth import (
     load_workload_clients,
     mint_signed_token,
 )
+from apps.gateway.findings import load_findings
 from apps.gateway.injection_signals import load_injection_warnings, record_injection_signal
 from apps.gateway.metrics import GatewayMetrics
 from apps.gateway.notifications import (
@@ -62,6 +63,7 @@ from apps.shared.contracts import (
     AgentJobStatus,
     AlertIntakeResponse,
     ApprovalDTO,
+    ApprovalFindingsDTO,
     ApprovalStatus,
     ErrorCode,
     GuardrailError,
@@ -1709,6 +1711,27 @@ def build_control_router(
                     status_code=404,
                 )
             return (await _to_approval_dtos(session, [item]))[0]
+
+    @router.get("/v1/approvals/{approval_id}/findings", response_model=ApprovalFindingsDTO)
+    async def get_approval_findings(
+        approval_id: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> ApprovalFindingsDTO:
+        principal, _ = await _authenticate(request, authorization)
+        _require_permission(principal, "approvals:read")
+        _require_permission(principal, "incidents:read")
+        validated_id = validate_bounded_identifier(approval_id, MAX_APPROVAL_ID_LEN, "approval_id")
+        session_factory = request.app.state.session_factory
+        async with session_factory() as session:
+            item = await ApprovalRepo(session).get_approval(validated_id, principal.tenant_id)
+            if item is None:
+                raise GuardrailError(
+                    ErrorCode.APPROVAL_NOT_FOUND,
+                    f"Approval '{validated_id}' not found",
+                    status_code=404,
+                )
+            return await load_findings(session, item)
 
     @router.post("/v1/approvals/{approval_id}/approve", response_model=ApprovalDTO)
     async def approve_request(

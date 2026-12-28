@@ -7,7 +7,7 @@ This guide covers three jobs: letting people sign in, connecting an agent, and a
 1. An agent asks the gateway to use a tool. It never holds a GitHub or logging credential.
 2. The gateway checks who is asking and whether its role allows the call.
 3. Reads run straight away, with secrets removed from the result.
-4. Writes wait until a person approves them on the review page, `/ui`.
+4. Writes wait until a person approves them on the review page, `/ui`. Each request there shows what the agent found before it asked, and each finished incident shows the full report.
 5. An approved write runs once, exactly as approved, and is recorded in the audit log.
 
 ## Let people sign in with Google

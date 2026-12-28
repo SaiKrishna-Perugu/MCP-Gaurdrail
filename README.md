@@ -781,6 +781,7 @@ docker compose down -v
 | `GET /v1/incidents/{incident_id}` | `incidents:read` | Path `incident_id` | `IncidentDTO` or `404 NOT_FOUND`. |
 | `GET /v1/approvals` | `approvals:read` | `status?`, `limit` (`1..200`, default `50`) | Tenant-scoped `list[ApprovalDTO]` with `args_redacted` and `args_hash`. |
 | `GET /v1/approvals/{approval_id}` | `approvals:read` | Path `approval_id` | `ApprovalDTO` or `404 APPROVAL_NOT_FOUND`. |
+| `GET /v1/approvals/{approval_id}/findings` | `approvals:read` and `incidents:read` | Path `approval_id` | The incident and what the agent had found when it asked. `checks` is null when nothing was saved. |
 | `POST /v1/approvals/{approval_id}/approve` | `approvals:approve` | Optional JSON `{reason?}` + optional `X-Correlation-Id` | Approves pending request (`forbid_self_approval` -> `403 SELF_APPROVAL_FORBIDDEN`), increments `mcp_gateway_hitl_approvals_total`, audits `approval_approved`. |
 | `POST /v1/approvals/{approval_id}/reject` | `approvals:reject` | Optional JSON `{reason?}` + optional `X-Correlation-Id` | Rejects pending request, increments `mcp_gateway_hitl_approvals_total`, audits `approval_rejected`. |
 | `GET /v1/audit/events` | `audit:read` | `limit` (`1..500`, default `100`) | Tenant-scoped `list[ToolCallAuditRecord]` ordered by `seq` descending. |

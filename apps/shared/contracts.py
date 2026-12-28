@@ -204,6 +204,28 @@ class ApprovalDTO(BaseModel):
     updated_at: datetime
 
 
+class FindingDTO(BaseModel):
+    """One check the agent made. The text comes from outside and must be shown as plain text."""
+
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    text: str
+    truncated: bool = False
+    failed: bool = False
+    suspicious: bool = False
+
+
+class ApprovalFindingsDTO(BaseModel):
+    """What the agent knew when it asked for an approval."""
+
+    approval_id: str
+    incident_title: str | None = None
+    incident_description: str | None = None
+    service: str | None = None
+    severity: str | None = None
+    checks: list[FindingDTO] | None = None
+
+
 class IncidentDTO(BaseModel):
     """Incident lifecycle data transfer object."""
 
