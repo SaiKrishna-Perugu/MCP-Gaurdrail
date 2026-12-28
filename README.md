@@ -863,6 +863,7 @@ docker compose down -v
 | `SERVICENOW_SERVICES_JSON` | `None` | Log name and repository for each ServiceNow service name, in the same form as `PAGERDUTY_SERVICES_JSON` (`agent-worker` only). |
 | `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID`, `GRAPH_CLIENT_SECRET` | `None` | Microsoft Entra app that sends the email (`agent-worker` only). |
 | `GRAPH_SENDER` / `EMAIL_RECIPIENTS` | `None` / empty | Sending mailbox, and a comma-separated list of up to 20 recipients (`agent-worker` only). |
+| `GRAPH_PERSONAL_ACCOUNT` | `False` | Send from a personal Outlook.com account that a person signed in to, for tests and demos (`agent-worker` only). |
 | `REVIEW_PAGE_URL` | `http://localhost:8000/ui` | Link in approval emails (`agent-worker` only). |
 | `GATEWAY_HOST` / `PORT` | `127.0.0.1` / `8000` | Uvicorn bind host/port when invoking `apps/gateway/app.py` directly. |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./mcp_guardrail.db` | Async SQLAlchemy DSN for Gateway, Alembic, and `runbooks-server` (`postgresql+asyncpg://...` in Compose/prod). |

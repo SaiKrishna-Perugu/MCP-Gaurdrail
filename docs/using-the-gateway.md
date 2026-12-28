@@ -195,7 +195,7 @@ You need an administrator.
 
 ## Email approvals and reports
 
-The agent worker sends email through Microsoft Graph when a request needs a decision, when a report is ready, and when the agent could not finish. This needs a Microsoft 365 work or school organization with a mailbox. A personal Outlook.com or Gmail account does not work.
+The agent worker sends email through Microsoft Graph when a request needs a decision, when a report is ready, and when the agent could not finish. This needs a Microsoft 365 work or school organization with a mailbox. To try it without one, see [Test with a personal Outlook.com account](#test-with-a-personal-outlookcom-account). Gmail cannot be the sender.
 
 ### In Microsoft 365
 
@@ -230,6 +230,20 @@ You need an Exchange administrator and someone who can register apps in Microsof
 - **No approving from email:** the email links to the review page, where the person signs in and sees the full request.
 - **No live links:** web addresses in alert and AI text are changed to `hxxps://`, so an attacker cannot use a report to send people to a harmful page.
 - **Retries:** a message that fails is tried again for about two hours, up to eight times. In rare cases, such as a crash just after sending, one can arrive twice.
+
+### Test with a personal Outlook.com account
+
+For tests and demos on your own computer, the agent can send from a free Outlook.com account. For a client, use a work mailbox as described above.
+
+1. In Microsoft Entra, register an app whose supported account types include personal Microsoft accounts. Under **Authentication**, turn on **Allow public client flows**. It needs no client secret.
+2. In `.env`, set `CONNECTORS=email`, `GRAPH_PERSONAL_ACCOUNT=true`, `GRAPH_CLIENT_ID`, `GRAPH_SENDER` (the Outlook.com address), and `EMAIL_RECIPIENTS`.
+3. Sign in once. The command shows a web address and a code; open the address, enter the code, and approve sending email:
+
+   ```powershell
+   docker compose run --rm agent-worker python -m apps.agent_worker.outlook_account
+   ```
+
+The sign-in renews itself while it is used. If Microsoft ends it, for example after a password change, run the command again. It is saved in `.mcp-guardrail` in the worker's home folder. Anyone who can read that file can send email from the account. To take the permission back, remove the app from your Microsoft account.
 
 ## Check ServiceNow and email
 

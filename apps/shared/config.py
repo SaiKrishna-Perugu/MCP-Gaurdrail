@@ -157,6 +157,7 @@ class GatewaySettings(BaseSettings):
     GRAPH_CLIENT_ID: str | None = None
     GRAPH_CLIENT_SECRET: str | None = None
     GRAPH_SENDER: str | None = None
+    GRAPH_PERSONAL_ACCOUNT: bool = False
     EMAIL_RECIPIENTS: str = ""
     REVIEW_PAGE_URL: str = "http://localhost:8000/ui"
 

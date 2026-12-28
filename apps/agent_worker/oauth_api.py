@@ -1,8 +1,8 @@
-"""Small HTTPS client for outside services that use OAuth client credentials."""
+"""Small HTTPS client for outside services that use OAuth."""
 
 import json
 import re
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -15,6 +15,32 @@ _TIMEOUT_SECONDS = 20.0
 
 class ConnectorError(Exception):
     """A failed call, described without addresses, tokens, or message text."""
+
+
+class TokenSource(Protocol):
+    """Supplies access tokens."""
+
+    async def get_token(self) -> str: ...
+
+    async def force_refresh(self) -> str: ...
+
+
+def client_credentials(
+    *,
+    client_id: str,
+    client_secret: str,
+    token_url: str,
+    scope: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> TokenSource:
+    """Sign in as the application itself."""
+    return AgentTokenProvider(
+        client_id=client_id,
+        client_secret=client_secret,
+        token_url=token_url,
+        scope=scope,
+        transport=transport,
+    )
 
 
 def required(value: str | None, setting: str) -> str:
@@ -33,22 +59,13 @@ class OAuthApi:
         name: str,
         *,
         base_url: str,
-        token_url: str,
-        client_id: str,
-        client_secret: str,
-        scope: str | None = None,
+        tokens: TokenSource,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._name = name
         self._base_url = validate_base_url(base_url)
         self._transport = transport
-        self._tokens = AgentTokenProvider(
-            client_id=client_id,
-            client_secret=client_secret,
-            token_url=token_url,
-            scope=scope,
-            transport=transport,
-        )
+        self._tokens = tokens
 
     async def request(
         self,

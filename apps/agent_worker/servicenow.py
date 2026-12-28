@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from apps.agent_worker.oauth_api import ConnectorError, OAuthApi, required
+from apps.agent_worker.oauth_api import ConnectorError, OAuthApi, client_credentials, required
 from apps.shared.config import GatewaySettings
 from apps.shared.connectors import SERVICENOW_ALERT_PREFIX
 from apps.shared.contracts import MAX_DESCRIPTION_LEN, MAX_TITLE_LEN
@@ -67,10 +67,13 @@ class ServiceNowClient:
             OAuthApi(
                 "ServiceNow",
                 base_url=base_url,
-                token_url=f"{base_url}/oauth_token.do",
-                client_id=required(settings.SERVICENOW_CLIENT_ID, "SERVICENOW_CLIENT_ID"),
-                client_secret=required(
-                    settings.SERVICENOW_CLIENT_SECRET, "SERVICENOW_CLIENT_SECRET"
+                tokens=client_credentials(
+                    token_url=f"{base_url}/oauth_token.do",
+                    client_id=required(settings.SERVICENOW_CLIENT_ID, "SERVICENOW_CLIENT_ID"),
+                    client_secret=required(
+                        settings.SERVICENOW_CLIENT_SECRET, "SERVICENOW_CLIENT_SECRET"
+                    ),
+                    transport=transport,
                 ),
                 transport=transport,
             ),

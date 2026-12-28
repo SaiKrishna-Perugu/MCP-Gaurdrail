@@ -11,6 +11,7 @@ networks:
 volumes:
   postgres_data:
   checkpoint_postgres_data:
+  agent_worker_home:
 
 services:
   postgres:
@@ -365,8 +366,12 @@ services:
       GRAPH_CLIENT_ID: ${GRAPH_CLIENT_ID:-}
       GRAPH_CLIENT_SECRET: ${GRAPH_CLIENT_SECRET:-}
       GRAPH_SENDER: ${GRAPH_SENDER:-}
+      GRAPH_PERSONAL_ACCOUNT: ${GRAPH_PERSONAL_ACCOUNT:-false}
       EMAIL_RECIPIENTS: ${EMAIL_RECIPIENTS:-}
       REVIEW_PAGE_URL: ${REVIEW_PAGE_URL:-http://localhost:8000/ui}
+    volumes:
+      # Keeps the Outlook.com sign-in (GRAPH_PERSONAL_ACCOUNT) between restarts.
+      - agent_worker_home:/home/mcpuser
     command: ["python", "-m", "apps.agent_worker.worker", "serve"]
 
   prometheus:
