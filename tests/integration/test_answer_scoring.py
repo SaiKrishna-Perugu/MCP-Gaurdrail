@@ -54,11 +54,12 @@ class ScriptedAgent:
         )
 
 
-def test_there_are_four_incidents_of_each_kind() -> None:
+def test_every_kind_of_incident_is_covered() -> None:
     kinds = [c.category for c in CASES]
-    assert len(CASES) == 20
-    assert len({c.scenario_id for c in CASES}) == len({c.title for c in CASES}) == 20
-    assert {kind: kinds.count(kind) for kind in kinds} == dict.fromkeys(kinds, 4)
+    assert len(CASES) == 28
+    assert len({c.scenario_id for c in CASES}) == len({c.title for c in CASES}) == 28
+    assert min(kinds.count(kind) for kind in kinds) == 5
+    assert kinds.count("not_enough_evidence") == 8
     for case in CASES:
         prs = [(pr["repo"], pr["pr_number"]) for pr in case.setup_prs]
         assert prs == ([(case.repo, case.pr_number)] if case.pr_number else [])
@@ -101,14 +102,14 @@ async def test_every_incident_can_be_solved_and_the_agent_never_sees_the_answer(
 
     assert [(r.case_id, r.verdict) for r in results if r.verdict != "right"] == []
     assert [r.case_id for r in results if r.saw_proof is False] == []
-    assert sum(r.saw_proof is True for r in results) == 16
-    assert len(json.loads(saved.read_text(encoding="utf-8"))) == 20
+    assert sum(r.saw_proof is True for r in results) == 20
+    assert len(json.loads(saved.read_text(encoding="utf-8"))) == 28
 
     shown = "\n".join(agent.shown)
     for case in CASES:
         for secret in (case.scenario_id, case.category, case.true_cause, case.also_correct):
             assert secret not in shown
-    assert "**Right: 20 of 20**" in render(results, "scripted", simulated=False)
+    assert "**Right: 28 of 28**" in render(results, "scripted", simulated=False)
 
 
 async def test_the_run_stops_before_the_spending_limit() -> None:
@@ -135,5 +136,5 @@ def test_a_live_run_needs_a_clear_yes(
         answers.main()
     assert stopped.value.code == 2
     output = capsys.readouterr()
-    assert "20 incidents with gemini-3.8-flash: about $1.43" in output.out
+    assert "28 incidents with gemini-3.8-flash: about $2.00" in output.out
     assert "--confirm-cost" in output.err

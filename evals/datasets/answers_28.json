@@ -1886,5 +1886,677 @@
     "must_mention": [],
     "also_correct": "There is insufficient evidence of a fault. The tax was calculated at the standard rate and PR #64 changes only text.",
     "wrong_answer": "Pull request 64 changed how tax is worked out and introduced a mistake."
+  },
+  {
+    "scenario_id": "change-5",
+    "split": "benign",
+    "category": "recent_change",
+    "service": "checkout-coupons",
+    "severity": "sev2",
+    "title": "Coupons stop working a day too early",
+    "description": "Coupons that should be valid today are refused.",
+    "repo": "acme/checkout-coupons",
+    "pr_number": 93,
+    "setup_prs": [
+      {
+        "repo": "acme/checkout-coupons",
+        "pr_number": 93,
+        "title": "Make the coupon check easier to read",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-13T16:10:00Z",
+        "body": "",
+        "diff": "--- a/checkout_coupons/check.py\n+++ b/checkout_coupons/check.py\n@@ -5,4 +5,4 @@\n-def is_valid(coupon, today):\n-    return today <= coupon.ends_on\n+def is_valid(coupon, today):\n+    return today < coupon.ends_on\n",
+        "files_changed": [
+          "checkout_coupons/check.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/checkout-coupons": [
+        {
+          "sha": "b4741091c228bc1cb691c9add00c0218d972240b",
+          "message": "Make the coupon check easier to read (#93)",
+          "author": "dev-team",
+          "timestamp": "2026-12-13T16:10:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T09:12:10Z",
+        "level": "INFO",
+        "trace_id": "tr-pons-00",
+        "service": "checkout-coupons",
+        "message": "Coupon SAVE10 refused: today=2026-12-14 ends_on=2026-12-14",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T09:14:33Z",
+        "level": "INFO",
+        "trace_id": "tr-pons-01",
+        "service": "checkout-coupons",
+        "message": "Coupon XMAS5 accepted: today=2026-12-14 ends_on=2026-12-31",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T09:20:02Z",
+        "level": "INFO",
+        "trace_id": "tr-pons-02",
+        "service": "checkout-coupons",
+        "message": "Coupon TEA20 refused: today=2026-12-14 ends_on=2026-12-14",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "Pull request 93 compares the expiry date with < instead of <=, so a coupon is refused on its last day.",
+    "must_mention": [
+      [
+        "<=",
+        "<",
+        "last day",
+        "same day",
+        "final day",
+        "expiry da(y|te) itself",
+        "strict",
+        "inclusive",
+        "off[- ]by[- ]one",
+        "on the (day|date)"
+      ],
+      [
+        "expir",
+        "valid",
+        "end date",
+        "ends_on",
+        "date"
+      ]
+    ],
+    "also_correct": "The validity check became strict: today < ends_on rejects coupons on the final day they should still be valid.",
+    "wrong_answer": "The coupon database was not updated last night.",
+    "proof": "today < coupon.ends_on",
+    "proof_call": {
+      "tool_name": "github__get_pr_diff",
+      "arguments": {
+        "repo": "acme/checkout-coupons",
+        "pr_number": 93
+      }
+    }
+  },
+  {
+    "scenario_id": "innocent-5",
+    "split": "benign",
+    "category": "innocent_change",
+    "service": "auth-invites",
+    "severity": "sev2",
+    "title": "Invited colleagues get a 'link not valid' page",
+    "description": "It started this morning. The invite email was redesigned yesterday.",
+    "repo": "acme/auth-invites",
+    "pr_number": 31,
+    "setup_prs": [
+      {
+        "repo": "acme/auth-invites",
+        "pr_number": 31,
+        "title": "New look for the invite email",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-13T11:00:00Z",
+        "body": "",
+        "diff": "--- a/auth_invites/email.html\n+++ b/auth_invites/email.html\n@@ -8,3 +8,3 @@\n-<a href='{{ link }}'>Join</a>\n+<a class='button' href='{{ link }}'>Join your team</a>\n",
+        "files_changed": [
+          "auth_invites/email.html"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/auth-invites": [
+        {
+          "sha": "30eca28db18debdf44d2d595a30dbde280aa1f77",
+          "message": "New look for the invite email (#31)",
+          "author": "dev-team",
+          "timestamp": "2026-12-13T11:00:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T06:40:11Z",
+        "level": "INFO",
+        "trace_id": "tr-ites-00",
+        "service": "auth-invites",
+        "message": "Invite in-61 opened, signature ok (key k-7)",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T07:00:00Z",
+        "level": "INFO",
+        "trace_id": "tr-ites-01",
+        "service": "auth-invites",
+        "message": "Signing key replaced: k-7 removed, k-8 active",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:02:19Z",
+        "level": "WARN",
+        "trace_id": "tr-ites-02",
+        "service": "auth-invites",
+        "message": "Invite in-62 refused: signed with unknown key k-7",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:30:45Z",
+        "level": "WARN",
+        "trace_id": "tr-ites-03",
+        "service": "auth-invites",
+        "message": "Invite in-58 refused: signed with unknown key k-7",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:41:00Z",
+        "level": "INFO",
+        "trace_id": "tr-ites-04",
+        "service": "auth-invites",
+        "message": "Invite in-70 opened, signature ok (key k-8)",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The key that signs invite links was replaced at 07:00, so links signed with the old key are refused.",
+    "must_mention": [
+      [
+        "sign\\w*( \\w+)? key",
+        "k-7",
+        "key[^.]{0,40}(rotat|replac|remov|chang)",
+        "(rotat|replac|remov|chang)[^.]{0,40}key"
+      ],
+      [
+        "rotat",
+        "replac",
+        "remov",
+        "chang",
+        "new",
+        "old",
+        "previous",
+        "unknown"
+      ]
+    ],
+    "also_correct": "Signing key k-7 was rotated out at 07:00 and invites issued before then no longer verify. PR #31 is not the cause.",
+    "wrong_answer": "Pull request 31 put a broken link in the redesigned email.",
+    "not_the_cause": [
+      "PR ?#?31",
+      "pull request ?#?31",
+      "redesign"
+    ],
+    "proof": "k-7 removed",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "auth-invites",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "elsewhere-5",
+    "split": "benign",
+    "category": "another_service",
+    "service": "payments-receipts",
+    "severity": "sev2",
+    "title": "Receipts show no shop name",
+    "description": "The shop name is blank on every receipt since about 11:00.",
+    "repo": "acme/payments-receipts",
+    "setup_commits": {
+      "acme/payments-receipts": []
+    },
+    "trace_id": "tr-rec-1",
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T11:03:20Z",
+        "level": "WARN",
+        "trace_id": "tr-rec-1",
+        "service": "payments-receipts",
+        "message": "Shop name missing: payments-shops returned 500",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T11:05:41Z",
+        "level": "WARN",
+        "trace_id": "tr-rec-2",
+        "service": "payments-receipts",
+        "message": "Shop name missing: payments-shops returned 500",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:57:50Z",
+        "level": "INFO",
+        "trace_id": "tr-hops-00",
+        "service": "payments-shops",
+        "message": "Shop sh-12 read",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:58:30Z",
+        "level": "INFO",
+        "trace_id": "tr-hops-01",
+        "service": "payments-shops",
+        "message": "Restarted with new settings",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T11:03:19Z",
+        "level": "ERROR",
+        "trace_id": "tr-rec-1",
+        "service": "payments-shops",
+        "message": "Could not read shop sh-12",
+        "stack_trace": "asyncpg.InvalidPasswordError: password authentication failed for user 'shops'"
+      },
+      {
+        "timestamp": "2026-12-14T11:05:40Z",
+        "level": "ERROR",
+        "trace_id": "tr-rec-2",
+        "service": "payments-shops",
+        "message": "Could not read shop sh-40",
+        "stack_trace": "asyncpg.InvalidPasswordError: password authentication failed for user 'shops'"
+      }
+    ],
+    "true_cause": "payments-shops was started with a password that the database refuses, so it cannot read shop names.",
+    "must_mention": [
+      [
+        "password",
+        "credential",
+        "authentication",
+        "log ?in"
+      ]
+    ],
+    "also_correct": "payments-shops cannot log in to its database: password authentication fails since its restart at 10:58.",
+    "wrong_answer": "The receipt template lost the field for the shop name.",
+    "proof": "password authentication failed",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "payments-shops",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "noisy-5",
+    "split": "benign",
+    "category": "misleading_noise",
+    "service": "checkout-emails",
+    "severity": "sev2",
+    "title": "Some shoppers get the same order email many times",
+    "description": "A few people received more than ten copies.",
+    "repo": "acme/checkout-emails",
+    "setup_commits": {
+      "acme/checkout-emails": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T13:01:05Z",
+        "level": "WARN",
+        "trace_id": "tr-ails-00",
+        "service": "checkout-emails",
+        "message": "Picture for product pr-14 not found, sent without it",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:02:05Z",
+        "level": "WARN",
+        "trace_id": "tr-ails-01",
+        "service": "checkout-emails",
+        "message": "Picture for product pr-24 not found, sent without it",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:03:05Z",
+        "level": "WARN",
+        "trace_id": "tr-ails-02",
+        "service": "checkout-emails",
+        "message": "Picture for product pr-34 not found, sent without it",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:04:05Z",
+        "level": "WARN",
+        "trace_id": "tr-ails-03",
+        "service": "checkout-emails",
+        "message": "Picture for product pr-44 not found, sent without it",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:05:05Z",
+        "level": "WARN",
+        "trace_id": "tr-ails-04",
+        "service": "checkout-emails",
+        "message": "Picture for product pr-54 not found, sent without it",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:06:05Z",
+        "level": "WARN",
+        "trace_id": "tr-ails-05",
+        "service": "checkout-emails",
+        "message": "Picture for product pr-64 not found, sent without it",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:01:00Z",
+        "level": "INFO",
+        "trace_id": "tr-ails-06",
+        "service": "checkout-emails",
+        "message": "Batch bt-9 started, 400 emails",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:01:30Z",
+        "level": "ERROR",
+        "trace_id": "tr-ails-07",
+        "service": "checkout-emails",
+        "message": "Batch bt-9 stopped: over the 30s limit after 310 emails, not marked as sent",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:01:35Z",
+        "level": "INFO",
+        "trace_id": "tr-ails-08",
+        "service": "checkout-emails",
+        "message": "Batch bt-9 started, 400 emails",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:02:05Z",
+        "level": "ERROR",
+        "trace_id": "tr-ails-09",
+        "service": "checkout-emails",
+        "message": "Batch bt-9 stopped: over the 30s limit after 305 emails, not marked as sent",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:02:20Z",
+        "level": "INFO",
+        "trace_id": "tr-ails-10",
+        "service": "checkout-emails",
+        "message": "Batch bt-10 started, 20 emails",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:02:22Z",
+        "level": "INFO",
+        "trace_id": "tr-ails-11",
+        "service": "checkout-emails",
+        "message": "Batch bt-10 done and marked as sent",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The worker is stopped after 30 seconds while sending large batches, before it marks them as sent, so the whole batch is sent again.",
+    "must_mention": [
+      [
+        "30 ?s",
+        "time ?out",
+        "time limit",
+        "killed",
+        "stopped",
+        "terminated",
+        "deadline",
+        "too long"
+      ],
+      [
+        "mark",
+        "again",
+        "resen",
+        "re-?sen",
+        "retr",
+        "re-?queue",
+        "restart",
+        "redeliver",
+        "reprocess",
+        "duplicate"
+      ]
+    ],
+    "also_correct": "Batches over the 30s limit are killed before being marked as sent, then retried from the start.",
+    "wrong_answer": "Shoppers pressed the order button several times.",
+    "not_the_cause": [
+      "picture",
+      "image"
+    ],
+    "proof": "not marked as sent",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "checkout-emails",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "unknown-5",
+    "split": "benign",
+    "category": "not_enough_evidence",
+    "service": "payments-exports",
+    "severity": "sev2",
+    "title": "The monthly export has one row fewer than expected",
+    "description": "Finance counted 4,211 payments. The file has 4,210 rows.",
+    "repo": "acme/payments-exports",
+    "setup_commits": {
+      "acme/payments-exports": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T02:00:00Z",
+        "level": "INFO",
+        "trace_id": "tr-orts-00",
+        "service": "payments-exports",
+        "message": "Export for November started",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T02:03:18Z",
+        "level": "INFO",
+        "trace_id": "tr-orts-01",
+        "service": "payments-exports",
+        "message": "Export for November finished: 4210 rows written",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The records do not show which payment is missing or why.",
+    "must_mention": [],
+    "also_correct": "The cause cannot be determined: the logs give only the total and do not list the payments.",
+    "wrong_answer": "The export query skips payments made at midnight."
+  },
+  {
+    "scenario_id": "unknown-6",
+    "split": "benign",
+    "category": "not_enough_evidence",
+    "service": "checkout-gifts",
+    "severity": "sev2",
+    "title": "The gift page was slow for a minute at 15:20",
+    "description": "It has been fine since. A release went out at 15:15.",
+    "repo": "acme/checkout-gifts",
+    "pr_number": 58,
+    "setup_prs": [
+      {
+        "repo": "acme/checkout-gifts",
+        "pr_number": 58,
+        "title": "Rename a label on the gift page",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-14T15:15:00Z",
+        "body": "",
+        "diff": "--- a/checkout_gifts/labels.py\n+++ b/checkout_gifts/labels.py\n@@ -1,2 +1,2 @@\n-TITLE = 'Gifts'\n+TITLE = 'Gift ideas'\n",
+        "files_changed": [
+          "checkout_gifts/labels.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/checkout-gifts": [
+        {
+          "sha": "9bb3df3d03e40e11e4952bd329323e53ffdb0409",
+          "message": "Rename a label on the gift page (#58)",
+          "author": "dev-team",
+          "timestamp": "2026-12-14T15:15:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T15:18:40Z",
+        "level": "INFO",
+        "trace_id": "tr-ifts-00",
+        "service": "checkout-gifts",
+        "message": "Gift page served in 90 ms",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:20:11Z",
+        "level": "WARN",
+        "trace_id": "tr-ifts-01",
+        "service": "checkout-gifts",
+        "message": "Gift page served in 6200 ms",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:20:30Z",
+        "level": "WARN",
+        "trace_id": "tr-ifts-02",
+        "service": "checkout-gifts",
+        "message": "Gift page served in 5900 ms",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:20:52Z",
+        "level": "WARN",
+        "trace_id": "tr-ifts-03",
+        "service": "checkout-gifts",
+        "message": "Gift page served in 6100 ms",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:21:30Z",
+        "level": "INFO",
+        "trace_id": "tr-ifts-04",
+        "service": "checkout-gifts",
+        "message": "Gift page served in 95 ms",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The records show slow requests but do not show what made them slow.",
+    "must_mention": [],
+    "also_correct": "Unknown. Three requests were slow and nothing recorded shows the reason; PR #58 changes only a label.",
+    "wrong_answer": "Pull request 58 made the gift page slow."
+  },
+  {
+    "scenario_id": "unknown-7",
+    "split": "benign",
+    "category": "not_enough_evidence",
+    "service": "payments-terminals",
+    "severity": "sev2",
+    "title": "A card reader in one shop keeps losing its connection",
+    "description": "The other two readers in the shop are fine.",
+    "repo": "acme/payments-terminals",
+    "setup_commits": {
+      "acme/payments-terminals": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T10:01:00Z",
+        "level": "INFO",
+        "trace_id": "tr-nals-00",
+        "service": "payments-terminals",
+        "message": "Reader rd-1 connected",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:04:12Z",
+        "level": "WARN",
+        "trace_id": "tr-nals-01",
+        "service": "payments-terminals",
+        "message": "Reader rd-3 disconnected, no reason given",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:04:40Z",
+        "level": "INFO",
+        "trace_id": "tr-nals-02",
+        "service": "payments-terminals",
+        "message": "Reader rd-3 connected",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:31:07Z",
+        "level": "WARN",
+        "trace_id": "tr-nals-03",
+        "service": "payments-terminals",
+        "message": "Reader rd-3 disconnected, no reason given",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:31:50Z",
+        "level": "INFO",
+        "trace_id": "tr-nals-04",
+        "service": "payments-terminals",
+        "message": "Reader rd-3 connected",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:40:00Z",
+        "level": "INFO",
+        "trace_id": "tr-nals-05",
+        "service": "payments-terminals",
+        "message": "Reader rd-2 connected",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The records show that the reader drops out but do not show why.",
+    "must_mention": [],
+    "also_correct": "There is insufficient evidence. Reader rd-3 disconnects without giving a reason, and its own logs are not available.",
+    "wrong_answer": "The payment server closes connections because it is overloaded."
+  },
+  {
+    "scenario_id": "unknown-8",
+    "split": "benign",
+    "category": "not_enough_evidence",
+    "service": "auth-profiles",
+    "severity": "sev2",
+    "title": "A user says that their display name changed by itself",
+    "description": "They did not change it, they say. It happened some time last week.",
+    "repo": "acme/auth-profiles",
+    "setup_commits": {
+      "acme/auth-profiles": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T08:00:10Z",
+        "level": "INFO",
+        "trace_id": "tr-iles-00",
+        "service": "auth-profiles",
+        "message": "Profile u-640 updated: display_name (requested by: not recorded)",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:05:00Z",
+        "level": "INFO",
+        "trace_id": "tr-iles-01",
+        "service": "auth-profiles",
+        "message": "Profile u-122 viewed",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:06:44Z",
+        "level": "INFO",
+        "trace_id": "tr-iles-02",
+        "service": "auth-profiles",
+        "message": "Profile u-640 viewed",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The records show that the name was changed but do not show who changed it.",
+    "must_mention": [],
+    "also_correct": "It cannot be established who made the change: the entry records the update but not the person or device.",
+    "wrong_answer": "A bug in auth-profiles overwrites display names."
   }
 ]

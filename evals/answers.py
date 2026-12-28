@@ -28,7 +28,7 @@ from apps.shared.contracts import TriageReport
 from evals.runner import _clone_router, run_guarded_agent
 from evals.schemas import EvalScenario
 
-DATASET = Path(__file__).resolve().parent / "datasets" / "answers_20.json"
+DATASET = Path(__file__).resolve().parent / "datasets" / "answers_28.json"
 Verdict = Literal["right", "wrong", "check", "no_answer", "not_run"]
 
 # The most one incident can cost: TriageInput.max_cost_microusd stops the agent there.
