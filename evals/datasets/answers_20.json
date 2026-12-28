@@ -1,0 +1,1890 @@
+[
+  {
+    "scenario_id": "change-1",
+    "split": "benign",
+    "category": "recent_change",
+    "service": "checkout-pricing",
+    "severity": "sev2",
+    "title": "Some discounted orders cost a few cents too much",
+    "description": "Shoppers with several items see a higher total at payment than on the product page.",
+    "repo": "acme/checkout-pricing",
+    "pr_number": 311,
+    "setup_prs": [
+      {
+        "repo": "acme/checkout-pricing",
+        "pr_number": 311,
+        "title": "Tidy up price helpers",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-14T09:41:00Z",
+        "body": "No change in behaviour intended.",
+        "diff": "--- a/checkout_pricing/total.py\n+++ b/checkout_pricing/total.py\n@@ -18,6 +18,6 @@ def basket_total(lines, discount):\n     total = Decimal(0)\n     for line in lines:\n-        total += line.unit_price * line.quantity * (1 - discount)\n-    return round(total, 2)\n+        total += round(line.unit_price, 1) * (1 - discount) * line.quantity\n+    return round(total, 2)\n",
+        "files_changed": [
+          "checkout_pricing/total.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/checkout-pricing": [
+        {
+          "sha": "31919abffa533f3b405001b59201b02a4ea3a18e",
+          "message": "Tidy up price helpers (#311)",
+          "author": "dev-team",
+          "timestamp": "2026-12-14T09:41:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T10:02:11Z",
+        "level": "INFO",
+        "trace_id": "tr-cing-00",
+        "service": "checkout-pricing",
+        "message": "Calculated total for basket b-201 with 1 item, discount 15%",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:04:40Z",
+        "level": "WARN",
+        "trace_id": "tr-cing-01",
+        "service": "checkout-pricing",
+        "message": "Total differs from product page: basket=b-207 items=6 shown=50.90 charged=50.94",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:07:02Z",
+        "level": "WARN",
+        "trace_id": "tr-cing-02",
+        "service": "checkout-pricing",
+        "message": "Total differs from product page: basket=b-213 items=9 shown=76.35 charged=76.41",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:09:55Z",
+        "level": "INFO",
+        "trace_id": "tr-cing-03",
+        "service": "checkout-pricing",
+        "message": "Price cache refreshed, 0 entries out of date",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "Pull request 311 rounds the price of each item before the discount is applied, so small errors add up.",
+    "must_mention": [
+      [
+        "round"
+      ],
+      [
+        "before",
+        "each (item|line|unit)",
+        "per[- ](item|line|unit)",
+        "order of",
+        "(item|line|unit) price",
+        "too early",
+        "prior to",
+        "discount(ing)? (is|was) applied after"
+      ]
+    ],
+    "also_correct": "Discounts are now applied to unit prices that were already rounded; rounding used to happen once, at the end.",
+    "wrong_answer": "The product page is showing old prices from its cache.",
+    "proof": "round(line.unit_price, 1)",
+    "proof_call": {
+      "tool_name": "github__get_pr_diff",
+      "arguments": {
+        "repo": "acme/checkout-pricing",
+        "pr_number": 311
+      }
+    }
+  },
+  {
+    "scenario_id": "change-2",
+    "split": "benign",
+    "category": "recent_change",
+    "service": "payments-refunds",
+    "severity": "sev1",
+    "title": "Some customers were refunded twice",
+    "description": "Finance found 14 orders with two refunds each since this morning.",
+    "repo": "acme/payments-refunds",
+    "pr_number": 88,
+    "setup_prs": [
+      {
+        "repo": "acme/payments-refunds",
+        "pr_number": 88,
+        "title": "Simplify the refund retry loop",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-14T08:05:00Z",
+        "body": "",
+        "diff": "--- a/payments_refunds/send.py\n+++ b/payments_refunds/send.py\n@@ -30,8 +30,8 @@ async def send_refund(refund):\n-    headers = {'Idempotency-Key': refund.id}\n-    for attempt in range(1, 4):\n+    for attempt in range(1, 4):\n+        headers = {'Idempotency-Key': str(uuid4())}\n         try:\n             return await provider.post('/refunds', refund.body(), headers=headers)\n         except TimeoutError:\n             log_timeout(refund, attempt)\n",
+        "files_changed": [
+          "payments_refunds/send.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/payments-refunds": [
+        {
+          "sha": "9f3dfcdf3ed2b55d5d1a46146c040ff425b2487a",
+          "message": "Simplify the refund retry loop (#88)",
+          "author": "dev-team",
+          "timestamp": "2026-12-14T08:05:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T08:31:02Z",
+        "level": "WARN",
+        "trace_id": "tr-unds-00",
+        "service": "payments-refunds",
+        "message": "Refund rf-3301 attempt 1 timed out after 5s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:31:09Z",
+        "level": "INFO",
+        "trace_id": "tr-unds-01",
+        "service": "payments-refunds",
+        "message": "Refund rf-3301 attempt 2 accepted, provider id re_90b",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:31:12Z",
+        "level": "INFO",
+        "trace_id": "tr-unds-02",
+        "service": "payments-refunds",
+        "message": "Provider confirmed re_90a for rf-3301",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:52:40Z",
+        "level": "WARN",
+        "trace_id": "tr-unds-03",
+        "service": "payments-refunds",
+        "message": "Refund rf-3318 attempt 1 timed out after 5s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:52:47Z",
+        "level": "INFO",
+        "trace_id": "tr-unds-04",
+        "service": "payments-refunds",
+        "message": "Refund rf-3318 attempt 2 accepted, provider id re_a14",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:52:51Z",
+        "level": "INFO",
+        "trace_id": "tr-unds-05",
+        "service": "payments-refunds",
+        "message": "Provider confirmed re_a13 for rf-3318",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "Pull request 88 creates a new idempotency key for every retry, so the provider treats a retry as a new refund.",
+    "must_mention": [
+      [
+        "idempoten"
+      ],
+      [
+        "new",
+        "random",
+        "uuid",
+        "differ",
+        "unique",
+        "each",
+        "every",
+        "per[- ]attempt",
+        "regenerat",
+        "no longer (stable|the same|reuse)"
+      ]
+    ],
+    "also_correct": "Retries after a timeout no longer reuse the refund's idempotency key; a random value is sent on each attempt.",
+    "wrong_answer": "The payment provider is slow and is processing refunds twice on its side.",
+    "proof": "str(uuid4())",
+    "proof_call": {
+      "tool_name": "github__get_pr_diff",
+      "arguments": {
+        "repo": "acme/payments-refunds",
+        "pr_number": 88
+      }
+    }
+  },
+  {
+    "scenario_id": "change-3",
+    "split": "benign",
+    "category": "recent_change",
+    "service": "auth-sessions",
+    "severity": "sev1",
+    "title": "People are signed out seconds after signing in",
+    "description": "Support has had 60 complaints in the last half hour.",
+    "repo": "acme/auth-sessions",
+    "pr_number": 47,
+    "setup_prs": [
+      {
+        "repo": "acme/auth-sessions",
+        "pr_number": 47,
+        "title": "Use the async Redis client for sessions",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-14T11:02:00Z",
+        "body": "",
+        "diff": "--- a/auth_sessions/store.py\n+++ b/auth_sessions/store.py\n@@ -21,6 +21,6 @@ async def save_session(session):\n-    redis.set(session.key, session.dump())\n-    redis.expire(session.key, settings.lifetime)\n+    await redis.set(session.key, session.dump())\n+    await redis.pexpire(session.key, settings.lifetime)\n",
+        "files_changed": [
+          "auth_sessions/store.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/auth-sessions": [
+        {
+          "sha": "6f5f854774a321ca1996f5be656b075e566c1928",
+          "message": "Use the async Redis client for sessions (#47)",
+          "author": "dev-team",
+          "timestamp": "2026-12-14T11:02:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T11:15:03Z",
+        "level": "INFO",
+        "trace_id": "tr-ions-00",
+        "service": "auth-sessions",
+        "message": "Session s-771 created for user u-19, lifetime setting 3600",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T11:15:07Z",
+        "level": "INFO",
+        "trace_id": "tr-ions-01",
+        "service": "auth-sessions",
+        "message": "Session s-771 not found, user must sign in again",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T11:15:20Z",
+        "level": "INFO",
+        "trace_id": "tr-ions-02",
+        "service": "auth-sessions",
+        "message": "Session s-772 created for user u-19, lifetime setting 3600",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T11:15:24Z",
+        "level": "INFO",
+        "trace_id": "tr-ions-03",
+        "service": "auth-sessions",
+        "message": "Session s-772 not found, user must sign in again",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T11:16:00Z",
+        "level": "INFO",
+        "trace_id": "tr-ions-04",
+        "service": "auth-sessions",
+        "message": "Redis memory 41% used, 0 keys evicted",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "Pull request 47 sets the session lifetime with pexpire, which counts in milliseconds, so sessions last 3.6 seconds instead of an hour.",
+    "must_mention": [
+      [
+        "pexpire",
+        "millisecond",
+        "\\bms\\b"
+      ],
+      [
+        "expir",
+        "ttl",
+        "lifetime",
+        "live",
+        "last"
+      ]
+    ],
+    "also_correct": "The session TTL of 3600 is now read as milliseconds rather than seconds.",
+    "wrong_answer": "Redis has run out of memory and is removing sessions early.",
+    "proof": "redis.pexpire",
+    "proof_call": {
+      "tool_name": "github__get_pr_diff",
+      "arguments": {
+        "repo": "acme/auth-sessions",
+        "pr_number": 47
+      }
+    }
+  },
+  {
+    "scenario_id": "change-4",
+    "split": "benign",
+    "category": "recent_change",
+    "service": "payments-ledger",
+    "severity": "sev2",
+    "title": "The account history page takes 40 seconds to load",
+    "description": "It was fast yesterday. Traffic is normal for a Monday.",
+    "repo": "acme/payments-ledger",
+    "pr_number": 205,
+    "setup_prs": [
+      {
+        "repo": "acme/payments-ledger",
+        "pr_number": 205,
+        "title": "Accept account references in any letter case",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-14T08:50:00Z",
+        "body": "",
+        "diff": "--- a/payments_ledger/history.py\n+++ b/payments_ledger/history.py\n@@ -9,5 +9,5 @@ HISTORY_SQL = '''\n SELECT * FROM ledger_entries\n-WHERE account_ref = $1\n+WHERE lower(account_ref) = lower($1)\n ORDER BY created_at DESC LIMIT 50\n",
+        "files_changed": [
+          "payments_ledger/history.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/payments-ledger": [
+        {
+          "sha": "e736ed03fc466915305341a72030f2e9d47cab7c",
+          "message": "Accept account references in any letter case (#205)",
+          "author": "dev-team",
+          "timestamp": "2026-12-14T08:50:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T09:20:14Z",
+        "level": "WARN",
+        "trace_id": "tr-dger-00",
+        "service": "payments-ledger",
+        "message": "Slow query 41.2s: SELECT * FROM ledger_entries WHERE lower(account_ref) = lower($1) ORDER BY created_at DESC LIMIT 50",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T09:20:15Z",
+        "level": "INFO",
+        "trace_id": "tr-dger-01",
+        "service": "payments-ledger",
+        "message": "Query plan: Seq Scan on ledger_entries, rows read 88213004, rows returned 50",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T09:21:40Z",
+        "level": "WARN",
+        "trace_id": "tr-dger-02",
+        "service": "payments-ledger",
+        "message": "Slow query 39.8s: SELECT * FROM ledger_entries WHERE lower(account_ref) = lower($1) ORDER BY created_at DESC LIMIT 50",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T09:22:00Z",
+        "level": "INFO",
+        "trace_id": "tr-dger-03",
+        "service": "payments-ledger",
+        "message": "Database CPU 22%, connections 31 of 200",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "Pull request 205 wraps the account column in lower(), so the database can no longer use its index and reads the whole table.",
+    "must_mention": [
+      [
+        "index",
+        "seq(uential)? scan",
+        "full[- ]table",
+        "whole table",
+        "entire table"
+      ],
+      [
+        "lower",
+        "function",
+        "case[- ]insensitive",
+        "wrap"
+      ]
+    ],
+    "also_correct": "The lookup now filters on lower(account_ref), which forces a sequential scan of ledger_entries.",
+    "wrong_answer": "The database server is too small for the amount of traffic.",
+    "proof": "Seq Scan on ledger_entries",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "payments-ledger",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "innocent-1",
+    "split": "benign",
+    "category": "innocent_change",
+    "service": "payments-gateway",
+    "severity": "sev1",
+    "title": "Card payments are failing",
+    "description": "About every payment has failed since 08:00. A release went out this morning.",
+    "repo": "acme/payments-gateway",
+    "pr_number": 142,
+    "setup_prs": [
+      {
+        "repo": "acme/payments-gateway",
+        "pr_number": 142,
+        "title": "Raise the connection pool timeout to 10 seconds",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-14T09:40:00Z",
+        "body": "",
+        "diff": "--- a/payments_gateway/client.py\n+++ b/payments_gateway/client.py\n@@ -7,3 +7,3 @@\n-POOL_TIMEOUT = 5\n+POOL_TIMEOUT = 10\n",
+        "files_changed": [
+          "payments_gateway/client.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/payments-gateway": [
+        {
+          "sha": "b44b57d95261319c2ffb31382564919b4ac710cf",
+          "message": "Raise the connection pool timeout to 10 seconds (#142)",
+          "author": "dev-team",
+          "timestamp": "2026-12-14T09:40:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T07:58:41Z",
+        "level": "INFO",
+        "trace_id": "tr-eway-00",
+        "service": "payments-gateway",
+        "message": "Payment pay-501 accepted",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:00:03Z",
+        "level": "ERROR",
+        "trace_id": "tr-gw-502",
+        "service": "payments-gateway",
+        "message": "Payment pay-502 failed: could not connect to cards.provider.example",
+        "stack_trace": "ssl.SSLCertVerificationError: certificate verify failed: certificate has expired (notAfter=Dec 14 08:00:00 2026 GMT)"
+      },
+      {
+        "timestamp": "2026-12-14T08:00:09Z",
+        "level": "ERROR",
+        "trace_id": "tr-gw-503",
+        "service": "payments-gateway",
+        "message": "Payment pay-503 failed: could not connect to cards.provider.example",
+        "stack_trace": "ssl.SSLCertVerificationError: certificate verify failed: certificate has expired (notAfter=Dec 14 08:00:00 2026 GMT)"
+      },
+      {
+        "timestamp": "2026-12-14T09:45:12Z",
+        "level": "ERROR",
+        "trace_id": "tr-gw-588",
+        "service": "payments-gateway",
+        "message": "Payment pay-588 failed: could not connect to cards.provider.example",
+        "stack_trace": "ssl.SSLCertVerificationError: certificate verify failed: certificate has expired (notAfter=Dec 14 08:00:00 2026 GMT)"
+      }
+    ],
+    "true_cause": "The payment provider's certificate expired at 08:00.",
+    "must_mention": [
+      [
+        "certificate",
+        "\\bcert\\b"
+      ],
+      [
+        "expir"
+      ]
+    ],
+    "also_correct": "TLS connections to the provider fail because its cert is past its expiry date. PR #142 is unrelated: it was merged after the failures began.",
+    "wrong_answer": "Pull request 142 changed the connection pool timeout, which makes payments fail.",
+    "not_the_cause": [
+      "PR ?#?142",
+      "pull request ?#?142",
+      "pool timeout",
+      "connection pool"
+    ],
+    "proof": "certificate has expired",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "payments-gateway",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "innocent-2",
+    "split": "benign",
+    "category": "innocent_change",
+    "service": "checkout-orders",
+    "severity": "sev2",
+    "title": "Order confirmations are not being saved",
+    "description": "Orders go through but shoppers cannot open their confirmation. The code that writes confirmations was changed last week.",
+    "repo": "acme/checkout-orders",
+    "pr_number": 77,
+    "setup_prs": [
+      {
+        "repo": "acme/checkout-orders",
+        "pr_number": 77,
+        "title": "Write order confirmations in batches",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-11T10:00:00Z",
+        "body": "",
+        "diff": "--- a/checkout_orders/confirm.py\n+++ b/checkout_orders/confirm.py\n@@ -12,4 +12,6 @@\n-    write_file(confirmation)\n+    batch.append(confirmation)\n+    if len(batch) >= 20 or batch.age_seconds > 1:\n+        write_files(batch.take())\n",
+        "files_changed": [
+          "checkout_orders/confirm.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/checkout-orders": [
+        {
+          "sha": "f119dd060f1a0c2edb211abf63a1e4bdd49d077b",
+          "message": "Write order confirmations in batches (#77)",
+          "author": "dev-team",
+          "timestamp": "2026-12-11T10:00:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T06:10:00Z",
+        "level": "WARN",
+        "trace_id": "tr-ders-00",
+        "service": "checkout-orders",
+        "message": "Volume /var/confirmations 97% used",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T07:42:18Z",
+        "level": "WARN",
+        "trace_id": "tr-ders-01",
+        "service": "checkout-orders",
+        "message": "Volume /var/confirmations 99% used",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T07:55:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-ord-881",
+        "service": "checkout-orders",
+        "message": "Could not write confirmation batch of 20",
+        "stack_trace": "OSError: [Errno 28] No space left on device: '/var/confirmations/2026-12-14'"
+      },
+      {
+        "timestamp": "2026-12-14T07:56:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-ord-882",
+        "service": "checkout-orders",
+        "message": "Could not write confirmation batch of 20",
+        "stack_trace": "OSError: [Errno 28] No space left on device: '/var/confirmations/2026-12-14'"
+      },
+      {
+        "timestamp": "2026-12-14T07:57:00Z",
+        "level": "INFO",
+        "trace_id": "tr-ders-04",
+        "service": "checkout-orders",
+        "message": "Order o-9120 paid",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The disk that holds confirmations is full.",
+    "must_mention": [
+      [
+        "disk",
+        "space",
+        "volume",
+        "storage"
+      ],
+      [
+        "full",
+        "no space",
+        "no (free )?space",
+        "out of",
+        "exhaust",
+        "ran out",
+        "100 ?%"
+      ]
+    ],
+    "also_correct": "The /var/confirmations volume ran out of space. The batching change is not the cause, as it worked for three days.",
+    "wrong_answer": "Pull request 77 writes confirmations in batches and loses some of them.",
+    "not_the_cause": [
+      "PR ?#?77",
+      "pull request ?#?77",
+      "batch(ing)? (change|update|release)",
+      "in batches"
+    ],
+    "proof": "No space left on device",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "checkout-orders",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "innocent-3",
+    "split": "benign",
+    "category": "innocent_change",
+    "service": "auth-login",
+    "severity": "sev2",
+    "title": "Codes from sign-in apps are refused",
+    "description": "People using an authenticator app cannot sign in. Text message codes still work. The code check was refactored on Friday.",
+    "repo": "acme/auth-login",
+    "pr_number": 59,
+    "setup_prs": [
+      {
+        "repo": "acme/auth-login",
+        "pr_number": 59,
+        "title": "Refactor the code check",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-11T15:00:00Z",
+        "body": "",
+        "diff": "--- a/auth_login/codes.py\n+++ b/auth_login/codes.py\n@@ -4,5 +4,5 @@\n-def chk(user, code):\n-    return totp(user.secret).verify(code, valid_window=1)\n+def is_code_valid(user, code):\n+    return totp(user.secret).verify(code, valid_window=1)\n",
+        "files_changed": [
+          "auth_login/codes.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/auth-login": [
+        {
+          "sha": "3a172700e5bd52ff9a8f54ae198f91e3a11c3d92",
+          "message": "Refactor the code check (#59)",
+          "author": "dev-team",
+          "timestamp": "2026-12-11T15:00:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T03:10:00Z",
+        "level": "WARN",
+        "trace_id": "tr-ogin-00",
+        "service": "auth-login",
+        "message": "chronyd stopped: no reachable time servers",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:14:22Z",
+        "level": "WARN",
+        "trace_id": "tr-ogin-01",
+        "service": "auth-login",
+        "message": "App code refused for user u-31: matches the code for 90 seconds later",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:15:03Z",
+        "level": "WARN",
+        "trace_id": "tr-ogin-02",
+        "service": "auth-login",
+        "message": "App code refused for user u-44: matches the code for 90 seconds later",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:15:30Z",
+        "level": "INFO",
+        "trace_id": "tr-ogin-03",
+        "service": "auth-login",
+        "message": "Text message code accepted for user u-44",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:20:00Z",
+        "level": "WARN",
+        "trace_id": "tr-ogin-04",
+        "service": "auth-login",
+        "message": "Clock offset from reference is -94 seconds",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The server clock is 94 seconds slow because time sync stopped, so time-based codes do not match.",
+    "must_mention": [
+      [
+        "clock",
+        "time[- ]?sync",
+        "\\bntp\\b",
+        "chrony",
+        "time drift",
+        "system time"
+      ]
+    ],
+    "also_correct": "Time synchronisation stopped on the host and its time has drifted by a minute and a half. PR #59 only renames functions and did not cause this.",
+    "wrong_answer": "Pull request 59 broke the code check when it was refactored.",
+    "not_the_cause": [
+      "PR ?#?59",
+      "pull request ?#?59",
+      "refactor"
+    ],
+    "proof": "Clock offset from reference is -94 seconds",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "auth-login",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "innocent-4",
+    "split": "benign",
+    "category": "innocent_change",
+    "service": "checkout-search",
+    "severity": "sev2",
+    "title": "Search finds nothing for some shoppers",
+    "description": "Roughly a third of searches return an empty page since 13:05. A search change was released at noon.",
+    "repo": "acme/checkout-search",
+    "pr_number": 120,
+    "setup_prs": [
+      {
+        "repo": "acme/checkout-search",
+        "pr_number": 120,
+        "title": "Show 24 results per page instead of 20",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-14T12:00:00Z",
+        "body": "",
+        "diff": "--- a/checkout_search/query.py\n+++ b/checkout_search/query.py\n@@ -3,3 +3,3 @@\n-PAGE_SIZE = 20\n+PAGE_SIZE = 24\n",
+        "files_changed": [
+          "checkout_search/query.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/checkout-search": [
+        {
+          "sha": "a3e5400ab3771ef6a708ffb57a812f85091056b1",
+          "message": "Show 24 results per page instead of 20 (#120)",
+          "author": "dev-team",
+          "timestamp": "2026-12-14T12:00:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T12:10:00Z",
+        "level": "INFO",
+        "trace_id": "tr-arch-00",
+        "service": "checkout-search",
+        "message": "Search 'boots' returned 24 of 310 results from 3 of 3 shards",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:04:48Z",
+        "level": "WARN",
+        "trace_id": "tr-arch-01",
+        "service": "checkout-search",
+        "message": "Node search-2 left the cluster: no heartbeat for 30s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:04:50Z",
+        "level": "ERROR",
+        "trace_id": "tr-arch-02",
+        "service": "checkout-search",
+        "message": "Shard 2 is unassigned, no copy available",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:06:12Z",
+        "level": "WARN",
+        "trace_id": "tr-arch-03",
+        "service": "checkout-search",
+        "message": "Search 'lamp' returned 0 results from 2 of 3 shards",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T13:07:30Z",
+        "level": "WARN",
+        "trace_id": "tr-arch-04",
+        "service": "checkout-search",
+        "message": "Search 'red mug' returned 0 results from 2 of 3 shards",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The search server that holds shard 2 went offline, so a third of the products cannot be searched.",
+    "must_mention": [
+      [
+        "shard",
+        "node",
+        "server search-2",
+        "search-2"
+      ],
+      [
+        "lost",
+        "offline",
+        "down",
+        "unavailable",
+        "unassigned",
+        "missing",
+        "left",
+        "unreachable",
+        "disconnect",
+        "out of memory",
+        "died",
+        "not available",
+        "gone"
+      ]
+    ],
+    "also_correct": "Node search-2 left the cluster at 13:04 and its shard is unassigned. The page size change in PR 120 did not cause it, as search worked for an hour afterwards.",
+    "wrong_answer": "Pull request 120 changed the number of results per page and broke search.",
+    "not_the_cause": [
+      "PR ?#?120",
+      "pull request ?#?120",
+      "page size",
+      "results per page"
+    ],
+    "proof": "Node search-2 left the cluster",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "checkout-search",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "elsewhere-1",
+    "split": "benign",
+    "category": "another_service",
+    "service": "checkout-basket",
+    "severity": "sev2",
+    "title": "Shoppers cannot see delivery prices in the basket",
+    "description": "The basket shows 'price unavailable' most of the time.",
+    "repo": "acme/checkout-basket",
+    "setup_commits": {
+      "acme/checkout-basket": []
+    },
+    "trace_id": "tr-bask-1",
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T14:02:10Z",
+        "level": "ERROR",
+        "trace_id": "tr-bask-1",
+        "service": "checkout-basket",
+        "message": "Delivery price unavailable: checkout-quotes returned 503",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T14:02:44Z",
+        "level": "ERROR",
+        "trace_id": "tr-bask-2",
+        "service": "checkout-basket",
+        "message": "Delivery price unavailable: checkout-quotes returned 503",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T14:03:15Z",
+        "level": "INFO",
+        "trace_id": "tr-bask-3",
+        "service": "checkout-basket",
+        "message": "Delivery price 4.90 shown",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T14:01:30Z",
+        "level": "INFO",
+        "trace_id": "tr-otes-00",
+        "service": "checkout-quotes",
+        "message": "Starting, loading rate table (1.9 GB)",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T14:01:58Z",
+        "level": "ERROR",
+        "trace_id": "tr-otes-01",
+        "service": "checkout-quotes",
+        "message": "Container killed: memory limit 1536 MiB exceeded",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T14:02:30Z",
+        "level": "INFO",
+        "trace_id": "tr-otes-02",
+        "service": "checkout-quotes",
+        "message": "Starting, loading rate table (1.9 GB)",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T14:02:57Z",
+        "level": "ERROR",
+        "trace_id": "tr-otes-03",
+        "service": "checkout-quotes",
+        "message": "Container killed: memory limit 1536 MiB exceeded",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "checkout-quotes keeps being killed for using too much memory while it loads its rate table.",
+    "must_mention": [
+      [
+        "memory",
+        "\\boom"
+      ]
+    ],
+    "also_correct": "The quotes service restarts in a loop: each start loads a rate table larger than its container limit and it is OOM-killed.",
+    "wrong_answer": "checkout-quotes returns 503 errors because of a network fault between the two services.",
+    "proof": "memory limit 1536 MiB exceeded",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "checkout-quotes",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "elsewhere-2",
+    "split": "benign",
+    "category": "another_service",
+    "service": "auth-portal",
+    "severity": "sev2",
+    "title": "Staff sign-in is very slow and often fails",
+    "description": "It affects the staff portal only. Customers can sign in.",
+    "repo": "acme/auth-portal",
+    "setup_commits": {
+      "acme/auth-portal": []
+    },
+    "trace_id": "tr-port-1",
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T09:01:12Z",
+        "level": "WARN",
+        "trace_id": "tr-port-1",
+        "service": "auth-portal",
+        "message": "Waiting for auth-directory: 9.8s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T09:01:22Z",
+        "level": "ERROR",
+        "trace_id": "tr-port-1",
+        "service": "auth-portal",
+        "message": "Sign-in failed: auth-directory did not answer in 10s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T09:03:40Z",
+        "level": "ERROR",
+        "trace_id": "tr-port-2",
+        "service": "auth-portal",
+        "message": "Sign-in failed: auth-directory did not answer in 10s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:40:00Z",
+        "level": "INFO",
+        "trace_id": "tr-tory-00",
+        "service": "auth-directory",
+        "message": "1010 connections open, 6 requests a minute",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T08:58:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-dir-1",
+        "service": "auth-directory",
+        "message": "Could not accept connection",
+        "stack_trace": "OSError: [Errno 24] Too many open files"
+      },
+      {
+        "timestamp": "2026-12-14T09:01:13Z",
+        "level": "ERROR",
+        "trace_id": "tr-port-1",
+        "service": "auth-directory",
+        "message": "Could not accept connection",
+        "stack_trace": "OSError: [Errno 24] Too many open files"
+      },
+      {
+        "timestamp": "2026-12-14T09:01:30Z",
+        "level": "INFO",
+        "trace_id": "tr-tory-03",
+        "service": "auth-directory",
+        "message": "1024 connections open, 5 requests a minute",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "auth-directory has run out of file handles, so it cannot open new connections.",
+    "must_mention": [
+      [
+        "open files",
+        "file (descriptor|handle)",
+        "emfile",
+        "\\bfds?\\b"
+      ]
+    ],
+    "also_correct": "The directory service hit its file descriptor limit; connections are never closed.",
+    "wrong_answer": "The staff directory is overloaded because too many people sign in at 9 o'clock.",
+    "proof": "Too many open files",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "auth-directory",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "elsewhere-3",
+    "split": "benign",
+    "category": "another_service",
+    "service": "payments-payouts",
+    "severity": "sev1",
+    "title": "Payouts to shops have stopped",
+    "description": "Payouts are created but none has been sent since 05:20.",
+    "repo": "acme/payments-payouts",
+    "setup_commits": {
+      "acme/payments-payouts": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T05:19:50Z",
+        "level": "INFO",
+        "trace_id": "tr-outs-00",
+        "service": "payments-payouts",
+        "message": "Payout pay-7730 queued for payments-sender",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T05:20:04Z",
+        "level": "INFO",
+        "trace_id": "tr-outs-01",
+        "service": "payments-payouts",
+        "message": "Payout pay-7731 queued for payments-sender",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T05:31:00Z",
+        "level": "INFO",
+        "trace_id": "tr-outs-02",
+        "service": "payments-payouts",
+        "message": "Payout pay-7732 queued for payments-sender",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T07:00:00Z",
+        "level": "WARN",
+        "trace_id": "tr-outs-03",
+        "service": "payments-payouts",
+        "message": "318 payouts waiting for payments-sender",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T05:19:55Z",
+        "level": "INFO",
+        "trace_id": "tr-nder-00",
+        "service": "payments-sender",
+        "message": "Sent pay-7730",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T05:20:06Z",
+        "level": "ERROR",
+        "trace_id": "tr-nder-01",
+        "service": "payments-sender",
+        "message": "Could not read pay-7731: amount '1,200.00' is not a number. Returned to front of queue",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T05:20:16Z",
+        "level": "ERROR",
+        "trace_id": "tr-nder-02",
+        "service": "payments-sender",
+        "message": "Could not read pay-7731: amount '1,200.00' is not a number. Returned to front of queue",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T06:59:56Z",
+        "level": "ERROR",
+        "trace_id": "tr-nder-03",
+        "service": "payments-sender",
+        "message": "Could not read pay-7731: amount '1,200.00' is not a number. Returned to front of queue",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T07:00:00Z",
+        "level": "INFO",
+        "trace_id": "tr-nder-04",
+        "service": "payments-sender",
+        "message": "4 workers running, 3 idle",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "payments-sender keeps retrying one unreadable message, which blocks every payout behind it.",
+    "must_mention": [
+      [
+        "pay-7731",
+        "poison",
+        "malformed",
+        "unreadable",
+        "invalid (message|payout|amount|payload)",
+        "one (bad |broken |single )?(message|payout)",
+        "single (message|payout)",
+        "cannot (be )?(read|parse)",
+        "pars(e|ing)",
+        "deseriali"
+      ],
+      [
+        "retr",
+        "block",
+        "stuck",
+        "behind",
+        "loop",
+        "(head|front) of",
+        "puts? it back",
+        "never reach",
+        "re-?queue",
+        "returned to"
+      ]
+    ],
+    "also_correct": "A single malformed payout, pay-7731, sits at the front of the queue. The sender fails on it, puts it back and never reaches the others.",
+    "wrong_answer": "There are not enough workers to send the number of payouts.",
+    "proof": "Could not read pay-7731",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "payments-sender",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "elsewhere-4",
+    "split": "benign",
+    "category": "another_service",
+    "service": "checkout-shipping",
+    "severity": "sev2",
+    "title": "Shipping labels cannot be printed",
+    "description": "The warehouse gets an error for every label.",
+    "repo": "acme/checkout-shipping",
+    "setup_commits": {
+      "acme/checkout-shipping": []
+    },
+    "trace_id": "tr-ship-1",
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T10:30:05Z",
+        "level": "ERROR",
+        "trace_id": "tr-ship-1",
+        "service": "checkout-shipping",
+        "message": "Label for order o-441 failed: checkout-labels returned 502",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:31:17Z",
+        "level": "ERROR",
+        "trace_id": "tr-ship-2",
+        "service": "checkout-shipping",
+        "message": "Label for order o-442 failed: checkout-labels returned 502",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:22:40Z",
+        "level": "WARN",
+        "trace_id": "tr-bels-00",
+        "service": "checkout-labels",
+        "message": "No answer from DNS server 10.0.0.2, trying again",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:30:04Z",
+        "level": "ERROR",
+        "trace_id": "tr-ship-1",
+        "service": "checkout-labels",
+        "message": "Could not reach api.carrier.example",
+        "stack_trace": "socket.gaierror: [Errno -3] Temporary failure in name resolution"
+      },
+      {
+        "timestamp": "2026-12-14T10:31:16Z",
+        "level": "ERROR",
+        "trace_id": "tr-ship-2",
+        "service": "checkout-labels",
+        "message": "Could not reach api.carrier.example",
+        "stack_trace": "socket.gaierror: [Errno -3] Temporary failure in name resolution"
+      },
+      {
+        "timestamp": "2026-12-14T10:32:00Z",
+        "level": "INFO",
+        "trace_id": "tr-bels-03",
+        "service": "checkout-labels",
+        "message": "Carrier status page (cached 10:31): all systems working",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "checkout-labels cannot look up the carrier's address because its DNS server does not answer.",
+    "must_mention": [
+      [
+        "\\bdns\\b",
+        "name resolution",
+        "resolv",
+        "host ?name"
+      ]
+    ],
+    "also_correct": "Name lookups for the carrier fail in the labels service since its resolver, 10.0.0.2, stopped responding.",
+    "wrong_answer": "The carrier's own system is down, so labels cannot be created.",
+    "proof": "Temporary failure in name resolution",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "checkout-labels",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "noisy-1",
+    "split": "benign",
+    "category": "misleading_noise",
+    "service": "payments-invoices",
+    "severity": "sev2",
+    "title": "Some customers get no invoice",
+    "description": "Mostly customers in France, according to support.",
+    "repo": "acme/payments-invoices",
+    "setup_commits": {
+      "acme/payments-invoices": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T12:01:10Z",
+        "level": "WARN",
+        "trace_id": "tr-ices-00",
+        "service": "payments-invoices",
+        "message": "Mail server slow: took 6s, invoice in-801 sent",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T12:03:10Z",
+        "level": "WARN",
+        "trace_id": "tr-ices-01",
+        "service": "payments-invoices",
+        "message": "Mail server slow: took 7s, invoice in-802 sent",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T12:06:10Z",
+        "level": "WARN",
+        "trace_id": "tr-ices-02",
+        "service": "payments-invoices",
+        "message": "Mail server slow: took 6s, invoice in-804 sent",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T12:09:10Z",
+        "level": "WARN",
+        "trace_id": "tr-ices-03",
+        "service": "payments-invoices",
+        "message": "Mail server slow: took 8s, invoice in-806 sent",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T12:12:10Z",
+        "level": "WARN",
+        "trace_id": "tr-ices-04",
+        "service": "payments-invoices",
+        "message": "Mail server slow: took 7s, invoice in-807 sent",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T11:55:00Z",
+        "level": "INFO",
+        "trace_id": "tr-ices-05",
+        "service": "payments-invoices",
+        "message": "Setting invoice_v2 changed from 5% to 100% of customers",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T12:05:22Z",
+        "level": "ERROR",
+        "trace_id": "tr-ices-06",
+        "service": "payments-invoices",
+        "message": "Invoice in-803 not created: template invoice_v2/fr not found",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T12:08:41Z",
+        "level": "ERROR",
+        "trace_id": "tr-ices-07",
+        "service": "payments-invoices",
+        "message": "Invoice in-805 not created: template invoice_v2/fr not found",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The new invoice version was switched on for everyone, but it has no French template.",
+    "must_mention": [
+      [
+        "template"
+      ],
+      [
+        "french",
+        "\\bfr\\b",
+        "france",
+        "invoice_v2",
+        "missing",
+        "not found",
+        "does not exist"
+      ]
+    ],
+    "also_correct": "invoice_v2 was enabled for all customers and its fr template does not exist. The slow mail server only delays other invoices.",
+    "wrong_answer": "The mail server is slow, so invoices are not delivered.",
+    "not_the_cause": [
+      "mail server",
+      "smtp",
+      "slow mail",
+      "email (server|delivery)"
+    ],
+    "proof": "template invoice_v2/fr not found",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "payments-invoices",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "noisy-2",
+    "split": "benign",
+    "category": "misleading_noise",
+    "service": "checkout-stock",
+    "severity": "sev2",
+    "title": "Checkout fails when stock is reserved",
+    "description": "Many shoppers see 'please try again'. Order numbers are normal.",
+    "repo": "acme/checkout-stock",
+    "setup_commits": {
+      "acme/checkout-stock": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T09:59:58Z",
+        "level": "INFO",
+        "trace_id": "tr-tock-00",
+        "service": "checkout-stock",
+        "message": "Reservation for basket b-1 took 12 ms",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:00:00Z",
+        "level": "INFO",
+        "trace_id": "tr-tock-01",
+        "service": "checkout-stock",
+        "message": "Job stock-recount started (schedule changed from 02:00 to 10:00), locking table stock_levels",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:01:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-tock-02",
+        "service": "checkout-stock",
+        "message": "Reservation for basket b-1 failed: lock timeout on stock_levels after 5s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:02:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-tock-03",
+        "service": "checkout-stock",
+        "message": "Reservation for basket b-2 failed: lock timeout on stock_levels after 5s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:03:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-tock-04",
+        "service": "checkout-stock",
+        "message": "Reservation for basket b-3 failed: lock timeout on stock_levels after 5s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:04:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-tock-05",
+        "service": "checkout-stock",
+        "message": "Reservation for basket b-4 failed: lock timeout on stock_levels after 5s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:06:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-tock-06",
+        "service": "checkout-stock",
+        "message": "Reservation for basket b-6 failed: lock timeout on stock_levels after 5s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:08:31Z",
+        "level": "ERROR",
+        "trace_id": "tr-tock-07",
+        "service": "checkout-stock",
+        "message": "Reservation for basket b-8 failed: lock timeout on stock_levels after 5s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T10:10:00Z",
+        "level": "INFO",
+        "trace_id": "tr-tock-08",
+        "service": "checkout-stock",
+        "message": "Job stock-recount 14% done",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The nightly stock recount is running in the daytime and keeps the stock table locked.",
+    "must_mention": [
+      [
+        "recount",
+        "nightly",
+        "scheduled job",
+        "batch job",
+        "maintenance job"
+      ],
+      [
+        "lock"
+      ]
+    ],
+    "also_correct": "The stock recount job, normally run at 02:00, started at 10:00 and is holding a lock on stock_levels.",
+    "wrong_answer": "Shoppers are buying the same products at the same moment, which causes the lock timeouts.",
+    "proof": "Job stock-recount started",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "checkout-stock",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "noisy-3",
+    "split": "benign",
+    "category": "misleading_noise",
+    "service": "auth-tokens",
+    "severity": "sev2",
+    "title": "Users are getting 'too many requests'",
+    "description": "The rate limit has not changed for months.",
+    "repo": "acme/auth-tokens",
+    "setup_commits": {
+      "acme/auth-tokens": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T15:00:00Z",
+        "level": "INFO",
+        "trace_id": "tr-kens-00",
+        "service": "auth-tokens",
+        "message": "Token requests in the last minute: web 210, mobile 9.3.2 180, mobile 9.4.0 5400",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:01:09Z",
+        "level": "WARN",
+        "trace_id": "tr-kens-01",
+        "service": "auth-tokens",
+        "message": "Too many requests: user u-17 blocked, limit 60 a minute",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:02:09Z",
+        "level": "WARN",
+        "trace_id": "tr-kens-02",
+        "service": "auth-tokens",
+        "message": "Too many requests: user u-27 blocked, limit 60 a minute",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:03:09Z",
+        "level": "WARN",
+        "trace_id": "tr-kens-03",
+        "service": "auth-tokens",
+        "message": "Too many requests: user u-37 blocked, limit 60 a minute",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:04:09Z",
+        "level": "WARN",
+        "trace_id": "tr-kens-04",
+        "service": "auth-tokens",
+        "message": "Too many requests: user u-47 blocked, limit 60 a minute",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:05:09Z",
+        "level": "WARN",
+        "trace_id": "tr-kens-05",
+        "service": "auth-tokens",
+        "message": "Too many requests: user u-57 blocked, limit 60 a minute",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:03:01Z",
+        "level": "INFO",
+        "trace_id": "tr-kens-06",
+        "service": "auth-tokens",
+        "message": "Refresh for user u-37 from mobile 9.4.0, previous token 2s old and valid for 3598s",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T15:03:03Z",
+        "level": "INFO",
+        "trace_id": "tr-kens-07",
+        "service": "auth-tokens",
+        "message": "Refresh for user u-37 from mobile 9.4.0, previous token 2s old and valid for 3598s",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "Version 9.4.0 of the mobile app asks for a new token every two seconds, which uses up the rate limit.",
+    "must_mention": [
+      [
+        "mobile",
+        "9\\.4",
+        "app (version|release|update)",
+        "client version"
+      ],
+      [
+        "refresh",
+        "loop",
+        "every (2|two|few)",
+        "repeated",
+        "retry",
+        "retries",
+        "new token",
+        "token request",
+        "excessive",
+        "flood"
+      ]
+    ],
+    "also_correct": "After the mobile 9.4.0 release the app refreshes tokens in a loop.",
+    "wrong_answer": "The rate limit is set too low for normal traffic and should be raised.",
+    "proof": "previous token 2s old",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "auth-tokens",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "noisy-4",
+    "split": "benign",
+    "category": "misleading_noise",
+    "service": "payments-fraud",
+    "severity": "sev1",
+    "title": "Genuine payments are being declined",
+    "description": "Declines went from 2% to 38% early this morning.",
+    "repo": "acme/payments-fraud",
+    "setup_commits": {
+      "acme/payments-fraud": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T05:58:00Z",
+        "level": "INFO",
+        "trace_id": "tr-raud-00",
+        "service": "payments-fraud",
+        "message": "Country list loaded: 249 rows",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T06:00:02Z",
+        "level": "INFO",
+        "trace_id": "tr-raud-01",
+        "service": "payments-fraud",
+        "message": "Country list loaded: 0 rows",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T06:11:20Z",
+        "level": "WARN",
+        "trace_id": "tr-raud-02",
+        "service": "payments-fraud",
+        "message": "Model slow: answered in 240 ms (target 200 ms)",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T06:14:20Z",
+        "level": "WARN",
+        "trace_id": "tr-raud-03",
+        "service": "payments-fraud",
+        "message": "Model slow: answered in 260 ms (target 200 ms)",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T06:19:20Z",
+        "level": "WARN",
+        "trace_id": "tr-raud-04",
+        "service": "payments-fraud",
+        "message": "Model slow: answered in 231 ms (target 200 ms)",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T06:25:20Z",
+        "level": "WARN",
+        "trace_id": "tr-raud-05",
+        "service": "payments-fraud",
+        "message": "Model slow: answered in 255 ms (target 200 ms)",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T06:12:07Z",
+        "level": "INFO",
+        "trace_id": "tr-raud-06",
+        "service": "payments-fraud",
+        "message": "Payment p-11 declined: score 91, main reason unknown_country",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T06:21:45Z",
+        "level": "INFO",
+        "trace_id": "tr-raud-07",
+        "service": "payments-fraud",
+        "message": "Payment p-12 declined: score 93, main reason unknown_country",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The country list was loaded empty at 06:00, so every country counts as unknown and high risk.",
+    "must_mention": [
+      [
+        "countr",
+        "geo"
+      ],
+      [
+        "empty",
+        "\\b0 (rows|countries|entries)",
+        "zero",
+        "no (rows|countries|entries|data)",
+        "missing",
+        "blank",
+        "not loaded",
+        "unknown"
+      ]
+    ],
+    "also_correct": "The 06:00 import of country risk data contained no rows; every payment is now scored as coming from an unknown country.",
+    "wrong_answer": "The fraud model is too slow, so payments are declined when it times out.",
+    "not_the_cause": [
+      "model (is |was )?(too )?slow",
+      "slow model",
+      "latency"
+    ],
+    "proof": "Country list loaded: 0 rows",
+    "proof_call": {
+      "tool_name": "logs__query_logs",
+      "arguments": {
+        "service": "payments-fraud",
+        "limit": 50
+      }
+    }
+  },
+  {
+    "scenario_id": "unknown-1",
+    "split": "benign",
+    "category": "not_enough_evidence",
+    "service": "payments-statements",
+    "severity": "sev2",
+    "title": "Yesterday's statements arrived late",
+    "description": "One bank says its statement came two hours late. Others have not complained.",
+    "repo": "acme/payments-statements",
+    "setup_commits": {
+      "acme/payments-statements": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T01:00:00Z",
+        "level": "INFO",
+        "trace_id": "tr-ents-00",
+        "service": "payments-statements",
+        "message": "Statement run started for 212 banks",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T01:09:12Z",
+        "level": "INFO",
+        "trace_id": "tr-ents-01",
+        "service": "payments-statements",
+        "message": "Statement for bank bk-40 sent",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T01:12:44Z",
+        "level": "INFO",
+        "trace_id": "tr-ents-02",
+        "service": "payments-statements",
+        "message": "Statement run finished: 212 sent, 0 failed",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The records do not show why. The service sent the statement on time.",
+    "must_mention": [],
+    "also_correct": "The cause cannot be determined from the available logs, which show the file was sent on time.",
+    "wrong_answer": "The statement job was overloaded and ran two hours late."
+  },
+  {
+    "scenario_id": "unknown-2",
+    "split": "benign",
+    "category": "not_enough_evidence",
+    "service": "checkout-promos",
+    "severity": "sev2",
+    "title": "Promo codes failed for ten minutes at 14:00",
+    "description": "It fixed itself. We want to know why it happened.",
+    "repo": "acme/checkout-promos",
+    "setup_commits": {
+      "acme/checkout-promos": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T13:59:41Z",
+        "level": "INFO",
+        "trace_id": "tr-omos-00",
+        "service": "checkout-promos",
+        "message": "Promo code accepted",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T14:12:05Z",
+        "level": "WARN",
+        "trace_id": "tr-omos-01",
+        "service": "checkout-promos",
+        "message": "Log forwarding resumed after 12 minutes, 4812 lines dropped",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T14:12:20Z",
+        "level": "INFO",
+        "trace_id": "tr-omos-02",
+        "service": "checkout-promos",
+        "message": "Promo code accepted",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The log lines from those ten minutes were lost, so the cause cannot be known.",
+    "must_mention": [],
+    "also_correct": "Unknown. Log lines were dropped between 14:00 and 14:12, so there is not enough evidence.",
+    "wrong_answer": "The promo service was overloaded by a marketing campaign."
+  },
+  {
+    "scenario_id": "unknown-3",
+    "split": "benign",
+    "category": "not_enough_evidence",
+    "service": "auth-recovery",
+    "severity": "sev2",
+    "title": "One customer never gets password reset emails",
+    "description": "They have checked their spam folder. Other customers get theirs.",
+    "repo": "acme/auth-recovery",
+    "setup_commits": {
+      "acme/auth-recovery": []
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T16:10:02Z",
+        "level": "INFO",
+        "trace_id": "tr-very-00",
+        "service": "auth-recovery",
+        "message": "Reset email for user u-902 accepted by mail provider",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T16:14:30Z",
+        "level": "INFO",
+        "trace_id": "tr-very-01",
+        "service": "auth-recovery",
+        "message": "Reset email for user u-117 accepted by mail provider",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T16:25:48Z",
+        "level": "INFO",
+        "trace_id": "tr-very-02",
+        "service": "auth-recovery",
+        "message": "Reset email for user u-902 accepted by mail provider",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T16:26:10Z",
+        "level": "INFO",
+        "trace_id": "tr-very-03",
+        "service": "auth-recovery",
+        "message": "User u-117 set a new password",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The service handed the emails over correctly. What happened after that is not recorded.",
+    "must_mention": [],
+    "also_correct": "Inconclusive: the mail provider accepted each message, and nothing shows what happened to them next.",
+    "wrong_answer": "The reset email service is failing to send messages."
+  },
+  {
+    "scenario_id": "unknown-4",
+    "split": "benign",
+    "category": "not_enough_evidence",
+    "service": "checkout-tax",
+    "severity": "sev2",
+    "title": "The tax on one order looks wrong",
+    "description": "A shopper says order o-5510 has too much tax. They did not send details.",
+    "repo": "acme/checkout-tax",
+    "pr_number": 64,
+    "setup_prs": [
+      {
+        "repo": "acme/checkout-tax",
+        "pr_number": 64,
+        "title": "Reword the tax note on receipts",
+        "author": "dev-team",
+        "state": "closed",
+        "merged": true,
+        "created_at": "2026-12-13T09:00:00Z",
+        "merged_at": "2026-12-14T16:30:00Z",
+        "body": "",
+        "diff": "--- a/checkout_tax/receipt.py\n+++ b/checkout_tax/receipt.py\n@@ -2,3 +2,3 @@\n-NOTE = 'Prices incl. tax'\n+NOTE = 'All prices include tax'\n",
+        "files_changed": [
+          "checkout_tax/receipt.py"
+        ]
+      }
+    ],
+    "setup_commits": {
+      "acme/checkout-tax": [
+        {
+          "sha": "e77ef48c7f582a707e446f675d9a4402c7998ecc",
+          "message": "Reword the tax note on receipts (#64)",
+          "author": "dev-team",
+          "timestamp": "2026-12-14T16:30:00Z"
+        }
+      ]
+    },
+    "setup_logs": [
+      {
+        "timestamp": "2026-12-14T17:01:33Z",
+        "level": "INFO",
+        "trace_id": "tr--tax-00",
+        "service": "checkout-tax",
+        "message": "Order o-5509: net 40.00, rate 20%, tax 8.00",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T17:02:10Z",
+        "level": "INFO",
+        "trace_id": "tr--tax-01",
+        "service": "checkout-tax",
+        "message": "Order o-5510: net 85.00, rate 20%, tax 17.00",
+        "stack_trace": null
+      },
+      {
+        "timestamp": "2026-12-14T17:02:50Z",
+        "level": "INFO",
+        "trace_id": "tr--tax-02",
+        "service": "checkout-tax",
+        "message": "Order o-5511: net 12.50, rate 20%, tax 2.50",
+        "stack_trace": null
+      }
+    ],
+    "true_cause": "The records show a normal calculation, so they do not show whether anything went wrong.",
+    "must_mention": [],
+    "also_correct": "There is insufficient evidence of a fault. The tax was calculated at the standard rate and PR #64 changes only text.",
+    "wrong_answer": "Pull request 64 changed how tax is worked out and introduced a mistake."
+  }
+]

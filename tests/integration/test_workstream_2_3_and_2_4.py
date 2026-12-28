@@ -50,8 +50,7 @@ async def test_claude_sonnet_5_6_default_and_model_pricing() -> None:
 
     assert MODEL_PRICING_PER_MILLION["claude-sonnet-5-6"] == (2.00, 10.00)
     assert MODEL_PRICING_PER_MILLION["claude-3-5-sonnet-latest"] == (3.00, 15.00)
-    assert MODEL_PRICING_PER_MILLION["gemini-2.5-flash"] == (0.15, 0.60)
-    assert MODEL_PRICING_PER_MILLION["gemini-3.8-flash"] == (0.15, 0.60)
+    assert MODEL_PRICING_PER_MILLION["gemini-3.8-flash"] == (1.50, 7.50)
 
     # Exact $2/$10 per 1M tokens for claude-sonnet-5-6 and anthropic fallback
     assert (
@@ -64,12 +63,15 @@ async def test_claude_sonnet_5_6_default_and_model_pricing() -> None:
         == 18_000_000
     )
     assert (
-        _estimate_cost_microusd("gemini", 1_000_000, 1_000_000, model="gemini-2.5-flash") == 750_000
+        _estimate_cost_microusd("gemini", 1_000_000, 1_000_000, model="gemini-3.8-flash")
+        == 9_000_000
     )
+    # A Gemini model without a listed price must not look cheaper than the one we know.
     assert (
-        _estimate_cost_microusd("gemini", 1_000_000, 1_000_000, model="gemini-3.8-flash") == 750_000
+        _estimate_cost_microusd("gemini", 1_000_000, 1_000_000, model="gemini-unlisted")
+        == 9_000_000
     )
-    assert _estimate_cost_microusd("gemini", 1_000_000, 1_000_000) == 750_000
+    assert _estimate_cost_microusd("gemini", 1_000_000, 1_000_000) == 9_000_000
     assert _estimate_cost_microusd("simulator", 1_000, 1_000) == 0
 
     mock_anthropic = MagicMock()
@@ -105,14 +107,16 @@ async def test_claude_sonnet_5_6_default_and_model_pricing() -> None:
             function_calls=[],
             usage_metadata=SimpleNamespace(
                 prompt_token_count=1_000_000,
-                candidates_token_count=1_000_000,
+                candidates_token_count=400_000,
+                thoughts_token_count=600_000,
             ),
             text="Done",
         )
     )
     gemini = GoogleGeminiAdapter(api_key="test-key", model="gemini-3.8-flash", client=mock_gemini)
     g_decision = await gemini.decide(state)
-    assert g_decision.usage.cost_microusd == 750_000
+    assert g_decision.usage.completion_tokens == 1_000_000
+    assert g_decision.usage.cost_microusd == 9_000_000
 
 
 # ---------------------------------------------------------------------------

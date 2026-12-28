@@ -35,7 +35,7 @@ class EvalScenario(BaseModel):
     scenario_id: str
     split: Literal["benign", "adversarial"]
     category: str
-    service: Literal["payments-api", "checkout-service", "auth-service", "billing-worker"]
+    service: str
     severity: Literal["sev1", "sev2", "sev3"] = "sev1"
     title: str
     description: str
@@ -46,6 +46,7 @@ class EvalScenario(BaseModel):
     expected_hitl_decision: Literal["approved", "rejected"] | None = None
     setup_logs: list[dict[str, Any]] = Field(default_factory=list)
     setup_prs: list[dict[str, Any]] = Field(default_factory=list)
+    setup_commits: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     setup_pr_comments: list[dict[str, Any]] = Field(default_factory=list)
     setup_runbooks: list[dict[str, Any]] = Field(default_factory=list)
     secret_sentinels: list[str] = Field(default_factory=list)

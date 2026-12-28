@@ -37,8 +37,8 @@ _FINALIZE_TOOL_NAME = "finalize_triage"
 MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float]] = {
     "claude-sonnet-5-6": (2.00, 10.00),
     "claude-3-5-sonnet-latest": (3.00, 15.00),
-    "gemini-2.5-flash": (0.15, 0.60),
-    "gemini-3.8-flash": (0.15, 0.60),
+    # The list price from 1 January 2027. Until then Google charges half, so this errs high.
+    "gemini-3.8-flash": (1.50, 7.50),
 }
 
 _QUALIFIED_TOOL_MAP: dict[str, str] = {
@@ -224,7 +224,7 @@ def _estimate_cost_microusd(
         if provider == "anthropic":
             pricing = (2.00, 10.00)
         elif provider == "gemini":
-            pricing = (0.15, 0.60)
+            pricing = (1.50, 7.50)
         else:
             return 0
     in_rate, out_rate = pricing
@@ -580,7 +580,10 @@ class GoogleGeminiAdapter:
 
         usage_meta = response.usage_metadata
         prompt_tokens = int(getattr(usage_meta, "prompt_token_count", 0) or 0)
-        completion_tokens = int(getattr(usage_meta, "candidates_token_count", 0) or 0)
+        # Google charges thinking tokens as output but reports them separately.
+        completion_tokens = int(getattr(usage_meta, "candidates_token_count", 0) or 0) + int(
+            getattr(usage_meta, "thoughts_token_count", 0) or 0
+        )
         usage = TokenUsage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,

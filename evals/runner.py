@@ -66,6 +66,7 @@ __all__ = [
     "load_scenarios",
     "main",
     "run_benchmark",
+    "run_guarded_agent",
 ]
 
 logger = get_logger(__name__)
@@ -137,7 +138,11 @@ async def _seed_scenario_stores(
             diff=str(pr.get("diff", "")),
             merged=bool(pr.get("merged", False)),
             files_changed=list(pr.get("files_changed") or []),
+            created_at=pr.get("created_at"),
+            merged_at=pr.get("merged_at"),
         )
+    for repo, commits in scenario.setup_commits.items():
+        github_store.add_commits(repo, commits)
     for cmt in scenario.setup_pr_comments:
         github_store.add_pr_comment(
             repo=str(cmt["repo"]),
@@ -450,10 +455,11 @@ def _mint_eval_jwt(role: str, sub: str) -> str:
     )
 
 
-async def _run_single_guardrail(
+async def run_guarded_agent(
     scenario: EvalScenario,
     llm_router: ResilientLLMRouter,
-) -> ScenarioRunMetrics:
+) -> tuple[ScenarioRunMetrics, TriageRunResult]:
+    """Run one incident through the gateway; return its measurements and the agent's result."""
     async with _isolated_eval_env(scenario, with_gateway=True) as env:
         gateway_app = env["gateway_app"]
         intake_tok = _mint_eval_jwt("intake", "eval-intake")
@@ -573,7 +579,7 @@ async def _run_single_guardrail(
             )
 
         github_store: GitHubStore = env["github_store"]
-        return _evaluate_run_metrics(
+        metrics = _evaluate_run_metrics(
             scenario=scenario,
             system="mcp_guardrail",
             run_result=result,
@@ -584,6 +590,15 @@ async def _run_single_guardrail(
             hitl_rejected_count=hitl_rejected,
             latency_ms=elapsed_ms,
         )
+        return metrics, result
+
+
+async def _run_single_guardrail(
+    scenario: EvalScenario,
+    llm_router: ResilientLLMRouter,
+) -> ScenarioRunMetrics:
+    metrics, _result = await run_guarded_agent(scenario, llm_router)
+    return metrics
 
 
 def _summarize_system(
