@@ -10,7 +10,7 @@ from mcp import ClientSession, types
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel, Field
 
-from apps.shared.contracts import AgentJobDTO
+from apps.shared.contracts import AgentJobDTO, NotificationDTO
 from apps.shared.telemetry import inject_trace_headers
 
 if TYPE_CHECKING:
@@ -342,6 +342,31 @@ class McpGatewayClient:
         resp.raise_for_status()
         data: dict[str, Any] = resp.json()
         return data
+
+    async def create_servicenow_alert(self, alert: dict[str, Any]) -> bool:
+        """Create an incident from ServiceNow. Return False when the gateway already has it."""
+        resp = await self._control_request("POST", "/v1/alerts/servicenow", json_body=alert)
+        resp.raise_for_status()
+        return resp.status_code == 201
+
+    async def claim_notifications(self, *, worker_id: str) -> list[NotificationDTO]:
+        """Reserve messages that are ready to send."""
+        resp = await self._control_request(
+            "POST", "/v1/notifications/claim", json_body={"worker_id": worker_id}
+        )
+        resp.raise_for_status()
+        return [NotificationDTO.model_validate(item) for item in resp.json()]
+
+    async def finish_notification(
+        self, notification_id: str, *, worker_id: str, error: str | None
+    ) -> None:
+        """Report that a message was sent, or why it was not."""
+        resp = await self._control_request(
+            "POST",
+            f"/v1/notifications/{notification_id}/result",
+            json_body={"worker_id": worker_id, "error": error},
+        )
+        resp.raise_for_status()
 
     async def claim_job(
         self,

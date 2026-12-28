@@ -27,6 +27,7 @@ GATEWAY_RW_TABLES: tuple[str, ...] = (
     "agent_jobs",
     "revoked_tokens",
     "audit_chain_heads",
+    "notifications",
 )
 GATEWAY_APPEND_ONLY_TABLES: tuple[str, ...] = (
     "audit_events",

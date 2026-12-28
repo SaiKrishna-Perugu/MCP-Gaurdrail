@@ -128,6 +128,12 @@ roles:
           - runbooks__get_runbook
         risk_level: low
 
+  connector:
+    description: Lets the agent worker bring in ServiceNow incidents and send queued messages.
+    control_plane_permissions:
+      - connectors:sync
+    rules: []
+
   intake:
     description: Incident and alert webhook intake role.
     control_plane_permissions:

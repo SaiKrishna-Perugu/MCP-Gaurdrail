@@ -237,6 +237,12 @@ roles:
             required: true
             pattern: "^[0-9a-f]{40}$"
 
+  connector:
+    description: Lets the agent worker bring in ServiceNow incidents and send queued messages.
+    control_plane_permissions:
+      - connectors:sync
+    rules: []
+
   intake:
     description: Incident intake service or operator allowed to create and update incidents without tool execution privileges.
     control_plane_permissions:

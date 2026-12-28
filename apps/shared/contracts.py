@@ -244,6 +244,15 @@ class AgentJobDTO(BaseModel):
     updated_at: datetime
 
 
+class NotificationDTO(BaseModel):
+    """A message the worker must send to ServiceNow or by email."""
+
+    id: str
+    channel: str
+    kind: str
+    payload: dict[str, Any]
+
+
 class AlertIntakeResponse(BaseModel):
     """Response returned by alert intake creating or deduplicating an incident and job."""
 

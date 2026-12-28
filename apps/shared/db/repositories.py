@@ -2575,6 +2575,24 @@ class AgentJobRepo:
         )
         return (await self.session.execute(fallback_stmt)).scalar_one_or_none()
 
+    async def list_undecided_expired_approvals(
+        self, tenant_id: str, *, now: datetime
+    ) -> list[Approval]:
+        """Find approvals that ran out while a job was still waiting for them."""
+        stmt = (
+            sa.select(Approval)
+            .join(AgentJob, AgentJob.approval_id == Approval.id)
+            .where(
+                AgentJob.tenant_id == tenant_id,
+                AgentJob.status == AgentJobStatus.AWAITING_APPROVAL.value,
+                Approval.tenant_id == tenant_id,
+                Approval.status.in_((ApprovalStatus.PENDING.value, ApprovalStatus.EXPIRED.value)),
+                Approval.expires_at <= now,
+            )
+            .limit(20)
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
     async def claim_next_job(
         self,
         tenant_id: str,

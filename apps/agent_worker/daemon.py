@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 
 import httpx
 
+from apps.agent_worker.connectors import Connectors
 from apps.agent_worker.mcp_client import McpGatewayClient
 from apps.agent_worker.state import TriageInput, TriageRunResult
 from apps.agent_worker.worker import TriageAgentWorker
@@ -40,6 +41,7 @@ class AgentWorkerDaemon:
         max_idle_seconds: float | None = None,
         environment: str = "production",
         checkpoint_backend: str = "sqlite",
+        connectors: Connectors | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if (
@@ -61,6 +63,7 @@ class AgentWorkerDaemon:
         self.worker_id = validate_bounded_identifier(raw_worker_id, MAX_WORKER_ID_LEN, "worker_id")
         self._worker = worker
         self._mcp_client = mcp_client
+        self._connectors = connectors
         self.poll_interval_seconds = poll_interval_seconds
         self.lease_seconds = lease_seconds
         self.drain_timeout_seconds = drain_timeout_seconds
@@ -282,6 +285,15 @@ class AgentWorkerDaemon:
             await self._safe_fail_job(job.id, str(exc) or exc.__class__.__name__, correlation_id)
         return True
 
+    async def _cycle(self) -> bool:
+        """Bring in new incidents, process one job, and send any messages it caused."""
+        if self._connectors is None:
+            return await self.run_once()
+        await self._connectors.import_incidents()
+        did_work = await self.run_once()
+        await self._connectors.send_messages(now=did_work)
+        return did_work
+
     async def run_forever(self) -> None:
         """Continuously poll for jobs until shutdown is requested or max_idle_seconds elapses."""
         loop = asyncio.get_running_loop()
@@ -302,7 +314,7 @@ class AgentWorkerDaemon:
         last_active = self._clock()
         try:
             while not self._stop_event.is_set():
-                job_task = asyncio.create_task(self.run_once())
+                job_task = asyncio.create_task(self._cycle())
                 stop_task = asyncio.create_task(self._stop_event.wait())
                 done, _pending = await asyncio.wait(
                     {job_task, stop_task},

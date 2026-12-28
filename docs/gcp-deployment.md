@@ -94,6 +94,10 @@ Set `oidc_client_id` and `oidc_email_roles` to let people sign in to `/ui` with 
 
 Set `pagerduty_enabled` and `pagerduty_services` to let PagerDuty start the agent. Store the signing secret first: see [Using the gateway](using-the-gateway.md#start-the-agent-from-pagerduty).
 
+### ServiceNow and email
+
+Set `servicenow_enabled` or `email_enabled`, with their settings, to bring in ServiceNow incidents and to email approvals and reports. The agent worker makes these calls because it has internet access, so no Cloud NAT is needed. Store the secrets first: see [Using the gateway](using-the-gateway.md#check-servicenow-and-email).
+
 ### Optional Memorystore for Redis (`enable_redis = true`)
 
 To enable distributed Redis rate limiting and circuit breaking across Gateway replicas (`RATE_LIMIT_BACKEND=redis`, `CIRCUIT_BREAKER_BACKEND=redis`):

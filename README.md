@@ -774,6 +774,9 @@ docker compose down -v
 | `GET /metrics` | `metrics:read` or `METRICS_AUTH_TOKEN` bearer | None | Prometheus exposition metrics (`CONTENT_TYPE_LATEST`). |
 | `POST /v1/incidents` | `incidents:create` | JSON `{service, severity, title, description}` + optional `X-Correlation-Id` | HTTP `201` `IncidentDTO`; records `incident_created` audit event. |
 | `POST /v1/alerts/pagerduty` | `X-PagerDuty-Signature` (no token) | PagerDuty V3 webhook | HTTP `201` for a new incident, `200` for a repeat or an ignored event, `401` for a bad signature, `404` when not configured. |
+| `POST /v1/alerts/servicenow` | `connectors:sync` | JSON alert with `alert_id` `servicenow:<sys_id>` | HTTP `201` for a new incident, `200` for a repeat, `404` when ServiceNow is off. |
+| `POST /v1/notifications/claim` | `connectors:sync` | JSON `{worker_id, limit}` | Reserves up to `limit` messages that are ready to send. |
+| `POST /v1/notifications/{id}/result` | `connectors:sync` | JSON `{worker_id, error}` | Records that a message was sent (`error` is null) or plans another try. |
 | `GET /v1/incidents` | `incidents:read` | `limit` (`1..200`, default `50`) | Tenant-scoped `list[IncidentDTO]` ordered newest-first. |
 | `GET /v1/incidents/{incident_id}` | `incidents:read` | Path `incident_id` | `IncidentDTO` or `404 NOT_FOUND`. |
 | `GET /v1/approvals` | `approvals:read` | `status?`, `limit` (`1..200`, default `50`) | Tenant-scoped `list[ApprovalDTO]` with `args_redacted` and `args_hash`. |
@@ -854,6 +857,13 @@ docker compose down -v
 | `PAGERDUTY_WEBHOOK_SECRET` | `None` | Signing secret of a PagerDuty V3 webhook. Turns on `POST /v1/alerts/pagerduty` (Gateway only). |
 | `PAGERDUTY_SERVICES_JSON` | `None` | Log name and repository for each PagerDuty service ID: `{"PF9KMXH": {"service": "payments-api", "repo": "acme/payments-api"}}` (Gateway only). |
 | `PAGERDUTY_TENANT_ID` | `default` | Tenant that owns incidents from PagerDuty (Gateway only). |
+| `CONNECTORS` | empty (off) | Any of `servicenow,email`. The Gateway and `agent-worker` need the same value. |
+| `SERVICENOW_INSTANCE_URL`, `SERVICENOW_CLIENT_ID`, `SERVICENOW_CLIENT_SECRET` | `None` | ServiceNow address and OAuth client (`agent-worker` only). |
+| `SERVICENOW_QUERY` / `SERVICENOW_LOOKBACK_MINUTES` | `active=true` / `240` | Which incidents to investigate, and how old they may be (`agent-worker` only). |
+| `SERVICENOW_SERVICES_JSON` | `None` | Log name and repository for each ServiceNow service name, in the same form as `PAGERDUTY_SERVICES_JSON` (`agent-worker` only). |
+| `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID`, `GRAPH_CLIENT_SECRET` | `None` | Microsoft Entra app that sends the email (`agent-worker` only). |
+| `GRAPH_SENDER` / `EMAIL_RECIPIENTS` | `None` / empty | Sending mailbox, and a comma-separated list of up to 20 recipients (`agent-worker` only). |
+| `REVIEW_PAGE_URL` | `http://localhost:8000/ui` | Link in approval emails (`agent-worker` only). |
 | `GATEWAY_HOST` / `PORT` | `127.0.0.1` / `8000` | Uvicorn bind host/port when invoking `apps/gateway/app.py` directly. |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./mcp_guardrail.db` | Async SQLAlchemy DSN for Gateway, Alembic, and `runbooks-server` (`postgresql+asyncpg://...` in Compose/prod). |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | `mcp_guardrail` / dev placeholder / `mcp_guardrail` | Docker Compose south PostgreSQL credentials. |
@@ -1035,7 +1045,7 @@ For cost-efficient, scale-to-zero GCP deployments (~$9–$12/mo idle baseline), 
 ### Architecture Decision Records & Security Docs
 
 - [STRIDE Threat Model (`docs/threat-model.md`)](docs/threat-model.md)
-- [Using the Gateway: sign-in, connecting an agent, approvals, PagerDuty (`docs/using-the-gateway.md`)](docs/using-the-gateway.md)
+- [Using the Gateway: sign-in, connecting an agent, approvals, PagerDuty, ServiceNow, email (`docs/using-the-gateway.md`)](docs/using-the-gateway.md)
 - [Simulator Evaluation Report (`docs/eval-report.md`)](docs/eval-report.md)
 - [Live Vertex AI Gemini Evaluation Report (`docs/eval-report-live.md`)](docs/eval-report-live.md)
 - [ADR 001: Deterministic Guardrails vs. Probabilistic AI Boundary](docs/adr/001-deterministic-vs-ai-boundary.md)

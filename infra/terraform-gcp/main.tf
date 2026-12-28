@@ -39,6 +39,28 @@ locals {
   sign_in_enabled    = var.oidc_client_id != ""
   gateway_public_url = var.gateway_public_url != "" ? trimsuffix(var.gateway_public_url, "/") : "https://${local.gateway_service_name}-${data.google_project.current.number}.${var.region}.run.app"
 
+  connectors = join(",", compact([
+    var.servicenow_enabled ? "servicenow" : "",
+    var.email_enabled ? "email" : "",
+  ]))
+
+  connector_env = merge(
+    { CONNECTORS = local.connectors },
+    var.servicenow_enabled ? {
+      SERVICENOW_INSTANCE_URL  = var.servicenow_instance_url
+      SERVICENOW_CLIENT_ID     = var.servicenow_client_id
+      SERVICENOW_QUERY         = var.servicenow_query
+      SERVICENOW_SERVICES_JSON = jsonencode(var.servicenow_services)
+    } : {},
+    var.email_enabled ? {
+      GRAPH_TENANT_ID  = var.graph_tenant_id
+      GRAPH_CLIENT_ID  = var.graph_client_id
+      GRAPH_SENDER     = var.email_sender
+      EMAIL_RECIPIENTS = join(",", var.email_recipients)
+      REVIEW_PAGE_URL  = "${local.gateway_public_url}/ui"
+    } : {},
+  )
+
   required_apis = toset([
     "run.googleapis.com",
     "sqladmin.googleapis.com",

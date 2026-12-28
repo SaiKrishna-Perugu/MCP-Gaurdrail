@@ -49,6 +49,7 @@ from apps.gateway.audit_anchor import AuditAnchorService, LocalWormFileAnchorSin
 from apps.gateway.downstream.registry import DownstreamServerConfig
 from apps.gateway.injection_signals import load_injection_warnings, record_injection_signal
 from apps.gateway.metrics import GatewayMetrics
+from apps.gateway.notifications import claim_notifications, queue_abandoned_jobs
 from apps.gateway.policy import PolicyConfig, PolicyEngine
 from apps.gateway.reaper import BackgroundReaper
 from apps.mcp_servers.github_server import GitHubStore
@@ -78,6 +79,7 @@ from apps.shared.db.models import (
     RevokedToken,
 )
 from apps.shared.db.repositories import (
+    AgentJobRepo,
     ApprovalRepo,
     AuditRepo,
     IncidentRepo,
@@ -2924,7 +2926,7 @@ async def test_pg_least_privilege_db_roles_enforced() -> None:
             try:
                 async with mig_engine.begin() as conn:
                     ver = await conn.scalar(sa.text("SELECT version_num FROM alembic_version"))
-                    assert ver == "0005_audit_anchors_and_retention"
+                    assert ver == "0006_notifications"
                     await conn.execute(sa.text("CREATE TABLE mig_ddl_probe (id int)"))
                     await conn.execute(sa.text("DROP TABLE mig_ddl_probe"))
             finally:
@@ -3105,3 +3107,46 @@ async def test_pg_worm_audit_anchor_and_retention_prune(tmp_path: Path) -> None:
             assert verify_res["events_checked"] == 2
         finally:
             await engine.dispose()
+
+
+async def test_pg_two_workers_never_send_the_same_notification() -> None:
+    async with isolated_postgres_db() as pg_db:
+        now = datetime.now(UTC)
+        async with pg_db.session_factory() as session:
+            incident = await IncidentRepo(session).create(
+                "default", "payments-api", "sev2", "Slow", "", "intake"
+            )
+            await AgentJobRepo(session).enqueue_triage_job(
+                tenant_id="default",
+                incident_id=incident.id,
+                thread_id="thread-1",
+                payload_json={},
+                dedupe_key=f"alert:servicenow:{'a' * 32}",
+                now=now,
+            )
+            job = await AgentJobRepo(session).get_by_dedupe_key(
+                "default", f"alert:servicenow:{'a' * 32}"
+            )
+            assert job is not None
+            job.status = "dead_letter"
+            await session.flush()
+            connectors = frozenset({"email", "servicenow"})
+            await queue_abandoned_jobs(session, connectors, "default", now=now)
+            await queue_abandoned_jobs(session, connectors, "default", now=now)
+            await session.commit()
+
+        async with pg_db.session_factory() as one, pg_db.session_factory() as two:
+            first = await claim_notifications(one, "default", "w1", limit=1, now=now)
+            second = await claim_notifications(two, "default", "w2", limit=10, now=now)
+            assert len(first) == len(second) == 1
+            assert first[0].id != second[0].id
+            await one.commit()
+            await two.commit()
+
+        # A worker that stopped without reporting is replaced after five minutes.
+        async with pg_db.session_factory() as session:
+            assert await claim_notifications(session, "default", "w3", limit=10, now=now) == []
+            later = now + timedelta(minutes=6)
+            taken = await claim_notifications(session, "default", "w3", limit=10, now=later)
+            assert len(taken) == 2
+            await session.commit()

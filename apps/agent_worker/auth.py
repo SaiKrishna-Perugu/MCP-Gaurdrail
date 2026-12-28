@@ -11,6 +11,7 @@ import httpx
 
 from apps.gateway.auth import create_access_token
 from apps.shared.config import GatewaySettings
+from apps.shared.connectors import enabled_connectors
 from apps.shared.http_utils import read_bounded_response, validate_base_url
 
 _MAX_TOKEN_RESPONSE_BYTES = 65_536
@@ -27,6 +28,7 @@ class AgentTokenProvider:
         client_secret: str | None = None,
         token_url: str | None = None,
         gateway_url: str | None = None,
+        scope: str | None = None,
         environment: str = "production",
         transport: httpx.AsyncBaseTransport | None = None,
         asgi_app: Any | None = None,
@@ -42,6 +44,7 @@ class AgentTokenProvider:
         self._transport = transport
         self._asgi_app = asgi_app
         self._timeout_seconds = timeout_seconds
+        self._scope = scope
 
         self._static_token: str | None = None
         self._client_id: str | None = None
@@ -138,7 +141,7 @@ class AgentTokenProvider:
         dev_token = create_access_token(
             sub="triage-agent-cli",
             tenant_id=tenant_id,
-            roles=[role],
+            roles=[role, *(["connector"] if enabled_connectors(settings) else [])],
             secret=settings.JWT_SECRET,
             algorithm=settings.JWT_ALGORITHM,
             issuer=settings.JWT_ISSUER,
@@ -164,6 +167,8 @@ class AgentTokenProvider:
             "client_id": self._client_id,
             "client_secret": self._client_secret,
         }
+        if self._scope:
+            form_data["scope"] = self._scope
         async with (
             httpx.AsyncClient(**client_kwargs) as client,
             client.stream("POST", self._token_url, data=form_data) as resp,

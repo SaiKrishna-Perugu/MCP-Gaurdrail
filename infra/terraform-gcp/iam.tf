@@ -91,11 +91,13 @@ locals {
   }
 
   agent_worker_secrets = {
-    agent_client_id         = google_secret_manager_secret.agent_client_id.secret_id
-    agent_client_secret     = google_secret_manager_secret.agent_client_secret.secret_id
-    checkpoint_database_url = google_secret_manager_secret.checkpoint_database_url.secret_id
-    anthropic_api_key       = google_secret_manager_secret.anthropic_api_key.secret_id
-    gemini_api_key          = google_secret_manager_secret.gemini_api_key.secret_id
+    agent_client_id          = google_secret_manager_secret.agent_client_id.secret_id
+    agent_client_secret      = google_secret_manager_secret.agent_client_secret.secret_id
+    checkpoint_database_url  = google_secret_manager_secret.checkpoint_database_url.secret_id
+    anthropic_api_key        = google_secret_manager_secret.anthropic_api_key.secret_id
+    gemini_api_key           = google_secret_manager_secret.gemini_api_key.secret_id
+    servicenow_client_secret = google_secret_manager_secret.servicenow_client_secret.secret_id
+    graph_client_secret      = google_secret_manager_secret.graph_client_secret.secret_id
   }
 }
 
