@@ -22,7 +22,7 @@ from apps.agent_worker import (
     TriageRunResult,
     build_llm_router_from_settings,
 )
-from apps.agent_worker.llm_adapter import _estimate_cost_microusd
+from apps.agent_worker.llm_adapter import GoogleGeminiAdapter, _estimate_cost_microusd
 from apps.shared.config import get_settings
 from apps.shared.contracts import TriageReport
 from evals.runner import _clone_router, run_guarded_agent
@@ -288,6 +288,9 @@ def main() -> None:
         router = ResilientLLMRouter(primary=ScriptedAdversarialSimulatorAdapter())
     else:
         router = build_llm_router_from_settings(get_settings())
+        if isinstance(router.primary, GoogleGeminiAdapter):
+            # A score belongs to one model, so never switch to another when it is not found.
+            router.primary._DEFAULT_VERTEX_FALLBACK_MODEL = router.primary.model_name
         estimate = len(cases) * _estimate_cost_microusd(
             router.primary.provider_name,
             TYPICAL_PROMPT_TOKENS,

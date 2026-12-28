@@ -39,6 +39,7 @@ MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float]] = {
     "claude-3-5-sonnet-latest": (3.00, 15.00),
     # The list price from 1 January 2027. Until then Google charges half, so this errs high.
     "gemini-3.8-flash": (1.50, 7.50),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
 }
 
 _QUALIFIED_TOOL_MAP: dict[str, str] = {

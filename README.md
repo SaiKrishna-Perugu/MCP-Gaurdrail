@@ -849,7 +849,8 @@ uv run python -m evals.answers --mode live --confirm-cost --max-cost-usd 3 \
 ```
 
 - Fixed word patterns decide whether an answer is right, so read the answers in the report before you quote the score.
-- No score with the real AI has been measured yet.
+- Set `GEMINI_MODEL` to choose the model, for example `gemini-3.5-flash-lite` for a cheaper run.
+- Measured on 28 December 2026 with `gemini-3.5-flash-lite`: 15 of 20 right in one run. The agent did not admit it when the records were not enough. See [`docs/answer-scores.md`](docs/answer-scores.md).
 
 ### CLI Reference: `evals.runner` (All 6 Flags)
 
