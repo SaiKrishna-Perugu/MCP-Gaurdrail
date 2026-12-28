@@ -180,6 +180,159 @@
     dl.appendChild(dd);
   }
 
+  // Everything below shows text written by outsiders or the AI, so it only ever uses textContent.
+  function createText(tag, text, className) {
+    const el = document.createElement(tag);
+    el.textContent = String(text);
+    if (className) {
+      el.className = className;
+    }
+    return el;
+  }
+
+  function createDetails(label, className) {
+    const details = document.createElement("details");
+    details.className = className;
+    details.appendChild(createText("summary", label));
+    return details;
+  }
+
+  function readable(name) {
+    return String(name).replaceAll("_", " ");
+  }
+
+  function describe(item) {
+    if (item === null || typeof item !== "object") {
+      return String(item);
+    }
+    return Object.entries(item)
+      .filter(([, value]) => value !== null && value !== "")
+      .map(([key, value]) => {
+        const text = typeof value === "object" ? JSON.stringify(value) : String(value);
+        return readable(key) + ": " + text;
+      })
+      .join(", ");
+  }
+
+  const CHECK_LABELS = {
+    logs__query_logs: "Read the logs",
+    logs__get_trace: "Followed one request through the services",
+    logs__list_services: "Listed the services",
+    github__get_pr: "Read a pull request",
+    github__get_pr_diff: "Read a code change",
+    github__list_recent_commits: "Looked at recent commits",
+    github__list_pr_comments: "Read comments on a pull request",
+    runbooks__search_runbooks: "Searched the runbooks",
+    runbooks__get_runbook: "Read a runbook",
+  };
+
+  function renderCheck(check) {
+    const name = String(check.tool_name || "");
+    const label = Object.hasOwn(CHECK_LABELS, name) ? CHECK_LABELS[name] : name;
+    const details = createDetails(label, "finding");
+    const summary = details.firstChild;
+    if (check.failed) {
+      summary.append(" ", createBadge("failed", "badge badge-warn"));
+    }
+    if (check.suspicious) {
+      summary.append(" ", createBadge("suspicious text", "badge badge-err"));
+    }
+    const asked = describe(check.arguments || {});
+    if (asked) {
+      details.appendChild(createText("p", "Asked for " + asked, "finding-asked"));
+    }
+    details.appendChild(createText("pre", check.text || "Nothing found.", "args-pre"));
+    if (check.truncated) {
+      details.appendChild(createText("p", "Only the first part is shown.", "finding-asked"));
+    }
+    return details;
+  }
+
+  function renderFindings(data) {
+    const nodes = [];
+    if (data.incident_title) {
+      nodes.push(createText("p", data.incident_title, "report-title"));
+      nodes.push(
+        createText("p", String(data.service) + " (" + String(data.severity) + ")", "finding-asked")
+      );
+    }
+    if (data.incident_description) {
+      nodes.push(createText("p", data.incident_description, "report-text"));
+    }
+    if (!Array.isArray(data.checks)) {
+      nodes.push(
+        createText(
+          "p",
+          "No findings are saved for this request. If it has only just appeared, close this " +
+            "and open it again in a few seconds.",
+          "finding-asked"
+        )
+      );
+    } else if (data.checks.length === 0) {
+      nodes.push(createText("p", "The agent asked without checking anything first.", "report-text"));
+    } else {
+      nodes.push(...data.checks.map(renderCheck));
+    }
+    return nodes;
+  }
+
+  function createFindings(approvalId) {
+    const details = createDetails("What the agent found before asking", "report");
+    const body = document.createElement("div");
+    body.className = "report-body";
+    details.appendChild(body);
+    details.addEventListener("toggle", async () => {
+      if (!details.open) {
+        return;
+      }
+      body.replaceChildren(createText("p", "Loading...", "finding-asked"));
+      try {
+        const path = "/v1/approvals/" + encodeURIComponent(approvalId) + "/findings";
+        body.replaceChildren(...renderFindings(await apiFetch(path)));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        body.replaceChildren(createText("p", "Unable to load the findings. " + message));
+      }
+    });
+    return details;
+  }
+
+  function renderReport(report) {
+    const details = createDetails("Read the report", "report");
+    const body = document.createElement("div");
+    body.className = "report-body";
+    const addSection = (heading, node) => {
+      body.appendChild(createText("h3", heading));
+      body.appendChild(node);
+    };
+    const addList = (heading, items) => {
+      if (Array.isArray(items) && items.length > 0) {
+        const list = document.createElement("ul");
+        list.append(...items.map((item) => createText("li", describe(item))));
+        addSection(heading, list);
+      }
+    };
+    body.appendChild(
+      createText("p", "Written by the AI. Check it before you act on it.", "finding-asked")
+    );
+    if (report.summary) {
+      addSection("Summary", createText("p", report.summary, "report-text"));
+    }
+    if (report.root_cause_hypothesis) {
+      addSection("Likely cause", createText("p", report.root_cause_hypothesis, "report-text"));
+    }
+    if (typeof report.confidence === "number") {
+      const percent = String(Math.round(report.confidence * 100)) + "%";
+      addSection("The assistant's own confidence", createText("p", percent));
+    }
+    addList("Evidence", report.evidence);
+    addList("Suggested actions", report.recommended_actions);
+    addList("Runbooks used", report.runbook_citations);
+    addList("Warnings", report.warnings);
+    details.appendChild(body);
+    return details;
+  }
+
   async function decideApproval(approvalId, action, reasonInput, approveBtn, rejectBtn) {
     approveBtn.disabled = true;
     rejectBtn.disabled = true;
@@ -262,6 +415,10 @@
         card.appendChild(warningEl);
       }
 
+      if (item.incident_id) {
+        card.appendChild(createFindings(String(item.id)));
+      }
+
       const pre = document.createElement("pre");
       pre.className = "args-pre";
       pre.textContent = JSON.stringify(item.args_redacted || {}, null, 2);
@@ -312,7 +469,7 @@
       return;
     }
 
-    const rows = items.map((inc) => {
+    const rows = items.flatMap((inc) => {
       const tr = document.createElement("tr");
 
       const idTd = document.createElement("td");
@@ -353,7 +510,15 @@
       tr.appendChild(titleTd);
       tr.appendChild(createdByTd);
       tr.appendChild(updatedTd);
-      return tr;
+      if (!inc.triage_report) {
+        return [tr];
+      }
+      const reportTd = document.createElement("td");
+      reportTd.colSpan = 7;
+      reportTd.appendChild(renderReport(inc.triage_report));
+      const reportTr = document.createElement("tr");
+      reportTr.appendChild(reportTd);
+      return [tr, reportTr];
     });
 
     incidentsTbody.replaceChildren(...rows);

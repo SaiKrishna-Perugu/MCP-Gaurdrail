@@ -332,7 +332,7 @@ h1 {
 
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
   gap: 14px;
 }
 
@@ -387,9 +387,58 @@ h1 {
   border-radius: 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
-  overflow-x: auto;
-  max-height: 180px;
+  overflow: auto;
+  max-height: 260px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   color: #e2e8f0;
+}
+
+.report summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.report-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  max-width: calc(100vw - 80px);
+  overflow-wrap: anywhere;
+}
+
+.report-body h3,
+.report-body p,
+.report-body ul {
+  margin: 0;
+}
+
+.report-body h3 {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.report-body ul {
+  padding-left: 20px;
+}
+
+.report-title {
+  font-weight: 600;
+}
+
+.report-text {
+  white-space: pre-wrap;
+}
+
+.finding-asked {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.finding .args-pre {
+  margin-top: 6px;
 }
 
 .card-actions {
@@ -486,6 +535,6 @@ tbody tr:hover {
   }
 
   .card-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
