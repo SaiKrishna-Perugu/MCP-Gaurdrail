@@ -5,14 +5,14 @@ import hmac
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field
 
 from apps.shared.config import GatewaySettings
-from apps.shared.contracts import MAX_DESCRIPTION_LEN, MAX_SERVICE_LEN, MAX_TITLE_LEN
+from apps.shared.contracts import MAX_DESCRIPTION_LEN, MAX_TITLE_LEN
+from apps.shared.service_map import ServiceTarget, parse_service_map, unlisted_service
 
 TRIGGERED = "incident.triggered"
 _MIN_SECRET_LEN = 16
-_SERVICE_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
 _PRIORITY_RE = re.compile(r"^(?:P|SEV)[- ]?([1-5])\b", re.IGNORECASE)
 
 Severity = Literal["sev1", "sev2", "sev3", "sev4"]
@@ -23,15 +23,6 @@ _BY_PRIORITY: dict[str, Severity] = {
     "4": "sev4",
     "5": "sev4",
 }
-
-
-class ServiceTarget(BaseModel):
-    """What a PagerDuty service is called in the logs, and where its code lives."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    service: str = Field(min_length=1, max_length=MAX_SERVICE_LEN, pattern=_SERVICE_PATTERN)
-    repo: str | None = Field(default=None, max_length=256, pattern=r"^[\w.-]+/[\w.-]+$")
 
 
 class _Reference(BaseModel):
@@ -90,12 +81,7 @@ class PagerDutyReceiver:
             raise ValueError(
                 f"PAGERDUTY_WEBHOOK_SECRET must have at least {_MIN_SECRET_LEN} characters"
             )
-        try:
-            services = TypeAdapter(dict[str, ServiceTarget]).validate_json(
-                (settings.PAGERDUTY_SERVICES_JSON or "").strip() or "{}"
-            )
-        except ValidationError as exc:
-            raise ValueError(f"PAGERDUTY_SERVICES_JSON is not valid: {exc}") from exc
+        services = parse_service_map(settings.PAGERDUTY_SERVICES_JSON, "PAGERDUTY_SERVICES_JSON")
         return cls(secret=secret, services=services, tenant_id=settings.PAGERDUTY_TENANT_ID)
 
     def is_signed(self, raw_body: bytes, header: str | None) -> bool:
@@ -118,8 +104,7 @@ class PagerDutyReceiver:
         name = (incident.service.summary or "").replace("\x00", "") or incident.service.id
         target = self._services.get(incident.service.id)
         if target is None:
-            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:MAX_SERVICE_LEN]
-            target = ServiceTarget(service=slug.strip("-") or incident.service.id)
+            target = unlisted_service(name, incident.service.id)
 
         label = f"PagerDuty incident #{incident.number or incident.id}"
         # PostgreSQL cannot store NUL characters.

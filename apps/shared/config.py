@@ -139,11 +139,29 @@ class GatewaySettings(BaseSettings):
     AGENT_TOKEN_URL: str | None = None
     AGENT_TOKEN_TTL_SECONDS: int = 900
 
-    # --- Alert Intake & Durable Job Queue ---
+    # --- Alert Intake ---
     ALERT_WEBHOOK_SECRET: str | None = None
     PAGERDUTY_WEBHOOK_SECRET: str | None = None
     PAGERDUTY_SERVICES_JSON: str | None = None
     PAGERDUTY_TENANT_ID: str = "default"
+
+    # --- ServiceNow and email (gateway reads only CONNECTORS; the worker reads all of them) ---
+    CONNECTORS: str = ""
+    SERVICENOW_INSTANCE_URL: str | None = None
+    SERVICENOW_CLIENT_ID: str | None = None
+    SERVICENOW_CLIENT_SECRET: str | None = None
+    SERVICENOW_QUERY: str = "active=true"
+    SERVICENOW_SERVICES_JSON: str | None = None
+    SERVICENOW_LOOKBACK_MINUTES: int = Field(default=240, ge=5, le=10080)
+    GRAPH_TENANT_ID: str | None = None
+    GRAPH_CLIENT_ID: str | None = None
+    GRAPH_CLIENT_SECRET: str | None = None
+    GRAPH_SENDER: str | None = None
+    GRAPH_PERSONAL_ACCOUNT: bool = False
+    EMAIL_RECIPIENTS: str = ""
+    REVIEW_PAGE_URL: str = "http://localhost:8000/ui"
+
+    # --- Durable Job Queue ---
     JOB_DEFAULT_LEASE_SECONDS: int = Field(default=120, ge=10, le=600)
     JOB_DEFAULT_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
     JOB_RETRY_BASE_BACKOFF_SECONDS: int = Field(default=5, ge=1, le=300)

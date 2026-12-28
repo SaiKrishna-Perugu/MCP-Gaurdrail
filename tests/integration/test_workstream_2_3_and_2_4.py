@@ -436,6 +436,12 @@ def test_docker_compose_worker_serve_and_allow_mock_isolation() -> None:
     ):
         assert forbidden_worker_key not in worker_env
 
+    # Only the worker reaches ServiceNow and Microsoft, so only it gets their secrets.
+    for secret in ("SERVICENOW_CLIENT_SECRET", "GRAPH_CLIENT_SECRET"):
+        assert secret in worker_env
+        assert secret not in services["gateway"]["environment"]
+    assert worker_env["CONNECTORS"] == services["gateway"]["environment"]["CONNECTORS"]
+
     # ALLOW_MOCK_BACKENDS must ONLY be set on logs-server and github-server
     assert "ALLOW_MOCK_BACKENDS" in services["logs-server"]["environment"]
     assert "ALLOW_MOCK_BACKENDS" in services["github-server"]["environment"]

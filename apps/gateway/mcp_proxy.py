@@ -17,6 +17,7 @@ from apps.gateway.downstream.client import DownstreamClientManager
 from apps.gateway.downstream.registry import DownstreamToolEntry
 from apps.gateway.injection_signals import record_injection_signal
 from apps.gateway.metrics import GatewayMetrics, normalize_tool_name
+from apps.gateway.notifications import queue_approval_email
 from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import AsyncRateLimiter
 from apps.shared.canonical import (
@@ -194,6 +195,7 @@ def create_mcp_server(
     rate_limiter: AsyncRateLimiter,
     metrics: GatewayMetrics,
     idempotency_lease_seconds: int | None = None,
+    connectors: frozenset[str] = frozenset(),
     utc_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     monotonic_clock: Callable[[], float] = time.monotonic,
 ) -> Server[Any, Any]:
@@ -813,6 +815,7 @@ def create_mcp_server(
                         incident_id=incident_id,
                         now=now,
                     )
+                    await queue_approval_email(session, connectors, created_approval, now=now)
                     metrics.hitl_approvals_total.labels(
                         status="pending",
                         risk_level=decision.risk_level,

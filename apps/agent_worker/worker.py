@@ -336,6 +336,7 @@ async def _run_cli(args: argparse.Namespace) -> None:
 
 
 async def _run_serve(args: argparse.Namespace) -> None:
+    from apps.agent_worker.connectors import Connectors
     from apps.agent_worker.daemon import AgentWorkerDaemon
 
     settings = get_settings()
@@ -363,6 +364,8 @@ async def _run_serve(args: argparse.Namespace) -> None:
         )
         mcp_client = McpGatewayClient(gateway_url=args.gateway_url, token_provider=token_provider)
         llm_router = build_llm_router_from_settings(settings)
+        worker_id = args.worker_id or f"wrk-{uuid.uuid4().hex[:12]}"
+        connectors = Connectors.from_settings(settings, mcp_client, worker_id=worker_id)
         lease_seconds = (
             args.lease_seconds
             if args.lease_seconds is not None
@@ -382,7 +385,8 @@ async def _run_serve(args: argparse.Namespace) -> None:
             daemon = AgentWorkerDaemon(
                 worker=worker,
                 mcp_client=mcp_client,
-                worker_id=args.worker_id,
+                worker_id=worker_id,
+                connectors=connectors,
                 poll_interval_seconds=args.poll_interval,
                 lease_seconds=lease_seconds,
                 drain_timeout_seconds=args.drain_timeout,

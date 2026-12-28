@@ -323,6 +323,38 @@ class AgentJob(Base):
     )
 
 
+class Notification(Base):
+    """A message waiting to be sent to ServiceNow or by email."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        sa.UniqueConstraint("tenant_id", "dedupe_key", name="uq_notifications_tenant_dedupe"),
+        sa.CheckConstraint(
+            "status IN ('pending', 'sending', 'sent', 'failed', 'expired')",
+            name="ck_notifications_status",
+        ),
+        sa.Index("ix_notifications_due", "tenant_id", "status", "available_at"),
+    )
+
+    id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    incident_id: Mapped[str | None] = mapped_column(
+        sa.String(64), sa.ForeignKey("incidents.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    channel: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    kind: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False)
+    status: Mapped[str] = mapped_column(sa.String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    claimed_by: Mapped[str | None] = mapped_column(sa.String(128), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
+    available_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+
+
 class RevokedToken(Base):
     """Revoked JWT token identifier (jti) for fail-closed access revocation."""
 

@@ -703,6 +703,10 @@ resource "google_cloud_run_v2_service" "gateway" {
         }
       }
       env {
+        name  = "CONNECTORS"
+        value = local.connectors
+      }
+      env {
         name  = "AUDIT_ANCHOR_BACKEND"
         value = "gcs_worm"
       }
@@ -927,6 +931,37 @@ resource "google_cloud_run_v2_job" "agent_worker" {
             secret_key_ref {
               secret  = google_secret_manager_secret.checkpoint_database_url.secret_id
               version = "latest"
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = local.connector_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+        dynamic "env" {
+          for_each = var.servicenow_enabled ? [1] : []
+          content {
+            name = "SERVICENOW_CLIENT_SECRET"
+            value_source {
+              secret_key_ref {
+                secret  = google_secret_manager_secret.servicenow_client_secret.secret_id
+                version = "latest"
+              }
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = var.email_enabled ? [1] : []
+          content {
+            name = "GRAPH_CLIENT_SECRET"
+            value_source {
+              secret_key_ref {
+                secret  = google_secret_manager_secret.graph_client_secret.secret_id
+                version = "latest"
+              }
             }
           }
         }

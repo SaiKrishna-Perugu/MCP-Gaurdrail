@@ -59,7 +59,7 @@ def test_render_init_and_post_migration_grants_sql() -> None:
     assert (
         'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "incidents", "approvals", '
         '"idempotency_ledger", "budget_usage", "daily_budget_usage", "agent_jobs", '
-        '"revoked_tokens", "audit_chain_heads" TO "mcp_gateway";' in grants_sql
+        '"revoked_tokens", "audit_chain_heads", "notifications" TO "mcp_gateway";' in grants_sql
     )
     assert (
         'GRANT SELECT, INSERT ON TABLE "audit_events", "audit_anchors" TO "mcp_gateway";'

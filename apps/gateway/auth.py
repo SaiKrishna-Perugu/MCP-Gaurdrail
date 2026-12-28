@@ -18,6 +18,7 @@ import jwt
 from pydantic import BaseModel
 
 from apps.shared.config import GatewaySettings, validate_jwt_secret
+from apps.shared.connectors import enabled_connectors
 from apps.shared.contracts import (
     MAX_EMAIL_LEN,
     MAX_JTI_LEN,
@@ -34,7 +35,9 @@ from apps.shared.http_utils import read_bounded_response, validate_base_url
 _SYMMETRIC_ALGORITHMS: frozenset[str] = frozenset({"HS256", "HS384", "HS512"})
 _ASYMMETRIC_ALGORITHMS: frozenset[str] = frozenset({"RS256", "ES256", "ES384", "EdDSA"})
 _SUPPORTED_ALGORITHMS: frozenset[str] = _SYMMETRIC_ALGORITHMS | _ASYMMETRIC_ALGORITHMS
-ALLOWED_WORKLOAD_ROLES: frozenset[str] = frozenset({"triage_agent", "responder", "intake"})
+ALLOWED_WORKLOAD_ROLES: frozenset[str] = frozenset(
+    {"triage_agent", "responder", "intake", "connector"}
+)
 _MAX_JWKS_BYTES = 262_144
 
 
@@ -547,7 +550,7 @@ def load_workload_clients(settings: GatewaySettings) -> dict[str, WorkloadClient
             client_secret=single_secret,
             sub=f"agent-{single_id}",
             tenant_id="default",
-            roles=["triage_agent"],
+            roles=["triage_agent", *(["connector"] if enabled_connectors(settings) else [])],
             is_prod=is_prod,
         )
         if single_entry.client_id in clients:

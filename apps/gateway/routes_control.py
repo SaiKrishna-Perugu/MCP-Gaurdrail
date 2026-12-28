@@ -28,11 +28,23 @@ from apps.gateway.auth import (
 )
 from apps.gateway.injection_signals import load_injection_warnings, record_injection_signal
 from apps.gateway.metrics import GatewayMetrics
+from apps.gateway.notifications import (
+    claim_notifications,
+    finish_notification,
+    queue_abandoned_jobs,
+    queue_outcome,
+)
 from apps.gateway.oidc import OIDCClient
 from apps.gateway.pagerduty import PagerDutyReceiver
 from apps.gateway.policy import PolicyEngine
 from apps.gateway.rate_limit import AsyncRateLimiter, RateLimiter, RedisRateLimiter
 from apps.shared.config import GatewaySettings, get_settings, validate_metrics_token
+from apps.shared.connectors import (
+    SERVICENOW,
+    SERVICENOW_ALERT_ID_RE,
+    SERVICENOW_ALERT_PREFIX,
+    enabled_connectors,
+)
 from apps.shared.contracts import (
     MAX_APPROVAL_ID_LEN,
     MAX_CORRELATION_ID_LEN,
@@ -54,6 +66,7 @@ from apps.shared.contracts import (
     ErrorCode,
     GuardrailError,
     IncidentDTO,
+    NotificationDTO,
     Principal,
     ToolCallAuditRecord,
     validate_bounded_identifier,
@@ -244,6 +257,24 @@ class FailJobRequest(BaseModel):
 
     worker_id: str = Field(min_length=1, max_length=MAX_WORKER_ID_LEN)
     error_message: str = Field(min_length=1, max_length=MAX_ERROR_MSG_LEN)
+
+
+class ClaimNotificationsRequest(BaseModel):
+    """Worker request for messages that are ready to send."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    worker_id: str = Field(min_length=1, max_length=MAX_WORKER_ID_LEN)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class FinishNotificationRequest(BaseModel):
+    """Worker report on one message. No error means that it was sent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    worker_id: str = Field(min_length=1, max_length=MAX_WORKER_ID_LEN)
+    error: str | None = Field(default=None, min_length=1, max_length=MAX_ERROR_MSG_LEN)
 
 
 class RevokeTokenRequest(BaseModel):
@@ -539,6 +570,7 @@ def build_control_router(
     cfg = settings if settings is not None else get_settings()
     validated_metrics_token = validate_metrics_token(metrics_auth_token)
     workload_clients = load_workload_clients(cfg)
+    connectors = enabled_connectors(cfg)
     fallback_rate_limiter = RateLimiter(limit=policy.defaults.rate_limit_rpm)
     allowed_origins = {
         origin.strip().rstrip("/").lower()
@@ -1199,6 +1231,11 @@ def build_control_router(
             await session.commit()
             return _to_incident_dto(incident)
 
+    async def _authenticate_connector(request: Request, authorization: str | None) -> Principal:
+        principal, _ = await _authenticate(request, authorization)
+        _require_permission(principal, "connectors:sync")
+        return principal
+
     async def _read_alert_body(request: Request) -> bytes:
         """Read the body, stopping as soon as it passes the size limit."""
         raw_len = request.headers.get("content-length")
@@ -1399,7 +1436,100 @@ def build_control_router(
                 f"Invalid alert payload: {exc}",
                 status_code=422,
             ) from exc
+        # The report of such an alert is written back to that ServiceNow record.
+        if (body.alert_id or "").strip().startswith(SERVICENOW_ALERT_PREFIX):
+            raise GuardrailError(
+                ErrorCode.VALIDATION_ERROR,
+                f"alert_id must not start with '{SERVICENOW_ALERT_PREFIX}'",
+                status_code=422,
+            )
         return await _accept_alert(request, response, principal, cid, body)
+
+    @router.post("/v1/alerts/servicenow", response_model=AlertIntakeResponse)
+    async def intake_servicenow(
+        body: CreateAlertRequest,
+        request: Request,
+        response: Response,
+        authorization: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+    ) -> AlertIntakeResponse:
+        """Accept an incident that the agent worker read from ServiceNow."""
+        principal = await _authenticate_connector(request, authorization)
+        if SERVICENOW not in connectors:
+            raise GuardrailError(
+                ErrorCode.NOT_FOUND, "ServiceNow is not switched on", status_code=404
+            )
+        if not SERVICENOW_ALERT_ID_RE.fullmatch(body.alert_id or ""):
+            raise GuardrailError(
+                ErrorCode.VALIDATION_ERROR,
+                "alert_id must be 'servicenow:' and a 32-character sys_id",
+                status_code=422,
+            )
+        cid = _correlation(x_correlation_id)
+        return await _accept_alert(request, response, principal, cid, body)
+
+    @router.post("/v1/notifications/claim", response_model=list[NotificationDTO])
+    async def claim_due_notifications(
+        body: ClaimNotificationsRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> list[NotificationDTO]:
+        principal = await _authenticate_connector(request, authorization)
+        async with request.app.state.session_factory() as session:
+            await queue_abandoned_jobs(session, connectors, principal.tenant_id, now=utc_clock())
+            items = await claim_notifications(
+                session,
+                principal.tenant_id,
+                _worker_claimed_by(principal, body.worker_id),
+                limit=body.limit,
+                now=utc_clock(),
+            )
+            await session.commit()
+            return [
+                NotificationDTO(
+                    id=item.id, channel=item.channel, kind=item.kind, payload=item.payload_json
+                )
+                for item in items
+            ]
+
+    @router.post("/v1/notifications/{notification_id}/result")
+    async def report_notification(
+        notification_id: str,
+        body: FinishNotificationRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+    ) -> dict[str, str]:
+        principal = await _authenticate_connector(request, authorization)
+        now = utc_clock()
+        async with request.app.state.session_factory() as session:
+            item = await finish_notification(
+                session,
+                principal.tenant_id,
+                validate_bounded_identifier(notification_id, 64, "notification_id"),
+                _worker_claimed_by(principal, body.worker_id),
+                error=body.error,
+                now=now,
+            )
+            if item.status in ("sent", "failed"):
+                await AuditRepo(session).append_event(
+                    tenant_id=principal.tenant_id,
+                    event_type=f"notification_{item.status}",
+                    actor_sub=principal.sub,
+                    correlation_id=_correlation(x_correlation_id),
+                    decision=item.status,
+                    payload={
+                        "notification_id": item.id,
+                        "incident_id": item.incident_id,
+                        "channel": item.channel,
+                        "kind": item.kind,
+                        "attempts": item.attempts,
+                        "error": item.last_error,
+                    },
+                    now=now,
+                )
+            await session.commit()
+            return {"status": item.status}
 
     @router.post("/v1/alerts/pagerduty", response_model=None)
     async def intake_pagerduty(
@@ -1708,6 +1838,20 @@ def build_control_router(
         now = utc_clock()
 
         async with session_factory() as session:
+            # Nobody decided in time: let the agent finish its report without the change.
+            for approval in await AgentJobRepo(session).list_undecided_expired_approvals(
+                principal.tenant_id, now=now
+            ):
+                await _maybe_enqueue_resume_job(
+                    session,
+                    principal=principal,
+                    approval=approval,
+                    decision="rejected",
+                    reason="Nobody decided before the request expired.",
+                    correlation_id=_correlation(None),
+                    max_attempts=job_default_max_attempts,
+                    now=now,
+                )
             job = await AgentJobRepo(session).claim_next_job(
                 principal.tenant_id,
                 claimed_by,
@@ -1885,6 +2029,13 @@ def build_control_router(
                 principal.tenant_id,
                 status=inc_status,
                 triage_report=triage_report,
+            )
+            await queue_outcome(
+                session,
+                connectors,
+                job,
+                kind="report" if inc_status == "triaged" else "needs_person",
+                now=now,
             )
             await session.commit()
             return _to_job_dto(job)

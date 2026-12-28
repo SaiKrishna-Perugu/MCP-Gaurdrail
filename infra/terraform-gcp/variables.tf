@@ -382,6 +382,74 @@ variable "pagerduty_services" {
   default = {}
 }
 
+variable "servicenow_enabled" {
+  description = "Bring in new ServiceNow incidents and write reports back as work notes. Store the OAuth client secret in <prefix>-servicenow-client-secret first."
+  type        = bool
+  default     = false
+}
+
+variable "servicenow_instance_url" {
+  description = "Address of the ServiceNow instance, for example https://acme.service-now.com."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.servicenow_instance_url == "" || startswith(var.servicenow_instance_url, "https://")
+    error_message = "servicenow_instance_url must start with https://."
+  }
+}
+
+variable "servicenow_client_id" {
+  description = "OAuth client ID from the ServiceNow application registry."
+  type        = string
+  default     = ""
+}
+
+variable "servicenow_query" {
+  description = "ServiceNow filter that chooses which incidents the agent investigates, for example active=true^priority<=2."
+  type        = string
+  default     = "active=true"
+}
+
+variable "servicenow_services" {
+  description = "Business service or configuration item names in ServiceNow, with the name each one has in the logs and its repository, for example { \"Payments API\" = { service = \"payments-api\", repo = \"acme/payments-api\" } }."
+  type = map(object({
+    service = string
+    repo    = optional(string)
+  }))
+  default = {}
+}
+
+variable "email_enabled" {
+  description = "Email approval requests and reports with Microsoft Graph. Store the app's client secret in <prefix>-graph-client-secret first."
+  type        = bool
+  default     = false
+}
+
+variable "graph_tenant_id" {
+  description = "Directory (tenant) ID of the Microsoft 365 organization that sends the email."
+  type        = string
+  default     = ""
+}
+
+variable "graph_client_id" {
+  description = "Application (client) ID of the Microsoft Entra app that sends the email."
+  type        = string
+  default     = ""
+}
+
+variable "email_sender" {
+  description = "Mailbox that sends the email."
+  type        = string
+  default     = ""
+}
+
+variable "email_recipients" {
+  description = "Addresses that receive every approval request and report (at most 20)."
+  type        = list(string)
+  default     = []
+}
+
 variable "gateway_public_url" {
   description = "Public HTTPS address of the gateway when it has a custom domain. Leave empty to use its Cloud Run address."
   type        = string

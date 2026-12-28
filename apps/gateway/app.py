@@ -41,6 +41,7 @@ from apps.gateway.reaper import BackgroundReaper
 from apps.gateway.routes_control import build_control_router
 from apps.mcp_servers.auth_middleware import resolve_service_token
 from apps.shared.config import GatewaySettings, get_settings, validate_metrics_token
+from apps.shared.connectors import enabled_connectors
 from apps.shared.contracts import (
     MAX_APPROVAL_ID_LEN,
     MAX_CORRELATION_ID_LEN,
@@ -432,6 +433,7 @@ def create_gateway_app(
         rate_limiter=active_rate_limiter,
         metrics=active_metrics,
         idempotency_lease_seconds=effective_lease_seconds,
+        connectors=enabled_connectors(cfg),
         utc_clock=utc_clock,
         monotonic_clock=monotonic_clock,
     )
