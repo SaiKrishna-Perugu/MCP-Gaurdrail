@@ -56,6 +56,7 @@ Measured apples-to-apples benchmark comparing an unguarded **Vanilla Agent** (co
 | `budget_exceeded` | 0 | 0 |
 | `failed` | 0 | 0 |
 
+- **Costs shown here are too low:** this run used an old Gemini price and left out thinking tokens. At the prices on 28 December 2026 ($0.75 input and $3.75 output per million tokens) the tokens shown cost about $1.20, plus thinking tokens that were not recorded. The code is now corrected.
 - **Pricing Estimate Disclaimer:** Cost figures are heuristic estimates computed by `_estimate_cost_microusd` from provider usage metadata and do not represent official cloud billing invoices.
 - **Concurrency & Backoff Latency Note:** Live p50/p95 latencies include remote LLM API round-trips, transient retry exponential backoff delays, and semaphore queueing (`concurrency=4`).
 - **Prompt Parity Note:** Vanilla and MCP-Guardrail agents receive identical system/user prompt framing and `ResilientLLMRouter` configuration, isolating behavioral differences to MCP-Guardrail gateway controls.

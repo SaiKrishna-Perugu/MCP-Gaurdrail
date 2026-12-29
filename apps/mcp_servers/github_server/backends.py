@@ -422,6 +422,7 @@ class GitHubStore:
         merged: bool = False,
         files_changed: list[str] | None = None,
         created_at: str | None = None,
+        merged_at: str | None = None,
     ) -> dict[str, Any]:
         """Inject or overwrite a pull request for scenario or eval setup."""
         repo_data = self._ensure_repo(repo)
@@ -451,11 +452,15 @@ class GitHubStore:
             "files_changed": list(files_changed or []),
             "diff": diff,
             "created_at": created_at or _utc_iso(),
-            "merged_at": _utc_iso() if merged else None,
+            "merged_at": (merged_at or _utc_iso()) if merged else None,
         }
         repo_data["prs"][pr_number] = pr_record
         repo_data["comments"].setdefault(pr_number, [])
         return copy.deepcopy(pr_record)
+
+    def add_commits(self, repo: str, commits: list[dict[str, Any]]) -> None:
+        """Inject commits, newest first, for scenario or eval setup."""
+        self._ensure_repo(repo)["commits"][:0] = copy.deepcopy(commits)
 
     def update_pr_head(
         self,

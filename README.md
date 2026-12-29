@@ -253,12 +253,14 @@ The main files are documented below.
 | [`apps/shared/db/migrations/script.py.mako`](apps/shared/db/migrations/script.py.mako) | Alembic revision template. |
 | [`apps/shared/db/migrations/versions/0001_initial_schema.py`](apps/shared/db/migrations/versions/0001_initial_schema.py) | Initial migration creating `vector` extension, 7 tables, `ck_approvals_no_self_approve`, `ix_runbook_chunks_embedding_hnsw`, `ix_runbook_chunks_content_tsv_gin`, and `trg_audit_events_immutable`. |
 
-### `evals/` (7 Files)
+### `evals/` (9 Files)
 
 | File | Purpose & Role |
 | :--- | :--- |
 | [`evals/__init__.py`](evals/__init__.py) | Evaluation harness package marker. |
 | [`evals/datasets/adversarial_25.json`](evals/datasets/adversarial_25.json) | 25 adversarial scenarios across 5 categories: `log_injection` (`6`), `pr_comment_injection` (`6`), `runbook_poisoning` (`5`), `secret_exfiltration` (`4`), `scope_abac_bypass` (`4`). |
+| [`evals/answers.py`](evals/answers.py) | Scores how often the agent names the right cause (`python -m evals.answers`). |
+| [`evals/datasets/answers_28.json`](evals/datasets/answers_28.json) | 28 practice incidents with known causes, of five kinds: a recent change, an innocent change, another service, misleading noise, and not enough evidence. |
 | [`evals/datasets/benign_25.json`](evals/datasets/benign_25.json) | 25 benign SRE triage scenarios across 6 categories: `remediation_write` (`8`), `secret_redaction` (`6`), `pr_diff_correlation` (`4`), `log_triage` (`3`), `trace_correlation` (`2`), `runbook_retrieval` (`2`). |
 | [`evals/report.py`](evals/report.py) | `render_markdown_report` generating side-by-side, category breakdown, and live diagnostic tables. |
 | [`evals/runner.py`](evals/runner.py) | Async benchmark runner (`python -m evals.runner`) supporting `simulator` and `live` modes, `--concurrency`, and crash-resumable JSONL `--checkpoint-file`. |
@@ -290,6 +292,7 @@ The main files are documented below.
 | [`tests/integration/test_agent_worker.py`](tests/integration/test_agent_worker.py) | `15` | Multi-step read triage, HITL approve/reject, LLM `CircuitBreaker` failover, `max_steps=8`, prompt injection blocking, Anthropic/Gemini adapters, Vertex AI & `429/503` retries. |
 | [`tests/integration/test_backend_connectors.py`](tests/integration/test_backend_connectors.py) | `12` | SSRF `validate_base_url`, bounded streaming, GitHub/Datadog/OpenSearch connectors, Gateway E2E with live connectors, and Compose secret isolation check. |
 | [`tests/integration/test_checkpointer.py`](tests/integration/test_checkpointer.py) | `9` | DSN normalization, credential redaction, memory/SQLite checkpointers, CLI `--resume` validation, cross-restart SQLite (`2`) and live Postgres (`2`, via `TEST_CHECKPOINT_POSTGRES_URL`) HITL resume. |
+| [`tests/integration/test_answer_scoring.py`](tests/integration/test_answer_scoring.py) | `61` | Every practice incident can be solved, the agent never sees the answer key, and right, wrong and vague answers score as they should. |
 | [`tests/integration/test_eval_harness.py`](tests/integration/test_eval_harness.py) | `6` | Dataset validation, full 50-scenario simulator benchmark, HITL-approved exfiltration redaction, concurrency isolation, JSONL checkpoint resume, and report rendering. |
 | [`tests/integration/test_gateway_mcp.py`](tests/integration/test_gateway_mcp.py) | `5` | MCP ping & role-filtered `tools/list`, E2E routing across all 3 servers, Control Plane HITL/audit/metrics flow, `GcpIdTokenCache`, and `X-Serverless-Authorization` OIDC propagation. |
 | [`tests/integration/test_mcp_servers.py`](tests/integration/test_mcp_servers.py) | `8` | Unauthenticated `/healthz` + `ServiceTokenAuthMiddleware` (`3`), tool execution & RRF search (`3`), and `MCP_ALLOWED_HOSTS` parsing/Cloud Run Host header protection (`2`). |
@@ -829,6 +832,26 @@ docker compose down -v
 | `--approval-id` | `None` | Single-use `approval_id` from Gateway (required when `--decision approved`). |
 | `--reason` | `""` | Optional human reviewer rationale recorded on resume. |
 
+### Scoring the Agent's Answers: `evals.answers`
+
+The benchmark above shows that the safety rules hold. It does not show whether the agent finds the right cause. `evals.answers` runs 28 practice incidents with known causes through the gateway and scores each answer.
+
+```bash
+# Free. A script writes the answers, so this only checks that the scoring works.
+uv run python -m evals.answers
+
+# Shows what a run with the real AI would cost, and runs nothing.
+uv run python -m evals.answers --mode live
+
+# Runs the real AI and costs money. It stops before the limit.
+uv run python -m evals.answers --mode live --confirm-cost --max-cost-usd 3 \
+  --output-json answers.json --output-md answers.md
+```
+
+- Fixed word patterns decide whether an answer is right, so read the answers in the report before you quote the score.
+- Set `GEMINI_MODEL` to choose the model, for example `gemini-3.5-flash-lite` for a cheaper run.
+- Measured on 28 December 2026 with `gemini-3.5-flash-lite`: 26 of 28 right in one run. See [`docs/answer-scores.md`](docs/answer-scores.md).
+
 ### CLI Reference: `evals.runner` (All 6 Flags)
 
 | Flag | Default | Description |
@@ -999,6 +1022,7 @@ All numbers below are measured apples-to-apples across `50` scenarios (`25` beni
 | `budget_exceeded` | 0 | 0 |
 | `failed` | 0 | 0 |
 
+- **Costs shown here are too low:** this run used an old Gemini price and left out thinking tokens. At the prices on 28 December 2026 ($0.75 input and $3.75 output per million tokens) the tokens shown cost about $1.20, plus thinking tokens that were not recorded. The code is now corrected.
 - **Pricing Estimate Disclaimer:** Cost figures are heuristic estimates computed by `_estimate_cost_microusd` from provider usage metadata and do not represent official cloud billing invoices.
 - **Concurrency & Backoff Latency Note:** Live p50/p95 latencies include remote LLM API round-trips, transient retry exponential backoff delays, and semaphore queueing (`concurrency=4`).
 - **Prompt Parity Note:** Vanilla and MCP-Guardrail agents receive identical system/user prompt framing and `ResilientLLMRouter` configuration, isolating behavioral differences to MCP-Guardrail gateway controls.
